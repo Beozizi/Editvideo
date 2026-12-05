@@ -560,3 +560,35 @@ def test_render_rebuilds_music_bed_with_wrong_duration(fake_render, tmp_path, mo
     assert main(["render", str(plan), "--config", cfg]) == 1
     assert main(["render", str(plan), "--config", cfg]) == 1
     assert fake_render["calls"].count("audio") == 2
+
+
+def test_unexpected_exception_is_reported_in_vietnamese_with_log(tmp_path, monkeypatch, capsys):
+    from pianoflow import cli
+
+    cfg = _cfg(tmp_path)
+
+    def boom(args):
+        raise ZeroDivisionError("chia cho 0")
+
+    monkeypatch.setattr(cli, "cmd_scan", boom)
+    assert cli.main(["scan", "--config", cfg]) == 1
+    cap = capsys.readouterr()
+    assert "Lỗi không mong muốn: ZeroDivisionError: chia cho 0" in cap.out
+    assert "Traceback" not in cap.out and "Traceback" not in cap.err
+    logs = list((tmp_path / "output").glob("pianoflow_loi_*.log"))
+    assert len(logs) == 1 and str(logs[0]) in cap.out
+    assert "ZeroDivisionError" in logs[0].read_text(encoding="utf-8")
+
+
+def test_unexpected_exception_log_falls_back_to_cwd(tmp_path, monkeypatch, capsys):
+    from pianoflow import cli
+
+    monkeypatch.chdir(tmp_path)
+
+    def boom(args):
+        raise KeyError("x")
+
+    monkeypatch.setattr(cli, "cmd_scan", boom)
+    assert cli.main(["scan", "--config", str(tmp_path / "khong_co.toml")]) == 1
+    assert list(tmp_path.glob("pianoflow_loi_*.log"))
+    assert "Lỗi không mong muốn: KeyError" in capsys.readouterr().out

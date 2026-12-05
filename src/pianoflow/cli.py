@@ -12,6 +12,7 @@ import shutil
 import sys
 import threading
 import time
+import traceback
 import zlib
 from datetime import datetime, timezone
 from fractions import Fraction
@@ -529,6 +530,34 @@ def main(argv: list[str] | None = None) -> int:
         if detail.strip():
             say(detail.strip().splitlines()[-1])
         return EXIT_ERR
+    except Exception as e:  # noqa: BLE001 - never show a raw English traceback
+        say(f"Lỗi không mong muốn: {type(e).__name__}: {e}")
+        log_path = _write_crash_log(args, e)
+        if log_path is not None:
+            say(f"Chi tiết lỗi đã được ghi vào: {log_path} (gửi file này cho người hỗ trợ).")
+        return EXIT_ERR
+
+
+def _write_crash_log(args, exc: BaseException) -> Path | None:
+    """Traceback file in the output folder (from the config) or the current folder."""
+    folders: list[Path] = []
+    try:
+        folders.append(Path(load_settings(Path(args.config)).output_root))
+    except Exception:  # noqa: BLE001 - the config itself may be the problem
+        pass
+    folders.append(Path.cwd())
+    name = f"pianoflow_loi_{datetime.now().strftime('%Y%m%d_%H%M%S')}.log"
+    text = (f"Lệnh: {' '.join(sys.argv)}\n"
+            + "".join(traceback.format_exception(type(exc), exc, exc.__traceback__)))
+    for d in folders:
+        try:
+            d.mkdir(parents=True, exist_ok=True)
+            path = d / name
+            path.write_text(text, encoding="utf-8")
+            return path
+        except OSError:
+            continue
+    return None
 
 
 if __name__ == "__main__":
