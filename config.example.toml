@@ -22,8 +22,9 @@ output_root = "output"
 # Tên máy; bỏ trống thì dùng tên máy tính (hostname).
 # machine_name = "RENDER-01"
 
-# Giới hạn tốc độ đọc NAS (Mbps).
-nas_read_limit_mbps = 60
+# Giới hạn tốc độ đọc NAS trung bình khi clone, đơn vị MB/s (megabyte/giây,
+# 1 MB = 1.000.000 byte) — KHÔNG phải megabit dù tên khóa có "mbps". Mặc định 20.
+nas_read_limit_mbps = 20
 
 # Trọng số chọn clip (tất cả đều tùy chọn).
 [weights]

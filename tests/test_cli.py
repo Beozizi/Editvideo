@@ -351,3 +351,13 @@ def test_clone_retry_failed_clears_marks_and_abort_exits_1(tmp_path, monkeypatch
     assert cli.main(["clone", "--config", cfg, "--retry-failed"]) == 1
     assert seen["todo"] == 2
     assert "Thử lại 2 clip" in capsys.readouterr().out
+
+
+def test_clone_prints_effective_nas_limit(tmp_path, monkeypatch, capsys):
+    from pianoflow import cli
+    from pianoflow.clone import CloneStats
+
+    cfg = _cfg(tmp_path)
+    monkeypatch.setattr(cli, "clone_all", lambda *a, **k: CloneStats())
+    assert cli.main(["clone", "--config", cfg]) == 0
+    assert "Giới hạn đọc NAS: 100000 MB/s" in capsys.readouterr().out

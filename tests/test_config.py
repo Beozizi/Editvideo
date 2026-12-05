@@ -59,3 +59,13 @@ def test_make_tone_fixture(make_tone, ffprobe_json):
     d = ffprobe_json(p)
     assert d["streams"][0]["codec_type"] == "audio"
     assert abs(float(d["format"]["duration"]) - 1.5) < 0.3
+
+
+def test_nas_read_limit_default_is_20_megabytes_per_second(tmp_path):
+    toml = tmp_path / "c.toml"
+    toml.write_text('ffmpeg_dir="a"\nlibrary_root="b"\nclone_root="c"\nshared_dir="d"\n'
+                    'cache_db="e"\noutput_root="f"\n', encoding="utf-8")
+    assert load_settings(toml).nas_read_limit_mbps == 20.0
+    example = Path(__file__).parent.parent / "config.example.toml"
+    text = example.read_text(encoding="utf-8")
+    assert "nas_read_limit_mbps = 20" in text and "MB/s" in text and "megabyte" in text.lower()

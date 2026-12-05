@@ -37,7 +37,7 @@ từ thư mục chứa file cấu hình.
 | `cache_db` | file danh mục clip (SQLite) của máy này |
 | `output_root` | nơi xuất thành phẩm |
 | `machine_name` | tên máy (bỏ trống = tên máy tính) |
-| `nas_read_limit_mbps` | giới hạn tốc độ đọc NAS khi clone (MB/s) |
+| `nas_read_limit_mbps` | giới hạn tốc độ đọc NAS trung bình khi clone, đơn vị **MB/s** (megabyte/giây, không phải megabit — dù tên khóa có "mbps"); mặc định 20 |
 | `[weights]` | trọng số chọn clip; `min_tech_score` = điểm kỹ thuật tối thiểu |
 
 Mọi lệnh đều nhận `--config ĐƯỜNG_DẪN` (mặc định `config.toml` ở thư mục hiện tại).

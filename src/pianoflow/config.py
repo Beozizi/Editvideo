@@ -21,6 +21,11 @@ class Weights:
 
 @dataclass(frozen=True)
 class Settings:
+    """Machine settings from config.toml.
+
+    nas_read_limit_mbps: average NAS read limit while cloning, in MB/s (MEGABYTES per
+    second, 1 MB = 10^6 bytes) despite the "mbps" in the key name (ruling R22). Default 20.
+    """
     ffmpeg_dir: Path
     library_root: Path
     clone_root: Path
@@ -31,6 +36,8 @@ class Settings:
     nas_read_limit_mbps: float
     weights: Weights = field(default_factory=Weights)
 
+
+DEFAULT_NAS_READ_LIMIT_MB_S = 20.0
 
 _PATH_KEYS = ("ffmpeg_dir", "library_root", "clone_root", "shared_dir", "cache_db", "output_root")
 
@@ -50,6 +57,6 @@ def load_settings(path: Path) -> Settings:
     return Settings(
         **{k: resolve(data[k]) for k in _PATH_KEYS},
         machine_name=data.get("machine_name") or socket.gethostname(),
-        nas_read_limit_mbps=float(data.get("nas_read_limit_mbps", 60)),
+        nas_read_limit_mbps=float(data.get("nas_read_limit_mbps", DEFAULT_NAS_READ_LIMIT_MB_S)),
         weights=Weights(**w),
     )

@@ -112,6 +112,7 @@ def cmd_clone(args) -> int:
             n = cat.clear_clone_failed()
             say(f"Thử lại {n} clip từng clone lỗi.")
         todo = len(cat.needs_clone())
+        say(f"Giới hạn đọc NAS: {settings.nas_read_limit_mbps:g} MB/s")
         say(f"Cần clone {todo} clip" + (f" (giới hạn {args.limit})" if args.limit else "") + ".")
         try:
             st = clone_all(ff, settings, cat, night_only=args.night_only, limit=args.limit,
