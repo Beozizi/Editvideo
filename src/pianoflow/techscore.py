@@ -132,14 +132,17 @@ def tech_score(m: TechMetrics) -> float:
 
 
 def score_catalog(ff: FFmpeg, catalog: Catalog, root: Path,
-                  log: Callable[[str], None]) -> int:
+                  log: Callable[[str], None], clone_root: Path | None = None) -> int:
     done = 0
     for rec in catalog.needs_score():
         try:
-            path = Path(root) / (rec.clone_rel or rec.rel_path)
+            if rec.clone_rel and clone_root is not None:
+                path = Path(clone_root) / rec.clone_rel
+            else:
+                path = Path(root) / rec.rel_path
             m = measure(sample_frames(ff, path, rec.duration))
-        except Exception:  # keep going; tech_score stays None so it is retried later
-            log(f"Không chấm được: {rec.rel_path}")
+        except Exception as e:  # keep going; tech_score stays None so it is retried later
+            log(f"Không chấm được: {rec.rel_path} ({e})")
             continue
         rec.tech_score = tech_score(m)
         rec.mean_luma, rec.mean_u, rec.mean_v = m.mean_luma, m.mean_u, m.mean_v

@@ -49,3 +49,48 @@ def test_sample_frames_shape(ff, make_clip):
     clip = make_clip("six", 6)
     fr = sample_frames(ff, clip, 6.0)
     assert fr.shape == (8, 270, 480, 3) and fr.dtype == np.uint8
+
+
+def _rec(rel, clone=None):
+    from fractions import Fraction
+
+    from pianoflow.catalog import ClipRecord, clip_id_for
+
+    return ClipRecord(clip_id=clip_id_for(rel), rel_path=rel, topic="t", size=1, mtime=1.0,
+                      duration=6.0, fps=Fraction(30), width=640, height=360, transfer=None,
+                      primaries=None, keywords=[], clone_rel=clone)
+
+
+def test_score_catalog_paths_and_failure(tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from pianoflow import techscore
+    from pianoflow.catalog import Catalog
+
+    cat = Catalog(tmp_path / "c.db")
+    cat.upsert(_rec("t/a.mp4", clone="a.mov"))
+    cat.upsert(_rec("t/b.mp4"))
+    cat.upsert(_rec("t/bad.mp4"))
+    root, croot = Path("ROOT"), Path("CLONES")
+    seen = []
+
+    def fake(ff, path, duration, *a, **k):
+        seen.append(Path(path))
+        if path.name == "bad.mp4":
+            raise RuntimeError("boom")
+        return _checker()
+
+    monkeypatch.setattr(techscore, "sample_frames", fake)
+    logs = []
+    n = techscore.score_catalog(None, cat, root, logs.append, clone_root=croot)
+    assert n == 2
+    assert croot / "a.mov" in seen and root / "t/b.mp4" in seen
+    assert root / "t/a.mp4" not in seen
+    assert len(logs) == 1 and logs[0].startswith("Không chấm được: t/bad.mp4")
+    assert cat.get(_rec("t/bad.mp4").clip_id).tech_score is None
+    assert cat.get(_rec("t/a.mp4").clip_id).tech_score is not None
+
+    seen.clear()
+    cat.upsert(_rec("t/c.mp4", clone="c.mov"))
+    techscore.score_catalog(None, cat, root, logs.append)  # no clone_root -> source
+    assert root / "t/c.mp4" in seen
