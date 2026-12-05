@@ -1,0 +1,127 @@
+import threading
+from datetime import datetime
+from fractions import Fraction
+from pathlib import Path
+
+import pytest
+
+from pianoflow.catalog import Catalog, ClipRecord, clip_id_for, topic_of
+from pianoflow.clone import (CloneQualityError, ReadThrottle, build_clone, clone_all,
+                             clone_args, clone_rel_for, in_night_window)
+from pianoflow.config import Settings
+from pianoflow.ffmpeg import ProbeInfo
+
+
+def _info(codec="h264", fps=Fraction(30000, 1001)):
+    return ProbeInfo(duration=10.0, fps=fps, width=3840, height=2160, codec=codec,
+                     pix_fmt="yuv420p", transfer="bt709", primaries="bt709",
+                     bitrate=100_000_000, has_audio=False)
+
+
+def test_clone_rel_for():
+    assert clone_rel_for("Québec/a/b.MOV") == "Québec/a/b.mp4"
+
+
+def test_clone_args_prores_uses_cpu_decode():
+    args = clone_args(Path("a.mov"), Path("b.part.mp4"), _info("prores"))
+    assert "-hwaccel" not in args
+    assert "hevc_nvenc" in args and "60M" in args and "main10" in args
+    assert "p010le" in args
+
+
+def test_clone_args_h264_uses_cuda():
+    args = clone_args(Path("a.mp4"), Path("b.part.mp4"), _info("h264"))
+    assert "-hwaccel" in args and "cuda" in args
+    assert any("scale_cuda=format=p010le" in str(a) for a in args)
+    assert "hvc1" in args and "-an" in args
+
+
+def test_throttle_sleeps_to_limit():
+    slept = []
+    t = ReadThrottle(50, sleep=slept.append)
+    t.after_file(100_000_000, 1.0)
+    assert slept and slept[0] == pytest.approx(1.0, abs=0.05)
+
+
+def test_throttle_no_sleep_when_slow():
+    slept = []
+    ReadThrottle(50, sleep=slept.append).after_file(10_000_000, 5.0)
+    assert not slept
+
+
+def test_night_window():
+    assert in_night_window(datetime(2026, 1, 1, 23, 0))
+    assert in_night_window(datetime(2026, 1, 1, 22, 0))
+    assert in_night_window(datetime(2026, 1, 1, 6, 59))
+    assert not in_night_window(datetime(2026, 1, 1, 7, 0))
+    assert not in_night_window(datetime(2026, 1, 1, 12, 0))
+
+
+@pytest.mark.gpu
+def test_build_clone_roundtrip(ff, make_clip, tmp_path):
+    src = make_clip("src", 4)
+    dst = tmp_path / "out" / "Québec" / "src.mp4"
+    res = build_clone(ff, src, dst, ff.probe(src))
+    assert res.psnr >= 40
+    assert dst.exists()
+    assert not list(dst.parent.glob("*.part.mp4"))
+    p = ff.probe(dst)
+    assert p.codec == "hevc" and p.pix_fmt == "yuv420p10le"
+
+
+def _settings(tmp_path, ff):
+    return Settings(ffmpeg_dir=ff.ffmpeg.parent, library_root=tmp_path / "lib",
+                    clone_root=tmp_path / "clones", shared_dir=tmp_path / "sh",
+                    cache_db=tmp_path / "c.db", output_root=tmp_path / "o",
+                    machine_name="t", nas_read_limit_mbps=1e9)
+
+
+def _add(cat, root, path, topic_root):
+    st = path.stat()
+    rel = path.relative_to(root).as_posix()
+    cat.upsert(ClipRecord(clip_id=clip_id_for(rel), rel_path=rel, topic=topic_of(path, root),
+                          size=st.st_size, mtime=st.st_mtime, duration=2.0,
+                          fps=Fraction(30000, 1001), width=640, height=360,
+                          transfer="bt709", primaries="bt709", keywords=[]))
+    return clip_id_for(rel)
+
+
+@pytest.mark.gpu
+def test_clone_all_continues_after_broken_file(ff, make_clip, tmp_path):
+    s = _settings(tmp_path, ff)
+    (s.library_root / "T1").mkdir(parents=True)
+    good = make_clip("good", 3)
+    bad_src = make_clip("bad", 3)
+    g = s.library_root / "T1" / "good.mp4"
+    b = s.library_root / "T1" / "bad.mp4"
+    g.write_bytes(good.read_bytes())
+    data = bad_src.read_bytes()
+    b.write_bytes(data[: len(data) // 3])  # truncated: moov missing
+    cat = Catalog(s.cache_db)
+    gid = _add(cat, s.library_root, g, None)
+    bid = _add(cat, s.library_root, b, None)
+    logs = []
+    st = clone_all(ff, s, cat, night_only=False, limit=None, log=logs.append,
+                   cancel=threading.Event())
+    assert st.added == 1 and st.failed == 1
+    assert cat.get(gid).clone_rel == "T1/good.mp4"
+    assert (s.clone_root / "T1" / "good.mp4").exists()
+    assert cat.get(bid).clone_failed.startswith("Lỗi clone: ")
+    st2 = clone_all(ff, s, cat, night_only=False, limit=None, log=logs.append,
+                    cancel=threading.Event())
+    assert st2.added == 0 and st2.failed == 0
+
+
+def test_clone_all_outside_window(tmp_path, monkeypatch):
+    import pianoflow.clone as c
+    cat = Catalog(tmp_path / "c.db")
+    (tmp_path / "lib" / "T").mkdir(parents=True)
+    p = tmp_path / "lib" / "T" / "a.mp4"
+    p.write_bytes(b"x")
+    _add(cat, tmp_path / "lib", p, None)
+    monkeypatch.setattr(c, "in_night_window", lambda now: False)
+    s = Settings(Path("."), tmp_path / "lib", tmp_path / "cl", tmp_path, tmp_path / "c.db",
+                 tmp_path, "t", 60)
+    st = clone_all(None, s, cat, night_only=True, limit=None, log=lambda m: None,
+                   cancel=threading.Event())
+    assert st.skipped_outside_window == 1 and st.added == 0

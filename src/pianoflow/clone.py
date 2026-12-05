@@ -1,0 +1,203 @@
+"""Clone builder: heavy NAS source -> light HEVC Main10 clone, gentle on the shared NAS."""
+from __future__ import annotations
+
+import os
+import re
+import threading
+import time
+from dataclasses import dataclass, replace
+from datetime import datetime
+from pathlib import Path
+from typing import Callable
+
+from .catalog import Catalog, ClipRecord
+from .config import Settings
+from .ffmpeg import Cancelled, FFmpeg, FFmpegError, ProbeInfo
+from .spec import CLONE_BITRATE, CLONE_MIN_PSNR, NIGHT_END_H, NIGHT_START_H
+
+_GPU_DECODE_CODECS = {"h264", "hevc"}
+_MAXRATE = "80M"
+_BUFSIZE = "120M"
+_EXCERPT_S = 1.0
+_PSNR_Y = re.compile(r"PSNR y:(inf|[0-9.]+)")
+
+
+class CloneQualityError(RuntimeError):
+    pass
+
+
+@dataclass
+class CloneResult:
+    psnr: float
+    seconds: float
+
+
+@dataclass
+class CloneStats:
+    added: int = 0
+    failed: int = 0
+    skipped_outside_window: int = 0
+
+
+def clone_rel_for(rel_path: str) -> str:
+    return Path(rel_path.replace("\\", "/")).with_suffix(".mp4").as_posix()
+
+
+def _colorspace_for(primaries: str | None) -> str | None:
+    if primaries == "bt709":
+        return "bt709"
+    if primaries == "bt2020":
+        return "bt2020nc"
+    return None
+
+
+def clone_args(src: Path, dst: Path, info: ProbeInfo, *, gpu_decode: bool | None = None) -> list[str]:
+    if gpu_decode is None:
+        gpu_decode = info.codec in _GPU_DECODE_CODECS
+    args: list[str] = []
+    if gpu_decode:
+        args += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+    args += ["-i", str(src), "-map", "0:v:0", "-an"]
+    if gpu_decode:
+        args += ["-vf", "scale_cuda=format=p010le"]
+    else:
+        args += ["-pix_fmt", "p010le"]
+    fps = float(info.fps) if info.fps else 30.0
+    args += ["-c:v", "hevc_nvenc", "-preset", "p5", "-profile:v", "main10",
+             "-rc", "vbr", "-b:v", CLONE_BITRATE, "-maxrate", _MAXRATE, "-bufsize", _BUFSIZE,
+             "-g", str(max(1, round(2 * fps))), "-fps_mode", "passthrough"]
+    if info.primaries:
+        args += ["-color_primaries", info.primaries]
+    if info.transfer:
+        args += ["-color_trc", info.transfer]
+    cs = _colorspace_for(info.primaries)
+    if cs:
+        args += ["-colorspace", cs]
+    args += ["-tag:v", "hvc1", "-movflags", "+faststart", "-f", "mp4", str(dst)]
+    return args
+
+
+def _excerpt_starts(duration: float) -> list[float]:
+    if duration < 3.0:
+        return [0.0]
+    return [max(0.0, min(duration * f, duration - _EXCERPT_S - 0.05)) for f in (0.1, 0.5, 0.9)]
+
+
+def _measure_psnr(ff: FFmpeg, src: Path, clone: Path, duration: float,
+                  cancel: threading.Event | None) -> float:
+    worst = float("inf")
+    for start in _excerpt_starts(duration):
+        stderr = ff.run(
+            ["-ss", f"{start:.3f}", "-t", f"{_EXCERPT_S}", "-i", str(src),
+             "-ss", f"{start:.3f}", "-t", f"{_EXCERPT_S}", "-i", str(clone),
+             "-filter_complex",
+             "[0:v]format=yuv420p10le[a];[1:v]format=yuv420p10le[b];[a][b]psnr",
+             "-f", "null", "-"],
+            cancel=cancel)
+        m = _PSNR_Y.search(stderr)
+        if not m:
+            raise CloneQualityError("Không đo được PSNR")
+        worst = min(worst, float(m.group(1)) if m.group(1) != "inf" else float("inf"))
+    return worst
+
+
+def _unlink(p: Path) -> None:
+    try:
+        p.unlink()
+    except FileNotFoundError:
+        pass
+    except OSError:
+        pass
+
+
+def build_clone(ff: FFmpeg, src: Path, dst: Path, info: ProbeInfo,
+                cancel: threading.Event | None = None) -> CloneResult:
+    src, dst = Path(src), Path(dst)
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    part = dst.with_suffix(".part.mp4")
+    t0 = time.monotonic()
+    try:
+        try:
+            ff.run(clone_args(src, part, info), duration_s=info.duration, cancel=cancel)
+        except FFmpegError:
+            if info.codec not in _GPU_DECODE_CODECS:
+                raise
+            # some GPUs/profiles cannot hw-decode (e.g. 10-bit H.264): retry with CPU decode
+            _unlink(part)
+            ff.run(clone_args(src, part, info, gpu_decode=False),
+                   duration_s=info.duration, cancel=cancel)
+        psnr = _measure_psnr(ff, src, part, info.duration, cancel)
+        if psnr < CLONE_MIN_PSNR:
+            raise CloneQualityError(f"PSNR {psnr:.1f} dB < {CLONE_MIN_PSNR:.0f} dB")
+        os.replace(part, dst)
+    except BaseException:
+        _unlink(part)
+        raise
+    return CloneResult(psnr=psnr, seconds=time.monotonic() - t0)
+
+
+def in_night_window(now: datetime) -> bool:
+    h = now.hour
+    return h >= NIGHT_START_H or h < NIGHT_END_H
+
+
+class ReadThrottle:
+    """Keeps the average NAS read rate at or below limit_mbps (megabytes/s, 1 MB = 1e6 B)."""
+
+    def __init__(self, limit_mbps: float, sleep: Callable[[float], None] = time.sleep):
+        self.limit_bps = max(limit_mbps, 1e-9) * 1_000_000
+        self._sleep = sleep
+
+    def after_file(self, nbytes: int, elapsed_s: float) -> None:
+        wait = nbytes / self.limit_bps - elapsed_s
+        if wait > 0:
+            self._sleep(wait)
+
+
+def _topic_order(recs: list[ClipRecord]) -> list[ClipRecord]:
+    totals: dict[str, int] = {}
+    for r in recs:
+        totals[r.topic] = totals.get(r.topic, 0) + r.size
+    return sorted(recs, key=lambda r: (-totals[r.topic], r.topic, r.rel_path))
+
+
+def clone_all(ff: FFmpeg, settings: Settings, catalog: Catalog, *, night_only: bool,
+              limit: int | None, log: Callable[[str], None],
+              cancel: threading.Event | None = None) -> CloneStats:
+    stats = CloneStats()
+    todo = _topic_order(catalog.needs_clone())
+    throttle = ReadThrottle(settings.nas_read_limit_mbps)
+    done = 0
+    for i, rec in enumerate(todo):
+        if cancel is not None and cancel.is_set():
+            log("Đã hủy clone.")
+            break
+        if limit is not None and done >= limit:
+            break
+        if night_only and not in_night_window(datetime.now()):
+            stats.skipped_outside_window = len(todo) - i
+            log(f"Ngoài khung giờ đêm, dừng clone ({stats.skipped_outside_window} clip còn lại).")
+            break
+        done += 1
+        src = Path(settings.library_root) / rec.rel_path
+        clone_rel = clone_rel_for(rec.rel_path)
+        dst = Path(settings.clone_root) / clone_rel
+        t0 = time.monotonic()
+        try:
+            info = ff.probe(src)
+            res = build_clone(ff, src, dst, info, cancel)
+        except Cancelled:
+            log("Đã hủy clone.")
+            break
+        except Exception as e:  # one broken file must not stop the batch
+            detail = getattr(e, "stderr_tail", "") or ""
+            msg = f"Lỗi clone: {e}" + (f" | {detail.strip().splitlines()[-1]}" if detail.strip() else "")
+            catalog.upsert(replace(rec, clone_failed=msg))
+            stats.failed += 1
+            log(f"{msg} ({rec.rel_path})")
+            continue
+        catalog.upsert(replace(rec, clone_rel=clone_rel, clone_failed=None))
+        stats.added += 1
+        log(f"Đã clone {rec.rel_path} (PSNR {res.psnr:.1f} dB, {res.seconds:.0f}s)")
+        throttle.after_file(rec.size, time.monotonic() - t0)
+    return stats
