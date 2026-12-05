@@ -406,6 +406,11 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
         for m in report.messages:
             say(f"  - {m}")
         return EXIT_ERR
+    if getattr(args, "no_usage", False):  # tools/dryrun_3h.py: engine test, never published
+        say("Không ghi lịch sử dùng clip (chạy thử engine).")
+        shutil.rmtree(work, ignore_errors=True)
+        say(f"KẾT QUẢ: ĐẠT. Thành phẩm trong {out_dir}")
+        return EXIT_OK
     try:
         SharedStore(settings.shared_dir, settings.machine_name).add_usage(
             req.name, [it.clip_id for it in plan.items])

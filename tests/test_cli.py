@@ -592,3 +592,18 @@ def test_unexpected_exception_log_falls_back_to_cwd(tmp_path, monkeypatch, capsy
     assert cli.main(["scan", "--config", str(tmp_path / "khong_co.toml")]) == 1
     assert list(tmp_path.glob("pianoflow_loi_*.log"))
     assert "Lỗi không mong muốn: KeyError" in capsys.readouterr().out
+
+
+def test_cmd_render_no_usage_for_engine_dryrun(fake_render, tmp_path):
+    import argparse
+
+    from pianoflow import cli
+    from pianoflow.shared import SharedStore
+
+    cfg = _cfg(tmp_path)
+    timings = {}
+    args = argparse.Namespace(config=cfg, plan=str(_fake_plan_file(tmp_path)), backend="auto",
+                              allow_short=False, overwrite=False, no_usage=True)
+    assert cli.cmd_render(args, timings) == 0
+    assert SharedStore(tmp_path / "shared", "x").last_used() == {}
+    assert "Tổng" in timings and "Xuất XML" in timings
