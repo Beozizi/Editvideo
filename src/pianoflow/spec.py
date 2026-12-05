@@ -2,10 +2,10 @@
 
 # Clone (HEVC Main10 4K, original fps, no audio)
 CLONE_BITRATE = "60M"  # nominal average (documentation); encode is constant-quality
-CLONE_CQ = 14  # measured on real 4K ProRes (>=40.5 dB needs ~145 Mbps); see task-5 report
-CLONE_MAXRATE = "150M"
-CLONE_BUFSIZE = "225M"
-CLONE_MIN_PSNR = 40.0
+CLONE_CQ = 20
+CLONE_MAXRATE = "80M"
+CLONE_BUFSIZE = "120M"
+CLONE_MIN_PSNR = 37.5  # gate catches broken encodes, not grain; see ruling R7
 
 # Output (3840x2160 HEVC Main10, p010le, VBR)
 OUT_BITRATE = "40M"

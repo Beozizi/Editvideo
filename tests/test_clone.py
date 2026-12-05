@@ -10,6 +10,7 @@ from pianoflow.clone import (CloneQualityError, ReadThrottle, build_clone, clone
                              clone_args, clone_rel_for, in_night_window)
 from pianoflow.config import Settings
 from pianoflow.ffmpeg import ProbeInfo
+from pianoflow.spec import CLONE_BUFSIZE, CLONE_CQ, CLONE_MAXRATE, CLONE_MIN_PSNR
 
 
 def _info(codec="h264", fps=Fraction(30000, 1001)):
@@ -29,6 +30,9 @@ def test_clone_args_prores_uses_cpu_decode():
     assert "hevc_nvenc" in args and "-cq" in args and "main10" in args
     assert "-b:v" in args and args[args.index("-b:v") + 1] == "0"
     assert "tv" in args  # color_range
+    assert args[args.index("-cq") + 1] == str(CLONE_CQ)
+    assert args[args.index("-maxrate") + 1] == CLONE_MAXRATE
+    assert args[args.index("-bufsize") + 1] == CLONE_BUFSIZE
     assert "p010le" in args
 
 
@@ -65,7 +69,7 @@ def test_build_clone_roundtrip(ff, make_clip, tmp_path):
     src = make_clip("src", 4)
     dst = tmp_path / "out" / "Québec" / "src.mp4"
     res = build_clone(ff, src, dst, ff.probe(src))
-    assert res.psnr >= 40
+    assert res.psnr >= CLONE_MIN_PSNR
     assert dst.exists()
     assert not list(dst.parent.glob("*.part.mp4"))
     p = ff.probe(dst)
@@ -142,7 +146,10 @@ def test_build_clone_real_4k_samples(ff, tmp_path, name):
     info = ff.probe(src)
     dst = tmp_path / (name + ".mp4")
     res = build_clone(ff, src, dst, info)
-    assert res.psnr >= 40
+    mbps = dst.stat().st_size * 8 / info.duration / 1e6
+    print(f"{name}: psnr={res.psnr:.2f} dB, {mbps:.1f} Mbps")
+    assert res.psnr >= CLONE_MIN_PSNR
+    assert mbps <= 85
     out = ff.probe(dst)
     assert out.codec == "hevc" and out.pix_fmt == "yuv420p10le"
     assert out.fps == info.fps
