@@ -108,6 +108,9 @@ def cmd_clone(args) -> int:
     cat = Catalog(settings.cache_db)
     cancel = threading.Event()
     try:
+        if args.retry_failed:
+            n = cat.clear_clone_failed()
+            say(f"Thử lại {n} clip từng clone lỗi.")
         todo = len(cat.needs_clone())
         say(f"Cần clone {todo} clip" + (f" (giới hạn {args.limit})" if args.limit else "") + ".")
         try:
@@ -120,9 +123,11 @@ def cmd_clone(args) -> int:
         say(f"Xong clone: {st.added} thành công, {st.failed} lỗi"
             + (f", {st.skipped_outside_window} để lại vì ngoài khung giờ đêm"
                if st.skipped_outside_window else "") + ".")
+        if st.failed:
+            say("Các clip lỗi sẽ được bỏ qua ở lần chạy sau; dùng --retry-failed để thử lại.")
     finally:
         cat.close()
-    return EXIT_OK
+    return EXIT_ERR if st.aborted else EXIT_OK
 
 
 def cmd_score(args) -> int:
@@ -397,6 +402,8 @@ def build_parser() -> argparse.ArgumentParser:
     s = sub.add_parser("clone", parents=[common], help="tạo bản clone HEVC nhẹ cho clip mới")
     s.add_argument("--night-only", action="store_true", help="chỉ chạy trong khung giờ đêm")
     s.add_argument("--limit", type=int, default=None, help="tối đa N clip lần này")
+    s.add_argument("--retry-failed", action="store_true",
+                   help="xóa đánh dấu lỗi của mọi clip rồi thử clone lại chúng")
     s.set_defaults(func=cmd_clone)
 
     s = sub.add_parser("score", parents=[common], help="chấm điểm kỹ thuật các clip")

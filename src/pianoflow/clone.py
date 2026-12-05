@@ -1,8 +1,10 @@
 """Clone builder: heavy NAS source -> light HEVC Main10 clone, gentle on the shared NAS."""
 from __future__ import annotations
 
+import errno
 import os
 import re
+import shutil
 import threading
 import time
 from dataclasses import dataclass, replace
@@ -36,6 +38,11 @@ class CloneStats:
     added: int = 0
     failed: int = 0
     skipped_outside_window: int = 0
+    aborted: str | None = None  # Vietnamese reason when the batch was stopped early
+
+
+MAX_CONSECUTIVE_FAILURES = 5
+MIN_FREE_BYTES = 2 * 10**9  # free space needed on clone_root before each file
 
 
 def clone_rel_for(rel_path: str) -> str:
@@ -171,12 +178,86 @@ def _topic_order(recs: list[ClipRecord]) -> list[ClipRecord]:
     return sorted(recs, key=lambda r: (-totals[r.topic], r.topic, r.rel_path))
 
 
+def _reachable(path: Path) -> bool:
+    try:
+        return Path(path).is_dir()
+    except OSError:
+        return False
+
+
+def _free_bytes(path: Path) -> int:
+    return shutil.disk_usage(path).free
+
+
+_DISK_FULL = re.compile(r"No space left on device|not enough space on the disk|"
+                        r"disk is full|ENOSPC", re.I)
+
+
+def _is_disk_full(e: BaseException) -> bool:
+    if isinstance(e, OSError) and (e.errno == errno.ENOSPC
+                                   or getattr(e, "winerror", None) in (39, 112)):
+        return True
+    text = f"{e} {getattr(e, 'stderr_tail', '') or ''}"
+    return bool(_DISK_FULL.search(text))
+
+
+def _batch_problem(settings: Settings) -> str | None:
+    """A reason (Vietnamese) why no clone can succeed right now, else None."""
+    lib, dst = Path(settings.library_root), Path(settings.clone_root)
+    if not _reachable(lib):
+        return f"Không truy cập được thư viện footage (NAS): {lib}"
+    try:
+        dst.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        pass
+    if not _reachable(dst):
+        return f"Không truy cập được thư mục clone: {dst}"
+    return None
+
+
+def _low_space(settings: Settings) -> str | None:
+    try:
+        free = _free_bytes(Path(settings.clone_root))
+    except OSError as e:
+        return f"Không kiểm tra được dung lượng thư mục clone ({e})"
+    if free < MIN_FREE_BYTES:
+        return (f"Ổ chứa thư mục clone sắp đầy: còn {free / 1e9:.1f} GB, cần ít nhất "
+                f"{MIN_FREE_BYTES / 1e9:.0f} GB")
+    return None
+
+
 def clone_all(ff: FFmpeg, settings: Settings, catalog: Catalog, *, night_only: bool,
               limit: int | None, log: Callable[[str], None],
               cancel: threading.Event | None = None) -> CloneStats:
+    """Clone every clip that still needs it.
+
+    A failure is only recorded on the clip (clone_failed, skipped by later runs) when it
+    looks specific to that file. The batch is aborted and nothing is marked when the NAS
+    or the clone folder is unreachable, the disk is full, free space is below 2 GB, or
+    MAX_CONSECUTIVE_FAILURES clips fail in a row (a systemic problem, not broken files).
+    """
     stats = CloneStats()
     todo = _topic_order(catalog.needs_clone())
     throttle = ReadThrottle(settings.nas_read_limit_mbps)
+
+    def abort(reason: str) -> CloneStats:
+        stats.aborted = reason
+        log(f"DỪNG CLONE: {reason}. Không đánh dấu lỗi clip nào; sửa sự cố rồi chạy lại "
+            "lệnh clone.")
+        return stats
+
+    if todo:
+        problem = _batch_problem(settings)
+        if problem:
+            return abort(problem)
+    pending: list[tuple[ClipRecord, str]] = []  # failures not yet recorded (maybe systemic)
+
+    def flush() -> None:
+        for r, m in pending:
+            catalog.upsert(replace(r, clone_failed=m))
+            stats.failed += 1
+        pending.clear()
+
     done = 0
     for i, rec in enumerate(todo):
         if cancel is not None and cancel.is_set():
@@ -188,6 +269,10 @@ def clone_all(ff: FFmpeg, settings: Settings, catalog: Catalog, *, night_only: b
             stats.skipped_outside_window = len(todo) - i
             log(f"Ngoài khung giờ đêm, dừng clone ({stats.skipped_outside_window} clip còn lại).")
             break
+        space = _low_space(settings)
+        if space:
+            flush()
+            return abort(space)
         done += 1
         src = Path(settings.library_root) / rec.rel_path
         clone_rel = clone_rel_for(rec.rel_path)
@@ -200,15 +285,27 @@ def clone_all(ff: FFmpeg, settings: Settings, catalog: Catalog, *, night_only: b
             log("Đã hủy clone.")
             break
         except Exception as e:  # one broken file must not stop the batch
+            if _is_disk_full(e):
+                flush()
+                return abort("Ổ đĩa đầy (hết dung lượng khi ghi file clone)")
+            problem = _batch_problem(settings)
+            if problem:
+                flush()
+                return abort(problem)
             detail = getattr(e, "stderr_tail", "") or ""
             msg = f"Lỗi clone: {e}" + (f" | {detail.strip().splitlines()[-1]}" if detail.strip() else "")
-            catalog.upsert(replace(rec, clone_failed=msg))
-            stats.failed += 1
+            pending.append((rec, msg))
             log(f"{msg} ({rec.rel_path})")
+            if len(pending) >= MAX_CONSECUTIVE_FAILURES:
+                pending.clear()
+                return abort(f"{MAX_CONSECUTIVE_FAILURES} clip liên tiếp bị lỗi — có thể NAS, "
+                             "GPU hoặc ffmpeg đang gặp sự cố chung")
             throttle.after_file(rec.size, time.monotonic() - t0)
             continue
+        flush()  # a success in between: the earlier failures were specific to those files
         catalog.upsert(replace(rec, clone_rel=clone_rel, clone_failed=None))
         stats.added += 1
         log(f"Đã clone {rec.rel_path} (PSNR {res.psnr:.1f} dB, {res.seconds:.0f}s)")
         throttle.after_file(rec.size, time.monotonic() - t0)
+    flush()
     return stats

@@ -325,3 +325,29 @@ def test_render_cuda_cpu_fallback_warns_colour_matching_off(fake_render, tmp_pat
     assert main(["render", str(_fake_plan_file(tmp_path)), "--config", cfg]) == 0
     out = capsys.readouterr().out
     assert "CẢNH BÁO" in out and "cân màu" in out
+
+
+def test_clone_retry_failed_clears_marks_and_abort_exits_1(tmp_path, monkeypatch, capsys):
+    from dataclasses import replace
+
+    from pianoflow import cli
+    from pianoflow.clone import CloneStats
+
+    cfg = _cfg(tmp_path)
+    _fake_catalog(tmp_path, n=2)
+    cat = Catalog(tmp_path / "cache" / "pf.db")
+    for r in cat.all():
+        cat.upsert(replace(r, clone_rel=None, clone_failed="Lỗi clone: x"))
+    cat.close()
+    seen = {}
+
+    def fake_clone_all(ff, settings, catalog, **k):
+        seen["todo"] = len(catalog.needs_clone())
+        return CloneStats(aborted="NAS mất kết nối")
+
+    monkeypatch.setattr(cli, "clone_all", fake_clone_all)
+    assert cli.main(["clone", "--config", cfg]) == 1
+    assert seen["todo"] == 0
+    assert cli.main(["clone", "--config", cfg, "--retry-failed"]) == 1
+    assert seen["todo"] == 2
+    assert "Thử lại 2 clip" in capsys.readouterr().out

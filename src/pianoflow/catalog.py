@@ -189,6 +189,14 @@ class Catalog:
     def needs_clone(self) -> list[ClipRecord]:
         return self._query("WHERE clone_rel IS NULL AND clone_failed IS NULL")
 
+    def clear_clone_failed(self) -> int:
+        """Forget every clone failure so the next clone run retries those clips."""
+        with self._lock:
+            cur = self._db.execute(
+                "UPDATE clips SET clone_failed = NULL WHERE clone_failed IS NOT NULL")
+            self._db.commit()
+            return cur.rowcount
+
     def needs_score(self) -> list[ClipRecord]:
         return self._query("WHERE tech_score IS NULL")
 
