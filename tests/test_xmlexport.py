@@ -84,3 +84,56 @@ def test_xmeml_points_to_originals(tmp_path):
     ids = [f.get("id") for f in root.iter("file")]
     defined = [f for f in root.iter("file") if f.find("pathurl") is not None]
     assert len(defined) == len(set(ids)) == 7
+
+
+def _all_clips(root):
+    return list(root.iter("clipitem"))
+
+
+def test_music_tail_no_negative_clip(tmp_path):
+    plan = _plan(n=5, length=20.0)  # total 95 s
+    plan.total_s = 135.0
+    tr = [Track(Path(r"D:\Music\m%d.mp3" % i), 70.0, -14.0) for i in range(3)]
+    out = tmp_path / "t.xml"
+    export_xmeml(plan, MusicPlan(tracks=tr, total_s=135.0, shortfall_s=0.0), LIB, out)
+    root = ET.parse(out).getroot()
+    a1 = root.find("sequence/media/audio/track")
+    clips = a1.findall("clipitem")
+    assert len(clips) == 2  # 3rd would start at 134 s, cut 135.5 s > total
+    for c in _all_clips(root):
+        assert int(c.find("start").text) < int(c.find("end").text)
+    assert int(clips[-1].find("end").text) == round(135.0 * 30000 / 1001)
+
+
+def test_file_reuse_defined_once(tmp_path):
+    plan = _plan(n=3)
+    for it in plan.items:
+        it.rel_path = "same.mov"
+    _, out, root = _export(tmp_path, plan)
+    clips = root.find("sequence/media/video/track").findall("clipitem")
+    assert clips[0].find("file/pathurl") is not None
+    for c in clips[1:]:
+        f = c.find("file")
+        assert f.get("id") == clips[0].find("file").get("id")
+        assert len(f) == 0
+
+
+def test_no_speed_change_and_dissolve_frames(tmp_path):
+    for fps, tb in ((Fraction(25), 25), (NTSC, 30)):
+        plan = _plan(fps=fps)
+        for it in plan.items:
+            it.src_fps = fps
+        _, _, root = _export(tmp_path, plan)
+        v1 = root.find("sequence/media/video/track")
+        for c in v1.findall("clipitem"):
+            assert (int(c.find("out").text) - int(c.find("in").text)
+                    == int(c.find("end").text) - int(c.find("start").text))
+            assert int(c.find("start").text) < int(c.find("end").text)
+        for t in v1.findall("transitionitem"):
+            assert int(t.find("end").text) - int(t.find("start").text) == tb
+        a1 = root.find("sequence/media/audio/track")
+        for c in a1.findall("clipitem"):
+            assert (int(c.find("out").text) - int(c.find("in").text)
+                    == int(c.find("end").text) - int(c.find("start").text))
+        for t in a1.findall("transitionitem"):
+            assert int(t.find("end").text) - int(t.find("start").text) == 3 * tb

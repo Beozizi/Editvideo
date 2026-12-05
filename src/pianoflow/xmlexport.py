@@ -65,10 +65,10 @@ def _frames(seconds: float, fps: Fraction) -> int:
 
 
 def _transition(cut: int, dur_s: float, fps: Fraction, audio: bool) -> ET.Element:
-    half = _frames(dur_s / 2, fps)
+    total = _frames(dur_s, fps)  # whole transition length; odd remainder goes after the cut
     ti = ET.Element("transitionitem")
-    _t(ti, "start", cut - half)
-    _t(ti, "end", cut + half)
+    _t(ti, "start", cut - total // 2)
+    _t(ti, "end", cut - total // 2 + total)
     _t(ti, "alignment", "center")
     _rate_el(ti, fps)
     eff = ET.SubElement(ti, "effect")
@@ -92,7 +92,7 @@ def _layout(lengths: list[float], overlap: float, total_s: float, fps: Fraction)
         starts.append(acc)
         acc += ln - overlap
     n = len(lengths)
-    out = []
+    out = []  # every entry must satisfy start < end
     for k in range(n):
         first, last = k == 0, k == n - 1
         s = 0 if first else _frames(starts[k] + overlap / 2, fps)
@@ -126,8 +126,11 @@ def _video_track(parent: ET.Element, plan: Plan, library_root: Path) -> None:
         _rate_el(ci, sf)
         _t(ci, "start", s)
         _t(ci, "end", e)
-        _t(ci, "in", round((it.src_in + lead) * sf))
-        _t(ci, "out", round((it.src_out - tail) * sf))
+        in_f = round((it.src_in + lead) * sf)
+        # same rate: source length must equal timeline length (else FCP7 reads a speed change)
+        out_f = in_f + (e - s) if sf == fps else round((it.src_out - tail) * sf)
+        _t(ci, "in", in_f)
+        _t(ci, "out", out_f)
         fid = seen.get(it.rel_path)
         if fid:
             ET.SubElement(ci, "file", id=fid)
@@ -151,7 +154,7 @@ def _audio_track(parent: ET.Element, plan: Plan, music: MusicPlan) -> None:
     track = ET.SubElement(parent, "track")
     keep, acc = [], 0.0  # drop tracks that would start after the programme ends
     for t in music.tracks:
-        if keep and acc >= plan.total_s:
+        if keep and acc + MUSIC_XFADE_S / 2 >= plan.total_s:
             break
         keep.append(t)
         acc += t.duration - MUSIC_XFADE_S
@@ -160,7 +163,6 @@ def _audio_track(parent: ET.Element, plan: Plan, music: MusicPlan) -> None:
     for k, (t, (s, e, lead, tail)) in enumerate(zip(keep, lay)):
         full = _frames(t.duration, fps)
         in_f = _frames(lead, fps)
-        last = k == len(keep) - 1
         ci = ET.Element("clipitem", id=f"clipitem-a{k + 1}")
         _t(ci, "name", t.path.name)
         _t(ci, "enabled", "TRUE")
@@ -169,8 +171,7 @@ def _audio_track(parent: ET.Element, plan: Plan, music: MusicPlan) -> None:
         _t(ci, "start", s)
         _t(ci, "end", e)
         _t(ci, "in", in_f)
-        # the last track is cut at the programme end, the others lose half a crossfade
-        _t(ci, "out", min(full, in_f + (e - s)) if last else _frames(t.duration - tail, fps))
+        _t(ci, "out", in_f + (e - s))  # file rate == sequence rate: no speed change
         f = ET.SubElement(ci, "file", id=f"file-a{k + 1}")
         _t(f, "name", t.path.name)
         _t(f, "pathurl", pathurl_for(t.path))
