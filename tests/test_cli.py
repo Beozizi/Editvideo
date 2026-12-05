@@ -19,6 +19,7 @@ def _ffdir_or_skip() -> Path:
 def _write_config(tmp_path: Path, library: Path, min_tech: float = 0.0) -> Path:
     ffdir = _ffdir_or_skip()
     cfg = tmp_path / "config.toml"
+    (tmp_path / "shared").mkdir(exist_ok=True)
     p = lambda x: str(x).replace("\\", "/")  # noqa: E731
     cfg.write_text(
         f'ffmpeg_dir = "{p(ffdir)}"\n'
@@ -370,3 +371,44 @@ def test_render_notes_skipped_colour_selftest(fake_render, tmp_path, capsys):
     cfg = _cfg(tmp_path)
     assert main(["render", str(_fake_plan_file(tmp_path)), "--config", cfg]) == 0
     assert "bỏ qua tự kiểm tra màu" in capsys.readouterr().out
+
+
+def _plan_args(cfg, tmp_path, *extra):
+    music = tmp_path / "m"
+    music.mkdir(exist_ok=True)
+    return ["plan", "--config", cfg, "--name", "Phim", "--topics", "Zermatt", "--music",
+            str(music), "-o", str(tmp_path / "p.json"), *extra]
+
+
+def test_plan_refuses_unreachable_shared_dir(tmp_path, monkeypatch, capsys):
+    from pianoflow import cli, music
+
+    cfg = _cfg(tmp_path)
+    _fake_catalog(tmp_path)
+    shutil.rmtree(tmp_path / "shared")
+    monkeypatch.setattr(music, "prepare_music",
+                        lambda *a, **k: music.MusicPlan([], 0.0, 0.0))
+    assert cli.main(_plan_args(cfg, tmp_path)) == 1
+    out = capsys.readouterr().out
+    assert "thư mục chia sẻ" in out and "--no-shared" in out
+    assert not (tmp_path / "p.json").exists()
+    rc = cli.main(_plan_args(cfg, tmp_path, "--no-shared"))
+    assert rc in (0, 2)
+    out = capsys.readouterr().out
+    assert "CẢNH BÁO" in out and "lịch sử" in out
+    assert (tmp_path / "p.json").exists()
+
+
+def test_render_usage_write_failure_is_not_fatal(fake_render, tmp_path, monkeypatch, capsys):
+    from pianoflow.cli import main
+    from pianoflow.shared import SharedStore
+
+    def boom(self, *a, **k):
+        raise OSError("mất kết nối")
+
+    monkeypatch.setattr(SharedStore, "add_usage", boom)
+    cfg = _cfg(tmp_path)
+    assert main(["render", str(_fake_plan_file(tmp_path)), "--config", cfg]) == 0
+    out = capsys.readouterr().out
+    assert "Cảnh báo" in out and "lịch sử dùng clip" in out
+    assert not (tmp_path / "output" / "Phim" / "_work").exists()

@@ -84,6 +84,9 @@ pianoflow plan --config config.toml --name "Thụy Sĩ mùa đông" --topics "Ze
 - `--duration` dạng `H:MM:SS` (mặc định `3:00:00`); `--lut` tùy chọn.
 - Chọn clip tốt nhất, **không lặp clip** trong một video, ưu tiên clip lâu chưa dùng.
 - In số clip, số clip phần mở đầu, tổng thời lượng, fps.
+- Cần truy cập được `shared_dir` (đánh giá và lịch sử dùng clip của cả nhóm); nếu không,
+  lệnh dừng với mã **1**. `--no-shared` vẫn lập kế hoạch nhưng **bỏ qua** đánh giá/loại clip
+  và lịch sử dùng — chỉ dùng khi chắc chắn.
 - Nếu footage hoặc nhạc **thiếu** so với thời lượng yêu cầu: in cảnh báo có chữ "thiếu" và
   thoát với mã **2**; file kế hoạch vẫn được lưu để xem. Thêm footage/chủ đề/nhạc hoặc giảm
   thời lượng rồi chạy lại.

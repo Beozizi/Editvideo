@@ -204,10 +204,26 @@ def cmd_plan(args) -> int:
         clips = cat.by_topics(topics)
     finally:
         cat.close()
-    shared = SharedStore(settings.shared_dir, settings.machine_name)
+    if args.no_shared:
+        say("CẢNH BÁO: --no-shared — BỎ QUA đánh giá/loại clip và lịch sử dùng clip của cả "
+            "nhóm. Kế hoạch này có thể chọn clip đã bị loại hoặc vừa dùng ở video khác.")
+        ratings, last_used = {}, {}
+    else:
+        shared_dir = Path(settings.shared_dir)
+        try:
+            if not shared_dir.is_dir():
+                raise OSError("không tồn tại")
+            next(iter(shared_dir.iterdir()), None)
+        except OSError as e:
+            raise CliError(f"Không truy cập được thư mục chia sẻ {shared_dir} ({e}). Không lập "
+                           "kế hoạch vì sẽ thiếu đánh giá và lịch sử dùng clip của nhóm. Kiểm "
+                           "tra mạng/cấu hình 'shared_dir', hoặc thêm --no-shared nếu chắc chắn "
+                           "muốn bỏ qua.") from e
+        shared = SharedStore(shared_dir, settings.machine_name)
+        ratings, last_used = shared.ratings(), shared.last_used()
     req = PlanRequest(name=args.name, topics=topics, theme_text=args.theme, duration_s=duration,
                       lut=str(lut) if lut else None, music_dir=str(music_dir))
-    plan = build_plan(req, clips, shared.ratings(), shared.last_used(), settings.weights,
+    plan = build_plan(req, clips, ratings, last_used, settings.weights,
                       now=datetime.now(timezone.utc))
     say(f"Kế hoạch '{args.name}': {len(plan.items)} clip, mở đầu {plan.opening_count} clip, "
         f"tổng {_fmt_hms(plan.total_s)}, {float(plan.fps):.3f} fps.")
@@ -360,8 +376,12 @@ def cmd_render(args) -> int:
         for m in report.messages:
             say(f"  - {m}")
         return EXIT_ERR
-    SharedStore(settings.shared_dir, settings.machine_name).add_usage(
-        req.name, [it.clip_id for it in plan.items])
+    try:
+        SharedStore(settings.shared_dir, settings.machine_name).add_usage(
+            req.name, [it.clip_id for it in plan.items])
+    except Exception as e:  # noqa: BLE001 - the video itself is finished and verified
+        say(f"Cảnh báo: không ghi được lịch sử dùng clip vào {settings.shared_dir} ({e}). "
+            "Video vẫn ĐẠT; báo người quản lý để các video sau không chọn lại các clip này.")
     shutil.rmtree(work, ignore_errors=True)
     say(f"KẾT QUẢ: ĐẠT. Thành phẩm trong {out_dir}")
     return EXIT_OK
@@ -422,6 +442,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--lut", default=None, help="file LUT .cube (tùy chọn)")
     s.add_argument("--music", required=True, help="thư mục nhạc")
     s.add_argument("-o", "--output", required=True, help="file kế hoạch .json để lưu")
+    s.add_argument("--no-shared", action="store_true",
+                   help="vẫn lập kế hoạch khi không truy cập được thư mục chia sẻ "
+                        "(bỏ qua đánh giá và lịch sử dùng clip)")
     s.set_defaults(func=cmd_plan)
 
     s = sub.add_parser("render", parents=[common], help="dựng video từ file kế hoạch")
