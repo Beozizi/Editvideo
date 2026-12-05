@@ -1,0 +1,188 @@
+"""Output verification: colour self-test (before render), duration/frames/black/VMAF checks
+(after render) and a Vietnamese text report."""
+from __future__ import annotations
+
+import logging
+import math
+import re
+import subprocess
+from dataclasses import dataclass, field, replace
+from fractions import Fraction
+from pathlib import Path
+
+from .ffmpeg import FFmpeg, FFmpegError
+from .planner import Plan, timeline_length
+from .render import (
+    Backend,
+    ColorTags,
+    Segment,
+    SegPiece,
+    count_frames,
+    filter_path,
+    piece_filter,
+    probe_color_tags,
+    segment_args,
+)
+from .spec import (
+    BLACK_MAX_S,
+    COLOR_UV_TOL,
+    DISSOLVE_S,
+    DURATION_TOL_S,
+    OUT_HEIGHT,
+    OUT_WIDTH,
+    VMAF_MIN,
+)
+
+log = logging.getLogger(__name__)
+
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_STEP_TIMEOUT_S = 600
+
+
+class VerifyError(RuntimeError):
+    pass
+
+
+@dataclass
+class VerifyReport:
+    ok: bool
+    duration_s: float
+    expected_s: float
+    frames: int
+    expected_frames: int
+    black_intervals: list[tuple[float, float]] = field(default_factory=list)
+    color_deltas: list[float] = field(default_factory=list)
+    vmaf: float | None = None
+    messages: list[str] = field(default_factory=list)
+
+
+def _run_ff(ff: FFmpeg, args: list, timeout: float = _STEP_TIMEOUT_S) -> str:
+    """Run ffmpeg with a hard timeout; return stderr (filters log there)."""
+    cmd = [str(ff.ffmpeg), "-hide_banner", "-nostdin", "-nostats", "-y", *[str(a) for a in args]]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
+                           errors="replace", creationflags=_NO_WINDOW, timeout=timeout)
+    except subprocess.TimeoutExpired as e:
+        raise FFmpegError(f"ffmpeg quá thời gian chờ ({timeout:.0f} s)") from e
+    except OSError as e:
+        raise FFmpegError(f"không chạy được ffmpeg: {e}") from e
+    if r.returncode != 0:
+        tail = "\n".join(r.stderr.splitlines()[-40:])
+        raise FFmpegError(f"ffmpeg exited with code {r.returncode}", tail)
+    return r.stderr
+
+
+# ------------------------------------------------------------------------ black detection
+
+_BLACK_RE = re.compile(r"black_start:(\d+(?:\.\d+)?)\s+black_end:(\d+(?:\.\d+)?)")
+
+
+def detect_black(ff: FFmpeg, path: Path) -> list[tuple[float, float]]:
+    """Black intervals >= 0.5 s on a 480-px-wide downscale (cheap on a 3 h 4K file)."""
+    err = _run_ff(ff, ["-i", path, "-an", "-vf",
+                       "scale=480:-2,blackdetect=d=0.5:pix_th=0.05", "-f", "null", "-"],
+                  timeout=4 * 3600)
+    return [(float(a), float(b)) for a, b in _BLACK_RE.findall(err)]
+
+
+# ------------------------------------------------------------------------ verify_output
+
+def verify_output(ff: FFmpeg, out_mp4: Path, plan: Plan, color_deltas: list[float],
+                  vmaf_reference: tuple[Path, float] | None) -> VerifyReport:
+    expected_s = float(plan.total_s or timeline_length(plan.items))
+    fps = Fraction(plan.fps)
+    expected_frames = round(expected_s * fps)
+    msgs: list[str] = []
+    ok = True
+
+    info = ff.probe(out_mp4)
+    dur = info.duration
+    if abs(dur - expected_s) > DURATION_TOL_S:
+        ok = False
+        msgs.append(f"Sai thời lượng: file dài {dur:.2f} s, kế hoạch {expected_s:.2f} s "
+                    f"(cho phép lệch ±{DURATION_TOL_S:g} s).")
+    frames = count_frames(ff, out_mp4)
+    if frames != expected_frames:
+        ok = False
+        msgs.append(f"Sai số khung hình: có {frames}, cần {expected_frames}.")
+
+    black = detect_black(ff, out_mp4)
+    bad = [(s, e) for s, e in black if e - s >= BLACK_MAX_S]
+    for s, e in bad:
+        ok = False
+        msgs.append(f"Có đoạn đen {e - s:.2f} s tại {s:.2f} s.")
+
+    worst = max(color_deltas, default=0.0)
+    if worst > COLOR_UV_TOL:
+        ok = False
+        msgs.append(f"Sai lệch màu {worst:.2f} vượt ngưỡng {COLOR_UV_TOL:g} (đơn vị 10-bit).")
+
+    vmaf: float | None = None
+    if vmaf_reference is not None:
+        if not ff.has_filter("libvmaf"):
+            msgs.append("Bỏ qua kiểm tra VMAF: bản ffmpeg không có libvmaf.")
+        else:
+            vmaf = compute_vmaf(ff, out_mp4, *vmaf_reference)
+            if vmaf < VMAF_MIN:
+                ok = False
+                msgs.append(f"VMAF {vmaf:.2f} thấp hơn ngưỡng {VMAF_MIN:g}.")
+    else:
+        msgs.append("Không có bản tham chiếu VMAF, bỏ qua kiểm tra VMAF.")
+    return VerifyReport(ok, dur, expected_s, frames, expected_frames, black,
+                        list(color_deltas), vmaf, msgs)
+
+
+# ------------------------------------------------------------------------ report
+
+def write_report(report: VerifyReport, path: Path) -> None:
+    r = report
+    yn = lambda b: "đạt" if b else "KHÔNG đạt"  # noqa: E731
+    lines = ["KẾT QUẢ: ĐẠT" if r.ok else "KẾT QUẢ: KHÔNG ĐẠT", ""]
+    lines.append(f"Thời lượng: {r.duration_s:.2f} s (kế hoạch {r.expected_s:.2f} s, "
+                 f"cho phép ±{DURATION_TOL_S:g} s) - "
+                 f"{yn(abs(r.duration_s - r.expected_s) <= DURATION_TOL_S)}")
+    lines.append(f"Số khung hình: {r.frames} (cần {r.expected_frames}) - "
+                 f"{yn(r.frames == r.expected_frames)}")
+    if r.black_intervals:
+        lines.append(f"Đoạn đen: {len(r.black_intervals)} đoạn - KHÔNG đạt")
+        for s, e in r.black_intervals:
+            lines.append(f"  - từ {s:.2f} s đến {e:.2f} s ({e - s:.2f} s)")
+    else:
+        lines.append("Đoạn đen: không có - đạt")
+    if r.color_deltas:
+        w = max(r.color_deltas)
+        lines.append(f"Màu: sai lệch U/V lớn nhất {w:.2f} (ngưỡng {COLOR_UV_TOL:g}, 10-bit) - "
+                     f"{yn(w <= COLOR_UV_TOL)}")
+        lines.append("  các mẫu: " + ", ".join(f"{d:.2f}" for d in r.color_deltas))
+    else:
+        lines.append("Màu: chưa đo")
+    if r.vmaf is None:
+        lines.append("VMAF: không đo")
+    else:
+        lines.append(f"VMAF: {r.vmaf:.2f} (tối thiểu {VMAF_MIN:g}) - {yn(r.vmaf >= VMAF_MIN)}")
+    if r.messages:
+        lines += ["", "Ghi chú:"] + [f"- {m}" for m in r.messages]
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    Path(path).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+# ------------------------------------------------------------------------ VMAF
+
+_VMAF_RE = re.compile(r"VMAF score:\s*([0-9.]+)")
+_VMAF_W, _VMAF_H = 1920, 1080  # both sides are scaled to the same size/format
+
+
+def compute_vmaf(ff: FFmpeg, out_mp4: Path, ref: Path, start_s: float) -> float:
+    """VMAF of the output span starting at start_s against the reference excerpt."""
+    ref_dur = ff.probe(ref).duration
+    seconds = max(0.1, ref_dur - 0.05)
+    norm = f"scale={_VMAF_W}:{_VMAF_H}:flags=bicubic,format=yuv420p10le,setpts=PTS-STARTPTS"
+    graph = (f"[0:v]trim=start={start_s:.6f}:duration={seconds:.6f},{norm}[d];"
+             f"[1:v]trim=duration={seconds:.6f},{norm}[r];"
+             f"[d][r]libvmaf=n_threads=8")
+    err = _run_ff(ff, ["-i", out_mp4, "-i", ref, "-filter_complex", graph, "-an",
+                       "-f", "null", "-"], timeout=1800)
+    m = _VMAF_RE.search(err)
+    if not m:
+        raise VerifyError("Không đọc được điểm VMAF từ ffmpeg.")
+    return float(m.group(1))
