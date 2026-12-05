@@ -69,3 +69,14 @@ def test_nas_read_limit_default_is_20_megabytes_per_second(tmp_path):
     example = Path(__file__).parent.parent / "config.example.toml"
     text = example.read_text(encoding="utf-8")
     assert "nas_read_limit_mbps = 20" in text and "MB/s" in text and "megabyte" in text.lower()
+
+
+def test_example_config_and_gitignore_wording():
+    root = Path(__file__).parent.parent
+    text = (root / "config.example.toml").read_text(encoding="utf-8")
+    assert "lịch sử dùng clip" in text and ".jsonl" in text
+    assert "hàng đợi" not in text
+    assert "fps trùng fps của video" in text
+    ignored = (root / ".gitignore").read_text(encoding="utf-8").splitlines()
+    for line in ("config.toml", "cache/", "output/", "clones/", "shared/"):
+        assert line in ignored

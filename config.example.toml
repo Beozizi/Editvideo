@@ -10,7 +10,8 @@ library_root = "Y:/4K Piano"
 # Thư mục clone (HEVC Main10 4K) trên máy chủ clone; máy render chỉ đọc từ đây.
 clone_root = "clones"
 
-# Thư mục chia sẻ giữa các máy (hàng đợi, báo cáo).
+# Thư mục chia sẻ giữa các máy: đánh giá sao / loại clip và lịch sử dùng clip.
+# Mỗi máy ghi vào file riêng <tên máy>.jsonl trong thư mục này; mọi máy đọc tất cả.
 shared_dir = "shared"
 
 # File SQLite lưu cache phân tích footage.
@@ -35,4 +36,4 @@ stars = 1.0                   # đánh giá sao
 recency_half_life_days = 30.0 # chu kỳ bán rã của độ "mới" (ngày)
 recency_floor = 0.3           # sàn điểm mới, clip dùng gần đây không thấp hơn mức này
 min_tech_score = 40.0         # dưới mức này loại clip
-same_fps_bonus = 1.05         # thưởng khi clip liền kề cùng fps
+same_fps_bonus = 1.05         # thưởng cho clip có fps trùng fps của video

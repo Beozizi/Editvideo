@@ -4,3 +4,8 @@ vendor/
 __pycache__/
 *.egg-info/
 .pytest_cache/
+config.toml
+cache/
+output/
+clones/
+shared/
