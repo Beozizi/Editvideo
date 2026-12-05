@@ -239,3 +239,34 @@ def test_segment_args_encoder_override(tmp_path):
     assert a[i:i + 6] == enc and "-b:v" not in a and a[-1] == str(tmp_path / "o.mp4")
     d = segment_args(seg, plan, None, "vulkan", tmp_path / "o.mp4")
     assert "-b:v" in d  # default unchanged
+
+
+def test_detect_black_fallback_rules(monkeypatch, tmp_path):
+    import pianoflow.verify as v
+    from pianoflow.ffmpeg import FFmpegError
+
+    calls = []
+
+    def stub(exc):
+        def run(ff, args, timeout=0):
+            calls.append("gpu" if "-hwaccel" in args else "cpu")
+            if "-hwaccel" in args and exc is not None:
+                raise exc
+            return "black_start:1.0 black_end:2.0 black_duration:1"
+        return run
+
+    monkeypatch.setattr(v, "_run_ff", stub(v._FFTimeout("timeout")))
+    with pytest.raises(v.VerifyError):
+        v.detect_black(None, tmp_path / "x.mp4")
+    assert calls == ["gpu"]
+
+    calls.clear()
+    monkeypatch.setattr(v, "_run_ff", stub(FFmpegError("x", "Cannot load cuda decoder")))
+    assert v.detect_black(None, tmp_path / "x.mp4") == [(1.0, 2.0)]
+    assert calls == ["gpu", "cpu"]
+
+    calls.clear()
+    monkeypatch.setattr(v, "_run_ff", stub(FFmpegError("x", "Invalid data found")))
+    with pytest.raises(FFmpegError):
+        v.detect_black(None, tmp_path / "x.mp4")
+    assert calls == ["gpu"]

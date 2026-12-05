@@ -43,6 +43,14 @@ class VerifyError(RuntimeError):
     pass
 
 
+class _FFTimeout(FFmpegError):
+    pass
+
+
+_HW_FAIL = re.compile(r"cuda|cuvid|nvdec|hwaccel|hardware|hwdownload|scale_cuda|"
+                      r"Failed setup for format|decoder|device", re.IGNORECASE)
+
+
 @dataclass
 class VerifyReport:
     ok: bool
@@ -63,7 +71,7 @@ def _run_ff(ff: FFmpeg, args: list, timeout: float = _STEP_TIMEOUT_S) -> str:
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8",
                            errors="replace", creationflags=_NO_WINDOW, timeout=timeout)
     except subprocess.TimeoutExpired as e:
-        raise FFmpegError(f"ffmpeg quá thời gian chờ ({timeout:.0f} s)") from e
+        raise _FFTimeout(f"ffmpeg quá thời gian chờ ({timeout:.0f} s)") from e
     except OSError as e:
         raise FFmpegError(f"không chạy được ffmpeg: {e}") from e
     if r.returncode != 0:
@@ -84,7 +92,12 @@ def detect_black(ff: FFmpeg, path: Path) -> list[tuple[float, float]]:
         err = _run_ff(ff, ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", path,
                            "-an", "-vf", f"scale_cuda=480:-2,hwdownload,format=p010le,{bd}",
                            "-f", "null", "-"], timeout=4 * 3600)
+    except _FFTimeout as e:
+        raise VerifyError("Quá thời gian chờ khi dò đoạn đen (giải mã GPU); "
+                          "không chạy lại bằng CPU.") from e
     except FFmpegError as e:
+        if not _HW_FAIL.search(e.stderr_tail or ""):
+            raise
         log.info("Giải mã GPU cho blackdetect lỗi (%s), dùng CPU.", e)
         err = _run_ff(ff, ["-i", path, "-an", "-vf", f"scale=480:-2,{bd}", "-f", "null", "-"],
                       timeout=4 * 3600)
