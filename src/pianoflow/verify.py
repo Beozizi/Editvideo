@@ -260,3 +260,79 @@ def color_selftest(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | None,
         cu, cv = _cpu_frame_uv(ff, clone, t, lut)
         out.append(max(abs(gu - cu), abs(gv - cv)))
     return out
+
+
+# ------------------------------------------------------------------------ VMAF reference
+
+def _reference_window(plan: Plan, start_s: float, seconds: float) -> tuple[float, int, float]:
+    """(start, item index, source cut time): the excerpt start, clamped to the timeline,
+    moved onto the output frame grid and inside a non-dissolve clip body, so the excerpt
+    can begin with a plain piece (no dissolve-in)."""
+    items = plan.items
+    if not items:
+        raise VerifyError("Kế hoạch không có clip nào.")
+    fps = Fraction(plan.fps)
+    total = timeline_length(items)
+    want = max(0.0, min(float(start_s), total - float(seconds)))
+    want_f = want * float(fps)
+    best: tuple[float, int, int, float] | None = None  # (penalty, f, idx, t0)
+    t0 = 0.0
+    for i, it in enumerate(items):
+        length = it.src_out - it.src_in
+        lo = t0 + (DISSOLVE_S if i > 0 else 0.0)
+        hi = t0 + length - (DISSOLVE_S if i < len(items) - 1 else 0.0)
+        lo_f, hi_f = math.ceil(lo * float(fps) - 1e-6), math.floor(hi * float(fps) + 1e-6)
+        if lo_f <= hi_f:
+            f = int(min(max(round(want_f), lo_f), hi_f))
+            late = max(0.0, f / float(fps) - (total - float(seconds)))  # prefer fitting
+            pen = abs(f - want_f) + 1e6 * late
+            if best is None or pen < best[0]:
+                best = (pen, f, i, t0)
+        t0 += length - DISSOLVE_S
+    if best is None:
+        raise VerifyError("Không có clip nào đủ dài để lấy mẫu VMAF.")
+    _, f, idx, t0 = best
+    start = float(Fraction(f) / fps)
+    return start, idx, items[idx].src_in + (start - t0)
+
+
+def _reference_segment(plan: Plan, clone_root: Path, start: float, idx: int, cut: float,
+                       seconds: float) -> Segment:
+    items = plan.items
+    pieces = [SegPiece(idx, Path(clone_root) / items[idx].clone_rel, cut, items[idx].src_out,
+                       False)]
+    end = items[idx].src_out - cut  # output time (relative to start) where piece 0 ends
+    j = idx
+    while end < seconds + 1e-6 and j + 1 < len(items):
+        j += 1
+        it = items[j]
+        pieces.append(SegPiece(j, Path(clone_root) / it.clone_rel, it.src_in, it.src_out, True))
+        end += (it.src_out - it.src_in) - DISSOLVE_S
+    fps = Fraction(plan.fps)
+    return Segment(0, pieces, float(Fraction(round(min(seconds, end) * fps)) / fps))
+
+
+def render_vmaf_reference(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | None,
+                          backend: Backend, workdir: Path, start_s: float = 60.0,
+                          seconds: float = 10.0) -> tuple[Path, float]:
+    """Near-lossless excerpt [start, start+seconds) of the output timeline, rendered with
+    the same graph as the real render. Returns (file, actual start)."""
+    start, idx, cut = _reference_window(plan, start_s, seconds)
+    seg = _reference_segment(plan, clone_root, start, idx, cut, seconds)
+    for p in seg.pieces:
+        if not p.clone_path.is_file():
+            raise VerifyError(f"Không đọc được file clone: {p.clone_path}")
+    Path(workdir).mkdir(parents=True, exist_ok=True)
+    out = Path(workdir) / f"vmaf_ref_{start:.3f}.mp4"
+    tags = ({p.clone_path: probe_color_tags(ff, p.clone_path) for p in seg.pieces}
+            if backend == "cuda_cpu" else None)
+    args = segment_args(seg, plan, lut, backend, out, tags)
+    # near-lossless: replace the rate-control options of the real encode
+    i = args.index("-c:v")
+    j = args.index("-profile:v")
+    if backend == "vulkan":
+        args[i:j] = ["-c:v", "hevc_vulkan", "-rc_mode", "cqp", "-qp", "4"]
+    else:
+        args[i:j] = ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "constqp", "-qp", "4"]
+    ff.run(args, duration_s=seg.duration_s)
+    return out, start
