@@ -587,6 +587,7 @@ def test_segment_joins_frame_exact_with_off_grid_starts(tmp_path):
     a continued item must resume with the frame after the one shown before the join, and
     the next dissolve must land on the same frame as in an uncut render (xfade rounds its
     offset to the nearest frame)."""
+    import math
     import re
 
     from pianoflow.render import segment_args, split_segments
@@ -605,10 +606,41 @@ def test_segment_joins_frame_exact_with_off_grid_starts(tmp_path):
         seg_start_f += round(a.duration_s * fps)
         j = b.pieces[0].item_index
         shown_f = round(starts[j] * fps)  # frame where item j was first shown
+        first = math.ceil(items[j].src_in * fps) / fps  # first decoded source frame
         assert b.pieces[0].src_in == pytest.approx(
-            items[j].src_in + (seg_start_f - shown_f) / float(fps), abs=1e-6)
+            float(first) + (seg_start_f - shown_f) / float(fps) - 1e-4, abs=1e-6)
         if len(b.pieces) > 1:  # next dissolve: same frame as the uncut timeline
             args = segment_args(b, plan, None, "vulkan", tmp_path / "o.mp4")
             graph = args[args.index("-filter_complex") + 1]
             off = float(re.search(r"offset=([0-9.]+)", graph).group(1))
             assert round(off * fps) == round(starts[j + 1] * fps) - seg_start_f
+
+
+def test_segment_joins_phase_exact_for_mixed_fps(tmp_path):
+    """23.976 clips in a 29.97 plan are frame-mixed: a join is only seamless where the
+    source and output frame grids coincide (every 5 output frames), and the continuation
+    must seek onto that source frame."""
+    import math
+
+    from pianoflow.render import split_segments
+
+    src = Fraction(24000, 1001)
+    items = [_item(i, 9.01, fps=src) for i in range(12)]
+    plan = _plan(items)
+    fps = plan.fps
+    starts, t = [], 0.0
+    for it in items:
+        starts.append(t)
+        t += (it.src_out - it.src_in) - DISSOLVE_S
+    segs = split_segments(plan, tmp_path, target_s=15)
+    assert len(segs) >= 3
+    seg_start_f = 0
+    for a, b in zip(segs, segs[1:]):
+        seg_start_f += round(a.duration_s * fps)
+        j = b.pieces[0].item_index
+        n = seg_start_f - round(starts[j] * fps)
+        assert n % 5 == 0
+        k = (b.pieces[0].src_in + 1e-4) * src  # on the source frame grid
+        assert abs(k - round(k)) < 1e-6
+        first = math.ceil(0.5 * src) / src
+        assert b.pieces[0].src_in == pytest.approx(float(first + Fraction(n) / fps) - 1e-4, abs=1e-6)

@@ -1,3 +1,4 @@
+import math
 import shutil
 import subprocess
 from fractions import Fraction
@@ -142,7 +143,9 @@ def test_vmaf_reference_window_clamped():
     t0 = sum(5.0 - 1.0 for _ in range(idx))
     assert t0 + 1.0 - 1e-6 <= start <= t0 + 5.0 - 1.0 + 1e-6
     # frame-exact: counted from the frame where item idx was first shown
-    assert cut == pytest.approx(0.5 + (round(start * NTSC) - round(t0 * NTSC)) / float(NTSC))
+    first = math.ceil(0.5 * NTSC) / NTSC  # first decoded source frame after -ss 0.5
+    assert cut == pytest.approx(float(first) + (round(start * NTSC) - round(t0 * NTSC))
+                                / float(NTSC) - 1e-4, abs=1e-6)
 
 
 def test_vmaf_reference_includes_clip_dissolving_in_before_window_end(tmp_path):

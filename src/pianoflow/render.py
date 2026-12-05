@@ -51,7 +51,7 @@ INPUT_MARGIN_FRAMES = 3
 CONCAT_PROGRESS_SHARE = 0.03
 OUTPUT_OVERHEAD = 1.05
 DISK_FACTOR = 2.2  # segments + final file side by side
-RENDER_VERSION = 1  # bump when segment encoding changes so stale segments are not reused
+RENDER_VERSION = 2  # bump when segment encoding changes so stale segments are not reused
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _EPS = 1e-6
@@ -118,18 +118,54 @@ def shown_start_frame(start_s: float, fps: Fraction) -> int:
     return round(start_s * fps)
 
 
+# Seek this much before the wanted source frame so -ss keeps exactly that frame.
+_SEEK_EPS = Fraction(1, 10_000)
+
+
+def _first_frame_time(item: PlanItem) -> Fraction:
+    """Source time of the first frame decoded after -ss src_in (frames sit at k / src_fps)."""
+    sf = Fraction(item.src_fps) if item.src_fps else None
+    if not sf:
+        return Fraction(item.src_in)
+    return Fraction(math.ceil(Fraction(item.src_in) * sf - Fraction(1, 10**6))) / sf
+
+
+def phase_step(src_fps: Fraction, fps: Fraction) -> int:
+    """Output frames between instants where the source and output frame grids coincide.
+    A segment join inside a frame-mixed clip is exact only at such an instant."""
+    if not src_fps or not _needs_mixer(src_fps, fps):
+        return 1
+    return (Fraction(src_fps) / Fraction(fps)).denominator
+
+
+def align_cut(cand: int, lo: int, hi: int, shown_f: int, step: int) -> int:
+    """Nearest frame in [lo, hi] with (frame - shown_f) % step == 0 (prefer later);
+    cand unchanged when there is none (the join then has a sub-frame phase error)."""
+    if step <= 1:
+        return cand
+    up = cand + (-(cand - shown_f)) % step
+    down = up - step if up != cand else cand
+    for c in sorted({up, down}, key=lambda c: (abs(c - cand), -c)):
+        if lo <= c <= hi:
+            return c
+    return cand
+
+
 def continuation_in(item: PlanItem, start_s: float, cut_f: int, fps: Fraction) -> float:
-    """Source time to seek to when the item is continued from output frame cut_f
-    (a segment join): the item's frames are counted from the frame where it was
-    actually first shown, so the join is frame-exact even for starts off the grid."""
-    return float(item.src_in + Fraction(cut_f - shown_start_frame(start_s, fps)) / fps)
+    """Source time to seek to when the item is continued from output frame cut_f (a
+    segment join). The uncut render shows the item's first decoded frame at the frame
+    where xfade first showed it, then advances 1/fps per output frame; the continuation
+    keeps that mapping, so the join is frame-exact (and phase-exact for mixed fps when
+    the cut is aligned with phase_step)."""
+    n = cut_f - shown_start_frame(start_s, fps)
+    return float(_first_frame_time(item) + Fraction(n) / fps - _SEEK_EPS)
 
 
-def continuation_out(item: PlanItem, start_s: float, fps: Fraction) -> float:
-    """src_out for a continued item that is followed by a dissolve in the same segment:
-    shifted by the item's start rounding so the next xfade offset (computed from piece
-    lengths) is the same as in an uncut render."""
-    return float(item.src_out + (Fraction(start_s) - Fraction(shown_start_frame(start_s, fps)) / fps))
+def continuation_len(item: PlanItem, start_s: float, cut_f: int, fps: Fraction) -> float:
+    """Timeline time the item is still on screen after output frame cut_f (incl. its
+    dissolve-out): a continued piece of this length keeps the next xfade offset exactly
+    where the uncut render has it."""
+    return float(Fraction(start_s) + Fraction(item.src_out - item.src_in) - Fraction(cut_f) / fps)
 
 
 # ------------------------------------------------------------------------ splitting
@@ -200,6 +236,10 @@ def split_segments(plan: Plan, clone_root: Path, target_s: float = SEGMENT_TARGE
         it = items[i]
         path = Path(clone_root) / it.clone_rel
         if cand is not None:
+            lo_hi = body(i, seg_start_f)
+            if lo_hi is not None:
+                cand = align_cut(cand, lo_hi[0], lo_hi[1], shown_start_frame(starts[i], fps),
+                                 phase_step(it.src_fps, fps))
             src_cut = continuation_in(it, starts[i], cand, fps)
             pieces.append(SegPiece(i, path, piece_in, src_cut, dissolve))
             segs.append(Segment(len(segs), pieces, float(Fraction(cand - seg_start_f) / fps)))
@@ -208,9 +248,10 @@ def split_segments(plan: Plan, clone_root: Path, target_s: float = SEGMENT_TARGE
             piece_in = src_cut
             dissolve = False
             continue  # the same clip may be cut again
-        # a continued item (piece 0 of a later segment) followed by a dissolve
-        cont = not dissolve and i > 0 and i + 1 < len(items)
-        src_out = continuation_out(it, starts[i], fps) if cont else it.src_out
+        # a continued item (piece 0 of a later segment): length = its remaining screen time
+        cont = not dissolve and not pieces and seg_start_f > 0
+        src_out = (piece_in + continuation_len(it, starts[i], seg_start_f, fps) if cont
+                   else it.src_out)
         pieces.append(SegPiece(i, path, piece_in, src_out, dissolve))
         i += 1
         if i < len(items):

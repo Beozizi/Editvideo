@@ -17,10 +17,12 @@ from .render import (
     ColorTags,
     Segment,
     SegPiece,
+    align_cut,
     continuation_in,
-    continuation_out,
+    continuation_len,
     count_frames,
     filter_path,
+    phase_step,
     piece_filter,
     probe_color_tags,
     segment_args,
@@ -317,6 +319,8 @@ def _reference_window(plan: Plan, start_s: float, seconds: float) -> tuple[float
         lo_f, hi_f = math.ceil(lo * float(fps) - 1e-6), math.floor(hi * float(fps) + 1e-6)
         if lo_f <= hi_f:
             f = int(min(max(round(want_f), lo_f), hi_f))
+            # same join rule as the real render (phase-exact start for mixed-fps clips)
+            f = align_cut(f, lo_f, hi_f, round(t0 * fps), phase_step(it.src_fps, fps))
             late = max(0.0, f / float(fps) - (total - float(seconds)))  # prefer fitting
             pen = abs(f - want_f) + 1e6 * late
             if best is None or pen < best[0]:
@@ -335,7 +339,8 @@ def _reference_segment(plan: Plan, clone_root: Path, start: float, idx: int, cut
     fps = Fraction(plan.fps)
     t0 = sum((it.src_out - it.src_in) - DISSOLVE_S for it in items[:idx])
     # piece 0 is a continuation, exactly as at a segment join of the real render
-    src_out0 = continuation_out(items[idx], t0, fps) if idx + 1 < len(items) else items[idx].src_out
+    start_f = round(start * fps)
+    src_out0 = cut + continuation_len(items[idx], t0, start_f, fps)
     pieces = [SegPiece(idx, Path(clone_root) / items[idx].clone_rel, cut, src_out0, False)]
     end = src_out0 - cut  # output time (relative to start) where piece 0 ends
     j = idx

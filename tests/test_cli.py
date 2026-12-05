@@ -168,6 +168,7 @@ def fake_render(monkeypatch, tmp_path):
 
     def build_audio(ff, mp, dur, out, **k):
         call("audio")
+        state["audio_dur"] = dur
         Path(out).parent.mkdir(parents=True, exist_ok=True)
         Path(out).write_bytes(b"a")
 
@@ -288,3 +289,28 @@ def test_render_ctrl_c_exits_130(fake_render, tmp_path, capsys):
     cfg = _cfg(tmp_path)
     assert main(["render", str(_fake_plan_file(tmp_path)), "--config", cfg]) == 130
     assert "tiếp tục" in capsys.readouterr().out
+
+
+def test_render_audio_longer_than_video(fake_render, tmp_path):
+    """The concat uses -shortest: audio shorter than the last video frame trims frames."""
+    from fractions import Fraction as F
+
+    from pianoflow.cli import main
+
+    cfg = _cfg(tmp_path)
+    plan_path = _fake_plan_file(tmp_path)
+    total = json.loads(plan_path.read_text(encoding="utf-8"))["total_s"]
+    assert main(["render", str(plan_path), "--config", cfg]) == 0
+    video_end = round(total * F(30000, 1001)) / float(F(30000, 1001))
+    assert fake_render["audio_dur"] >= max(total, video_end) + 0.25
+
+
+def test_plan_rejects_name_unusable_as_folder(tmp_path, capsys):
+    from pianoflow.cli import main
+
+    cfg = _cfg(tmp_path)
+    (tmp_path / "m").mkdir()
+    rc = main(["plan", "--config", cfg, "--name", "A/B: video", "--topics", "Zermatt",
+               "--music", str(tmp_path / "m"), "-o", str(tmp_path / "p.json")])
+    assert rc == 1
+    assert "Tên video" in capsys.readouterr().out

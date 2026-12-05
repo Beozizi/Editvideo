@@ -14,6 +14,7 @@ import threading
 import time
 import zlib
 from datetime import datetime, timezone
+from fractions import Fraction
 from pathlib import Path
 
 from . import music, render, verify, xmlexport
@@ -27,6 +28,9 @@ from .spec import DEFAULT_DURATION_S
 from .techscore import score_catalog
 
 EXIT_OK, EXIT_ERR, EXIT_SHORT, EXIT_CANCEL = 0, 1, 2, 130
+# The final mux uses -shortest: the audio bed must outlast the last video frame
+# (round(total * fps) frames can end up to half a frame after total_s).
+AUDIO_PAD_S = 0.5
 
 
 class CliError(RuntimeError):
@@ -160,8 +164,16 @@ def _shortfall_lines(plan: Plan, mp: music.MusicPlan) -> list[str]:
     return lines
 
 
+_BAD_NAME_CHARS = set('<>:"/\\|?*')
+
+
 def cmd_plan(args) -> int:
     settings, ff = _load(args)
+    name = args.name.strip()
+    if not name or set(name) & _BAD_NAME_CHARS or name.endswith("."):
+        raise CliError(f"Tên video không dùng được làm tên thư mục: {args.name!r} "
+                       '(không được chứa < > : " / \\ | ? *).')
+    args.name = name
     topics = [t.strip() for t in args.topics.split(",") if t.strip()]
     if not topics:
         raise CliError("Chưa chọn chủ đề (--topics \"A,B\").")
@@ -194,7 +206,7 @@ def cmd_plan(args) -> int:
     say(f"Kế hoạch '{args.name}': {len(plan.items)} clip, mở đầu {plan.opening_count} clip, "
         f"tổng {_fmt_hms(plan.total_s)}, {float(plan.fps):.3f} fps.")
     say("Đang đo âm lượng các bài nhạc ...")
-    music_len = plan.total_s if plan.items else duration
+    music_len = (plan.total_s if plan.items else duration) + AUDIO_PAD_S
     mp = music.prepare_music(ff, music_dir, music_len, _music_seed(args.name), say)
     say(f"Nhạc: {len(mp.tracks)} bài, tổng {_fmt_hms(mp.total_s)}.")
 
@@ -247,14 +259,16 @@ def cmd_render(args) -> int:
             f"{_fmt_hms(plan.total_s)}). Không dựng. Thêm --allow-short để vẫn dựng bản ngắn hơn "
             "(footage không bao giờ bị lặp).")
         return EXIT_SHORT
+    fps = Fraction(plan.fps)
+    audio_len = max(plan.total_s, float(round(plan.total_s * fps) / fps)) + AUDIO_PAD_S
     if music_doc is not None:
         mp = _music_from_dict(music_doc)
     else:
         if not req.music_dir:
             raise CliError("Kế hoạch không có thư mục nhạc.")
-        mp = music.prepare_music(ff, Path(req.music_dir), plan.total_s, _music_seed(req.name), say)
-    if not mp.tracks or mp.total_s + 1e-6 < plan.total_s:
-        say(f"Nhạc thiếu {_fmt_hms(plan.total_s - mp.total_s)} so với video. Thêm bài nhạc rồi "
+        mp = music.prepare_music(ff, Path(req.music_dir), audio_len, _music_seed(req.name), say)
+    if not mp.tracks or mp.total_s + 1e-6 < audio_len:
+        say(f"Nhạc thiếu {audio_len - mp.total_s:.1f} s so với video. Thêm bài nhạc rồi "
             "chạy lại lệnh plan.")
         return EXIT_SHORT
 
@@ -296,7 +310,7 @@ def cmd_render(args) -> int:
         audio = work / "nhac.m4a"
         work.mkdir(parents=True, exist_ok=True)
         say("Đang dựng nhạc nền ...")
-        music.build_audio(ff, mp, plan.total_s, audio, cancel=cancel)
+        music.build_audio(ff, mp, audio_len, audio, cancel=cancel)
         timings["Dựng nhạc"] = time.perf_counter() - t0
         t0 = time.perf_counter()
         say(f"Đang dựng video {_fmt_hms(plan.total_s)} ({len(plan.items)} clip) ...")
