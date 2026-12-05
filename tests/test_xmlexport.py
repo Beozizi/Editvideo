@@ -137,3 +137,19 @@ def test_no_speed_change_and_dissolve_frames(tmp_path):
                     == int(c.find("end").text) - int(c.find("start").text))
         for t in a1.findall("transitionitem"):
             assert int(t.find("end").text) - int(t.find("start").text) == 3 * tb
+
+
+def test_music_shortfall_ends_at_natural_end(tmp_path):
+    plan = _plan(n=5, length=20.0)
+    plan.total_s = 300.0
+    tr = [Track(Path(r"D:\Music\s%d.mp3" % i), 60.0, -14.0) for i in range(2)]
+    out = tmp_path / "t.xml"
+    export_xmeml(plan, MusicPlan(tracks=tr, total_s=117.0, shortfall_s=183.0), LIB, out)
+    root = ET.parse(out).getroot()
+    clips = root.find("sequence/media/audio/track").findall("clipitem")
+    assert len(clips) == 2
+    last = clips[-1]
+    assert int(last.find("end").text) == round(117.0 * 30000 / 1001)
+    assert int(last.find("out").text) <= int(last.find("duration").text)
+    for c in _all_clips(root):
+        assert int(c.find("start").text) < int(c.find("end").text)

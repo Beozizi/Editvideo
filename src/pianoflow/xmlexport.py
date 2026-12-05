@@ -85,18 +85,24 @@ def _transition(cut: int, dur_s: float, fps: Fraction, audio: bool) -> ET.Elemen
     return ti
 
 
-def _layout(lengths: list[float], overlap: float, total_s: float, fps: Fraction):
-    """Per item (start_f, end_f, lead_s, tail_s): butted cuts at overlap midpoints."""
+def _layout(lengths: list[float], overlap: float, end_s: float, fps: Fraction):
+    """Per item (start_f, end_f, lead_s, tail_s): butted cuts at overlap midpoints.
+
+    The last item ends at end_s (programme end, or its natural end if shorter).
+    Raises ValueError if any item would have start >= end (callers drop such items first).
+    """
     starts, acc = [], 0.0
     for ln in lengths:
         starts.append(acc)
         acc += ln - overlap
     n = len(lengths)
-    out = []  # every entry must satisfy start < end
+    out = []
     for k in range(n):
         first, last = k == 0, k == n - 1
         s = 0 if first else _frames(starts[k] + overlap / 2, fps)
-        e = _frames(total_s, fps) if last else _frames(starts[k + 1] + overlap / 2, fps)
+        e = _frames(end_s, fps) if last else _frames(starts[k + 1] + overlap / 2, fps)
+        if s >= e:
+            raise ValueError(f"zero/negative-length clipitem {k}: start={s} end={e}")
         out.append((s, e, 0.0 if first else overlap / 2, 0.0 if last else overlap / 2))
     return out
 
@@ -158,7 +164,9 @@ def _audio_track(parent: ET.Element, plan: Plan, music: MusicPlan) -> None:
             break
         keep.append(t)
         acc += t.duration - MUSIC_XFADE_S
-    lay = _layout([t.duration for t in keep], MUSIC_XFADE_S, plan.total_s, fps)
+    natural_end = sum(t.duration - MUSIC_XFADE_S for t in keep[:-1]) + keep[-1].duration
+    lay = _layout([t.duration for t in keep], MUSIC_XFADE_S,
+                  min(plan.total_s, natural_end), fps)  # shortfall: music ends early
     clips: list[ET.Element] = []
     for k, (t, (s, e, lead, tail)) in enumerate(zip(keep, lay)):
         full = _frames(t.duration, fps)
@@ -171,7 +179,8 @@ def _audio_track(parent: ET.Element, plan: Plan, music: MusicPlan) -> None:
         _t(ci, "start", s)
         _t(ci, "end", e)
         _t(ci, "in", in_f)
-        _t(ci, "out", in_f + (e - s))  # file rate == sequence rate: no speed change
+        # file rate == sequence rate: no speed change; never past the media end
+        _t(ci, "out", min(full, in_f + (e - s)))
         f = ET.SubElement(ci, "file", id=f"file-a{k + 1}")
         _t(f, "name", t.path.name)
         _t(f, "pathurl", pathurl_for(t.path))
