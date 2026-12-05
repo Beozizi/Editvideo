@@ -51,7 +51,7 @@ INPUT_MARGIN_FRAMES = 3
 CONCAT_PROGRESS_SHARE = 0.03
 OUTPUT_OVERHEAD = 1.05
 DISK_FACTOR = 2.2  # segments + final file side by side
-RENDER_VERSION = 2  # bump when segment encoding changes so stale segments are not reused
+RENDER_VERSION = 3  # v3: R17 white-balance sign, R19 no cuda_cpu normalisation; bump when segment encoding changes so stale segments are not reused
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _EPS = 1e-6
@@ -318,9 +318,9 @@ def piece_filter(piece: SegPiece, item: PlanItem, fps: Fraction, lut: Path | Non
     frames itself and treats untagged input as BT.709.
     """
     fps = Fraction(fps)
-    temp = 6500.0 + float(item.norm_temperature_k)
-    bright = float(item.norm_brightness)
     if backend == "vulkan":
+        temp = 6500.0 + float(item.norm_temperature_k)
+        bright = float(item.norm_brightness)
         opts = [f"w={OUT_WIDTH}", f"h={OUT_HEIGHT}", f"fps={_frac_str(fps)}", "format=p010le",
                 "colorspace=bt709", "color_primaries=bt709", "color_trc=bt709", "range=tv",
                 f"brightness={_num(bright)}", f"temperature={_num(temp)}"]
@@ -342,12 +342,9 @@ def piece_filter(piece: SegPiece, item: PlanItem, fps: Fraction, lut: Path | Non
                  ":primaries=709:transfer=709:matrix=709:range=limited",
                  "format=yuv420p10le", rate,
                  f"settb={fps.denominator}/{fps.numerator}"]  # xfade needs equal timebases
-        # neutral values are skipped: ffmpeg's colortemperature is not an identity at 6500 K
-        # (measured ~-3 U units), unlike libplacebo
-        if bright != 0.0:
-            chain.append(f"eq=brightness={_num(bright)}")
-        if float(item.norm_temperature_k) != 0.0:
-            chain.append(f"colortemperature=temperature={_num(temp)}")
+        # Ruling R19: no per-clip normalisation on this fallback. ffmpeg's eq/colortemperature
+        # do not match libplacebo (brightness +0.08 -> +68 vs +38 luma; colortemperature also
+        # shifts luma), so norm_brightness / norm_temperature_k are ignored here.
         if lut is not None:
             chain.append(f"lut3d=file={filter_path(lut)}:interp=tetrahedral")
         chain.append("format=p010le")

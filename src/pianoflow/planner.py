@@ -158,8 +158,9 @@ def normalisation(rec: ClipRecord, video_mean_luma: float | None, video_mean_u: 
         return (0.0, 0.0)
     brightness = _clamp(video_mean_luma - rec.mean_luma, NORM_BRIGHTNESS_MAX)
     warmth_gap = (rec.mean_v - rec.mean_u) - (video_mean_v - video_mean_u)
-    # warmer than average -> negative kelvin offset (cool it down)
-    temp_k = _clamp(-TEMP_K_PER_UV * warmth_gap, NORM_TEMP_MAX_K)
+    # Ruling R17: warmer than average -> POSITIVE kelvin offset. Measured on both backends:
+    # a positive temperature offset (6500 K + k) cools the picture, a negative one warms it.
+    temp_k = _clamp(TEMP_K_PER_UV * warmth_gap, NORM_TEMP_MAX_K)
     return (float(brightness), float(temp_k))
 
 

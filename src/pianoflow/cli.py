@@ -294,6 +294,10 @@ def cmd_render(args) -> int:
         else:
             backend = args.backend
         say(f"Chế độ dựng: {'Vulkan (GPU)' if backend == 'vulkan' else 'CUDA + CPU'}")
+        if backend == "cuda_cpu":
+            say("CẢNH BÁO: máy này dùng chế độ dự phòng CUDA + CPU — tắt cân màu giữa các clip "
+                "(độ sáng / nhiệt độ màu không được chỉnh cho đồng đều). Nên dựng trên máy "
+                "chạy được Vulkan nếu cần màu đồng đều.")
         say("Đang tự kiểm tra màu ...")
         t0 = time.perf_counter()
         try:

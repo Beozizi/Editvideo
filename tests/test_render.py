@@ -124,11 +124,18 @@ def test_piece_filter_cuda_cpu_chain(tmp_path):
     it = _item(0, 10.0, brightness=0.02, temp=300)
     p = SegPiece(0, tmp_path / "a", 0.5, 10.5, False)
     f = piece_filter(p, it, NTSC, tmp_path / "w.cube", "cuda_cpu")
-    order = ["scale_cuda", "hwdownload", "zscale", "eq=brightness=0.02",
-             "colortemperature=temperature=6800", "lut3d=", "interp=tetrahedral"]
+    order = ["scale_cuda", "hwdownload", "zscale", "lut3d=", "interp=tetrahedral"]
     pos = [f.index(k) for k in order]
     assert pos == sorted(pos)
     assert f.endswith("format=p010le")
+    # ruling R19: no per-clip normalisation on the cuda_cpu fallback
+    assert "eq=" not in f and "colortemperature" not in f
+
+
+def test_render_version_bumped_for_r17_r19():
+    from pianoflow.render import RENDER_VERSION
+
+    assert RENDER_VERSION >= 3
 
 
 def _seg_plan(tmp_path):
@@ -644,3 +651,52 @@ def test_segment_joins_phase_exact_for_mixed_fps(tmp_path):
         assert abs(k - round(k)) < 1e-6
         first = math.ceil(0.5 * src) / src
         assert b.pieces[0].src_in == pytest.approx(float(first + Fraction(n) / fps) - 1e-4, abs=1e-6)
+
+
+# ---------------------------------------------------------------- final fix wave
+
+def _src_uv(ff, clip):
+    from pianoflow.verify import _STATS, _run_ff, _uv_avg
+
+    err = _run_ff(ff, ["-i", clip, "-vf", _STATS, "-frames:v", "1", "-an", "-f", "null", "-"],
+                  timeout=60)
+    u, v = _uv_avg(err)
+    return u / 1023.0, v / 1023.0
+
+
+def _vulkan_frame_uv(ff, clip, temp_k):
+    from pianoflow.render import SegPiece, piece_filter
+    from pianoflow.verify import _STATS, _run_ff, _uv_avg
+
+    it = _item(0, 2.0, temp=temp_k)
+    chain = ("setpts=PTS-STARTPTS," + piece_filter(SegPiece(0, clip, 0.5, 2.5, False), it,
+                                                   NTSC, None, "vulkan")
+             + ",hwdownload,format=p010le," + _STATS)
+    err = _run_ff(ff, ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk", "-threads",
+                       "1", "-hwaccel", "vulkan", "-hwaccel_output_format", "vulkan",
+                       "-ss", "0.5", "-i", clip, "-vf", chain, "-frames:v", "1", "-an",
+                       "-f", "null", "-"], timeout=120)
+    return _uv_avg(err)
+
+
+@pytest.mark.gpu
+def test_white_balance_normalisation_moves_warm_clip_toward_mean(ff, make_clip):
+    """C1 / ruling R17: the planner's kelvin offset must pull a warm clip toward the mean."""
+    from pianoflow.catalog import ClipRecord
+    from pianoflow.planner import normalisation
+
+    warm = make_clip("warm", 2, size="320x180", color="0xC89060")
+    neutral = make_clip("neutral", 2, size="320x180", color="0x909090")
+    recs = []
+    for name, clip in (("warm", warm), ("neutral", neutral)):
+        u, v = _src_uv(ff, clip)
+        recs.append(ClipRecord(name, name, "T", 1, 0.0, 2.0, NTSC, 320, 180, "bt709", "bt709",
+                               [], 80.0, 0.5, u, v))
+    mu = sum(r.mean_u for r in recs) / 2
+    mv = sum(r.mean_v for r in recs) / 2
+    _, k = normalisation(recs[0], 0.5, mu, mv)
+    assert k > 0  # warmer than the mean -> positive offset
+    mean_vu = (mv - mu) * 1023.0
+    u0, v0 = _vulkan_frame_uv(ff, warm, 0.0)
+    u1, v1 = _vulkan_frame_uv(ff, warm, k)
+    assert abs((v1 - u1) - mean_vu) < abs((v0 - u0) - mean_vu)

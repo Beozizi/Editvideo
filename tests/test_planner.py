@@ -192,10 +192,13 @@ def test_normalisation_clamped():
     assert b == pytest.approx(NORM_BRIGHTNESS_MAX)
     b, _ = normalisation(rec("a", luma=0.8, u=0.5, v=0.5), 0.5, 0.5, 0.5)
     assert b == pytest.approx(-NORM_BRIGHTNESS_MAX)
-    # warmer clip (v - u larger than video) -> negative kelvin offset (cooling)
+    # ruling R17: warmer clip (v - u larger than video) -> POSITIVE kelvin offset; a
+    # positive libplacebo temperature offset cools the picture (measured on both backends)
     _, k = normalisation(rec("w", luma=0.5, u=0.49, v=0.51), 0.5, 0.5, 0.5)
-    assert k == pytest.approx(-80.0)
+    assert k == pytest.approx(80.0)
     _, k = normalisation(rec("w", luma=0.5, u=0.3, v=0.7), 0.5, 0.5, 0.5)
+    assert k == NORM_TEMP_MAX_K
+    _, k = normalisation(rec("c", luma=0.5, u=0.7, v=0.3), 0.5, 0.5, 0.5)
     assert k == -NORM_TEMP_MAX_K
     assert normalisation(rec("m"), 0.5, 0.5, 0.5) == (0.0, 0.0)
 

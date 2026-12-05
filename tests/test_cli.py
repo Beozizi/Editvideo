@@ -162,7 +162,8 @@ def fake_render(monkeypatch, tmp_path):
     def call(name):
         state["calls"].append(name)
 
-    monkeypatch.setattr(render, "detect_backend", lambda ff, s: call("detect") or "vulkan")
+    monkeypatch.setattr(render, "detect_backend",
+                        lambda ff, s: call("detect") or state.get("backend", "vulkan"))
     monkeypatch.setattr(verify, "color_selftest",
                         lambda *a, **k: call("selftest") or list(state["deltas"]))
 
@@ -314,3 +315,13 @@ def test_plan_rejects_name_unusable_as_folder(tmp_path, capsys):
                "--music", str(tmp_path / "m"), "-o", str(tmp_path / "p.json")])
     assert rc == 1
     assert "Tên video" in capsys.readouterr().out
+
+
+def test_render_cuda_cpu_fallback_warns_colour_matching_off(fake_render, tmp_path, capsys):
+    from pianoflow.cli import main
+
+    fake_render["backend"] = "cuda_cpu"
+    cfg = _cfg(tmp_path)
+    assert main(["render", str(_fake_plan_file(tmp_path)), "--config", cfg]) == 0
+    out = capsys.readouterr().out
+    assert "CẢNH BÁO" in out and "cân màu" in out
