@@ -292,7 +292,9 @@ def piece_filter(piece: SegPiece, item: PlanItem, fps: Fraction, lut: Path | Non
 
 
 def segment_args(seg: Segment, plan: Plan, lut: Path | None, backend: Backend,
-                 out: Path, tags: dict[Path, ColorTags] | None = None) -> list[str]:
+                 out: Path, tags: dict[Path, ColorTags] | None = None,
+                 encoder_args: list[str] | None = None) -> list[str]:
+    """encoder_args replaces the whole encoder/rate-control block (e.g. near-lossless)."""
     fps = Fraction(plan.fps)
     margin = INPUT_MARGIN_FRAMES / float(fps)
     n_frames = round(seg.duration_s * fps)
@@ -343,7 +345,9 @@ def segment_args(seg: Segment, plan: Plan, lut: Path | None, backend: Backend,
     args += ["-filter_complex", ";".join(parts), "-map", f"[{out_label}]", "-an",
              "-r", _frac_str(fps), "-frames:v", str(n_frames)]
     gop = str(round(2 * fps))
-    if backend == "vulkan":
+    if encoder_args is not None:
+        args += list(encoder_args)
+    elif backend == "vulkan":
         # hevc_vulkan has no -forced-idr; every segment starts with an IDR anyway.
         args += ["-c:v", "hevc_vulkan", "-rc_mode", "vbr", "-b:v", OUT_BITRATE,
                  "-maxrate", OUT_MAXRATE, "-profile:v", "main10", "-g", gop]

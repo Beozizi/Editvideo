@@ -79,10 +79,24 @@ _BLACK_RE = re.compile(r"black_start:(\d+(?:\.\d+)?)\s+black_end:(\d+(?:\.\d+)?)
 
 def detect_black(ff: FFmpeg, path: Path) -> list[tuple[float, float]]:
     """Black intervals >= 0.5 s on a 480-px-wide downscale (cheap on a 3 h 4K file)."""
-    err = _run_ff(ff, ["-i", path, "-an", "-vf",
-                       "scale=480:-2,blackdetect=d=0.5:pix_th=0.05", "-f", "null", "-"],
-                  timeout=4 * 3600)
+    bd = "blackdetect=d=0.5:pix_th=0.05"
+    try:  # GPU decode + scale: ~3.4x faster than CPU decode on 4K (measured)
+        err = _run_ff(ff, ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", path,
+                           "-an", "-vf", f"scale_cuda=480:-2,hwdownload,format=p010le,{bd}",
+                           "-f", "null", "-"], timeout=4 * 3600)
+    except FFmpegError as e:
+        log.info("Giải mã GPU cho blackdetect lỗi (%s), dùng CPU.", e)
+        err = _run_ff(ff, ["-i", path, "-an", "-vf", f"scale=480:-2,{bd}", "-f", "null", "-"],
+                      timeout=4 * 3600)
     return [(float(a), float(b)) for a, b in _BLACK_RE.findall(err)]
+
+
+def assert_color_ok(deltas: list[float]) -> None:
+    """Abort the render when the GPU colour path deviates from the CPU reference."""
+    worst = max(deltas, default=0.0)
+    if worst > COLOR_UV_TOL:
+        raise VerifyError(f"Sai lệch màu GPU so với tham chiếu: {worst:.2f} > {COLOR_UV_TOL:g} "
+                          "(đơn vị 10-bit). Dừng dựng để tránh ra video sai màu.")
 
 
 # ------------------------------------------------------------------------ verify_output
@@ -122,8 +136,12 @@ def verify_output(ff: FFmpeg, out_mp4: Path, plan: Plan, color_deltas: list[floa
         if not ff.has_filter("libvmaf"):
             msgs.append("Bỏ qua kiểm tra VMAF: bản ffmpeg không có libvmaf.")
         else:
-            vmaf = compute_vmaf(ff, out_mp4, *vmaf_reference)
-            if vmaf < VMAF_MIN:
+            try:
+                vmaf = compute_vmaf(ff, out_mp4, *vmaf_reference)
+            except (FFmpegError, VerifyError) as e:
+                ok = False
+                msgs.append(f"Không hoàn tất được kiểm tra VMAF: {e}")
+            if vmaf is not None and vmaf < VMAF_MIN:
                 ok = False
                 msgs.append(f"VMAF {vmaf:.2f} thấp hơn ngưỡng {VMAF_MIN:g}.")
     else:
@@ -177,10 +195,10 @@ def compute_vmaf(ff: FFmpeg, out_mp4: Path, ref: Path, start_s: float) -> float:
     ref_dur = ff.probe(ref).duration
     seconds = max(0.1, ref_dur - 0.05)
     norm = f"scale={_VMAF_W}:{_VMAF_H}:flags=bicubic,format=yuv420p10le,setpts=PTS-STARTPTS"
-    graph = (f"[0:v]trim=start={start_s:.6f}:duration={seconds:.6f},{norm}[d];"
-             f"[1:v]trim=duration={seconds:.6f},{norm}[r];"
-             f"[d][r]libvmaf=n_threads=8")
-    err = _run_ff(ff, ["-i", out_mp4, "-i", ref, "-filter_complex", graph, "-an",
+    graph = f"[0:v]{norm}[d];[1:v]{norm}[r];[d][r]libvmaf=n_threads=8"
+    # input seeking: only the excerpt is decoded, not the 3 h file from the start
+    err = _run_ff(ff, ["-ss", f"{start_s:.6f}", "-t", f"{seconds:.6f}", "-i", out_mp4,
+                       "-t", f"{seconds:.6f}", "-i", ref, "-filter_complex", graph, "-an",
                        "-f", "null", "-"], timeout=1800)
     m = _VMAF_RE.search(err)
     if not m:
@@ -326,13 +344,11 @@ def render_vmaf_reference(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | 
     out = Path(workdir) / f"vmaf_ref_{start:.3f}.mp4"
     tags = ({p.clone_path: probe_color_tags(ff, p.clone_path) for p in seg.pieces}
             if backend == "cuda_cpu" else None)
-    args = segment_args(seg, plan, lut, backend, out, tags)
-    # near-lossless: replace the rate-control options of the real encode
-    i = args.index("-c:v")
-    j = args.index("-profile:v")
     if backend == "vulkan":
-        args[i:j] = ["-c:v", "hevc_vulkan", "-rc_mode", "cqp", "-qp", "4"]
+        enc = ["-c:v", "hevc_vulkan", "-rc_mode", "cqp", "-qp", "4", "-profile:v", "main10"]
     else:
-        args[i:j] = ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "constqp", "-qp", "4"]
+        enc = ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "constqp", "-qp", "4",
+               "-profile:v", "main10"]
+    args = segment_args(seg, plan, lut, backend, out, tags, encoder_args=enc)
     ff.run(args, duration_s=seg.duration_s)
     return out, start

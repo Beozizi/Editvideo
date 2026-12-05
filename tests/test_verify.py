@@ -202,3 +202,40 @@ def test_write_report_fail(tmp_path):
     text = p.read_text(encoding="utf-8")
     assert text.splitlines()[0] == "KẾT QUẢ: KHÔNG ĐẠT"
     assert "4.00" in text
+
+
+# ---------------------------------------------------------------- fix round 1
+
+def test_verify_vmaf_failure_keeps_report(ff, make_clip, tmp_path):
+    from pianoflow.verify import verify_output
+
+    if not ff.has_filter("libvmaf"):
+        pytest.skip("libvmaf missing")
+    out = make_clip("ten", 10, fps="30")
+    plan = _plan([_item(0, "T/x.mov.mp4", 10.0, fps=Fraction(30))], fps=Fraction(30), total=10.0)
+    rep = verify_output(ff, out, plan, [0.1], (tmp_path / "missing.mp4", 0.0))
+    assert rep.vmaf is None and rep.ok is False
+    assert any("VMAF" in m for m in rep.messages)
+    assert rep.duration_s == pytest.approx(10.0, abs=0.1)
+
+
+def test_assert_color_ok():
+    from pianoflow.verify import VerifyError, assert_color_ok
+
+    assert_color_ok([])
+    assert_color_ok([0.5, 2.0])
+    with pytest.raises(VerifyError, match="Sai lệch màu GPU so với tham chiếu"):
+        assert_color_ok([0.5, 2.5])
+
+
+def test_segment_args_encoder_override(tmp_path):
+    from pianoflow.render import Segment, SegPiece, segment_args
+
+    plan = _plan([_item(0, "T/x.mov.mp4", 5.0)])
+    seg = Segment(0, [SegPiece(0, tmp_path / "x.mp4", 0.5, 5.5, False)], 5.0)
+    enc = ["-c:v", "hevc_vulkan", "-rc_mode", "cqp", "-qp", "4"]
+    a = segment_args(seg, plan, None, "vulkan", tmp_path / "o.mp4", None, encoder_args=enc)
+    i = a.index("-c:v")
+    assert a[i:i + 6] == enc and "-b:v" not in a and a[-1] == str(tmp_path / "o.mp4")
+    d = segment_args(seg, plan, None, "vulkan", tmp_path / "o.mp4")
+    assert "-b:v" in d  # default unchanged
