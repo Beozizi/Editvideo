@@ -112,6 +112,26 @@ def _piece_len(p: SegPiece) -> float:
     return p.src_out - p.src_in
 
 
+def shown_start_frame(start_s: float, fps: Fraction) -> int:
+    """Output frame where an item that starts (dissolves in) at timeline time start_s is
+    first shown: xfade rounds its offset to the nearest frame."""
+    return round(start_s * fps)
+
+
+def continuation_in(item: PlanItem, start_s: float, cut_f: int, fps: Fraction) -> float:
+    """Source time to seek to when the item is continued from output frame cut_f
+    (a segment join): the item's frames are counted from the frame where it was
+    actually first shown, so the join is frame-exact even for starts off the grid."""
+    return float(item.src_in + Fraction(cut_f - shown_start_frame(start_s, fps)) / fps)
+
+
+def continuation_out(item: PlanItem, start_s: float, fps: Fraction) -> float:
+    """src_out for a continued item that is followed by a dissolve in the same segment:
+    shifted by the item's start rounding so the next xfade offset (computed from piece
+    lengths) is the same as in an uncut render."""
+    return float(item.src_out + (Fraction(start_s) - Fraction(shown_start_frame(start_s, fps)) / fps))
+
+
 # ------------------------------------------------------------------------ splitting
 
 def split_segments(plan: Plan, clone_root: Path, target_s: float = SEGMENT_TARGET_S,
@@ -180,7 +200,7 @@ def split_segments(plan: Plan, clone_root: Path, target_s: float = SEGMENT_TARGE
         it = items[i]
         path = Path(clone_root) / it.clone_rel
         if cand is not None:
-            src_cut = float(it.src_in + (cand / fps - starts[i]))
+            src_cut = continuation_in(it, starts[i], cand, fps)
             pieces.append(SegPiece(i, path, piece_in, src_cut, dissolve))
             segs.append(Segment(len(segs), pieces, float(Fraction(cand - seg_start_f) / fps)))
             pieces = []
@@ -188,7 +208,10 @@ def split_segments(plan: Plan, clone_root: Path, target_s: float = SEGMENT_TARGE
             piece_in = src_cut
             dissolve = False
             continue  # the same clip may be cut again
-        pieces.append(SegPiece(i, path, piece_in, it.src_out, dissolve))
+        # a continued item (piece 0 of a later segment) followed by a dissolve
+        cont = not dissolve and i > 0 and i + 1 < len(items)
+        src_out = continuation_out(it, starts[i], fps) if cont else it.src_out
+        pieces.append(SegPiece(i, path, piece_in, src_out, dissolve))
         i += 1
         if i < len(items):
             piece_in = items[i].src_in

@@ -9,6 +9,9 @@ description = "Auto-build and GPU-render long scenic piano videos with ffmpeg"
 requires-python = ">=3.13"
 dependencies = ["numpy"]
 
+[project.scripts]
+pianoflow = "pianoflow.cli:main"
+
 [project.optional-dependencies]
 dev = ["pytest"]
 

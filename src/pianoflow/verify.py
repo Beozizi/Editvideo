@@ -17,6 +17,8 @@ from .render import (
     ColorTags,
     Segment,
     SegPiece,
+    continuation_in,
+    continuation_out,
     count_frames,
     filter_path,
     piece_filter,
@@ -324,22 +326,25 @@ def _reference_window(plan: Plan, start_s: float, seconds: float) -> tuple[float
         raise VerifyError("Không có clip nào đủ dài để lấy mẫu VMAF.")
     _, f, idx, t0 = best
     start = float(Fraction(f) / fps)
-    return start, idx, items[idx].src_in + (start - t0)
+    return start, idx, continuation_in(items[idx], t0, f, fps)
 
 
 def _reference_segment(plan: Plan, clone_root: Path, start: float, idx: int, cut: float,
                        seconds: float) -> Segment:
     items = plan.items
-    pieces = [SegPiece(idx, Path(clone_root) / items[idx].clone_rel, cut, items[idx].src_out,
-                       False)]
-    end = items[idx].src_out - cut  # output time (relative to start) where piece 0 ends
+    fps = Fraction(plan.fps)
+    t0 = sum((it.src_out - it.src_in) - DISSOLVE_S for it in items[:idx])
+    # piece 0 is a continuation, exactly as at a segment join of the real render
+    src_out0 = continuation_out(items[idx], t0, fps) if idx + 1 < len(items) else items[idx].src_out
+    pieces = [SegPiece(idx, Path(clone_root) / items[idx].clone_rel, cut, src_out0, False)]
+    end = src_out0 - cut  # output time (relative to start) where piece 0 ends
     j = idx
-    while end < seconds + 1e-6 and j + 1 < len(items):
+    # the next item is visible from its dissolve start (end - DISSOLVE_S), not from end
+    while end - DISSOLVE_S < seconds + 1e-6 and j + 1 < len(items):
         j += 1
         it = items[j]
         pieces.append(SegPiece(j, Path(clone_root) / it.clone_rel, it.src_in, it.src_out, True))
         end += (it.src_out - it.src_in) - DISSOLVE_S
-    fps = Fraction(plan.fps)
     return Segment(0, pieces, float(Fraction(round(min(seconds, end) * fps)) / fps))
 
 

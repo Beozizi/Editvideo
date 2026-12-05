@@ -1,0 +1,436 @@
+"""Vietnamese command line: scan, clone, score, plan, render.
+
+Exit codes: 0 ok, 1 error / verification failed, 2 shortfall (plan too short or not
+enough music), 130 cancelled with Ctrl+C (finished segments are kept for resume).
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import logging
+import shutil
+import sys
+import threading
+import time
+import zlib
+from datetime import datetime, timezone
+from pathlib import Path
+
+from . import music, render, verify, xmlexport
+from .catalog import Catalog, scan_library
+from .clone import clone_all
+from .config import Settings, load_settings
+from .ffmpeg import Cancelled, FFmpeg, FFmpegError
+from .planner import Plan, PlanRequest, build_plan
+from .shared import SharedStore
+from .spec import DEFAULT_DURATION_S
+from .techscore import score_catalog
+
+EXIT_OK, EXIT_ERR, EXIT_SHORT, EXIT_CANCEL = 0, 1, 2, 130
+
+
+class CliError(RuntimeError):
+    """A user-facing error: printed as-is, exit code 1."""
+
+
+def say(msg: str = "") -> None:
+    print(msg, flush=True)
+
+
+def _fmt_hms(seconds: float) -> str:
+    s = int(round(seconds))
+    return f"{s // 3600}:{s % 3600 // 60:02d}:{s % 60:02d}"
+
+
+def parse_duration(text: str) -> float:
+    """'H:MM:SS', 'M:SS' or plain seconds -> seconds (> 0)."""
+    parts = text.strip().split(":")
+    if not 1 <= len(parts) <= 3:
+        raise ValueError(f"Thời lượng không hợp lệ: {text!r} (dạng H:MM:SS)")
+    try:
+        nums = [float(p) for p in parts]
+    except ValueError:
+        raise ValueError(f"Thời lượng không hợp lệ: {text!r} (dạng H:MM:SS)") from None
+    secs = 0.0
+    for n in nums:
+        if n < 0:
+            raise ValueError(f"Thời lượng không hợp lệ: {text!r}")
+        secs = secs * 60 + n
+    if secs <= 0:
+        raise ValueError(f"Thời lượng phải lớn hơn 0: {text!r}")
+    return secs
+
+
+def _music_seed(name: str) -> int:
+    return zlib.crc32(name.encode("utf-8"))
+
+
+def _load(args) -> tuple[Settings, FFmpeg]:
+    cfg = Path(args.config)
+    if not cfg.is_file():
+        raise CliError(f"Không tìm thấy file cấu hình: {cfg}")
+    try:
+        settings = load_settings(cfg)
+    except (OSError, ValueError, KeyError) as e:
+        raise CliError(f"File cấu hình lỗi ({cfg}): {e}") from e
+    ff = FFmpeg(settings.ffmpeg_dir)
+    if not ff.ffmpeg.is_file() or not ff.ffprobe.is_file():
+        raise CliError(f"Không thấy ffmpeg.exe / ffprobe.exe trong {settings.ffmpeg_dir}. "
+                       "Cài bản ffmpeg full build rồi sửa 'ffmpeg_dir' trong cấu hình.")
+    return settings, ff
+
+
+# ------------------------------------------------------------------ scan / clone / score
+
+def cmd_scan(args) -> int:
+    settings, ff = _load(args)
+    root = Path(settings.library_root)
+    if not root.is_dir():
+        raise CliError(f"Không truy cập được thư viện footage: {root}")
+    cat = Catalog(settings.cache_db)
+    try:
+        say(f"Đang quét thư viện {root} ...")
+        st = scan_library(ff, root, cat, say)
+        say(f"Xong quét: {st.added} clip mới, {st.updated} cập nhật, "
+            f"{st.unchanged} không đổi, {st.skipped} bỏ qua.")
+        say(f"Tổng trong danh mục: {len(cat.all())} clip, chủ đề: {', '.join(cat.topics())}")
+    finally:
+        cat.close()
+    return EXIT_OK
+
+
+def cmd_clone(args) -> int:
+    settings, ff = _load(args)
+    cat = Catalog(settings.cache_db)
+    cancel = threading.Event()
+    try:
+        todo = len(cat.needs_clone())
+        say(f"Cần clone {todo} clip" + (f" (giới hạn {args.limit})" if args.limit else "") + ".")
+        try:
+            st = clone_all(ff, settings, cat, night_only=args.night_only, limit=args.limit,
+                           log=say, cancel=cancel)
+        except KeyboardInterrupt:
+            cancel.set()
+            say("Đã dừng clone theo yêu cầu (Ctrl+C). Chạy lại lệnh clone để làm tiếp.")
+            return EXIT_CANCEL
+        say(f"Xong clone: {st.added} thành công, {st.failed} lỗi"
+            + (f", {st.skipped_outside_window} để lại vì ngoài khung giờ đêm"
+               if st.skipped_outside_window else "") + ".")
+    finally:
+        cat.close()
+    return EXIT_OK
+
+
+def cmd_score(args) -> int:
+    settings, ff = _load(args)
+    cat = Catalog(settings.cache_db)
+    try:
+        todo = len(cat.needs_score())
+        say(f"Cần chấm điểm {todo} clip ...")
+        n = score_catalog(ff, cat, settings.library_root, say, clone_root=settings.clone_root)
+        say(f"Xong chấm điểm: {n}/{todo} clip.")
+    finally:
+        cat.close()
+    return EXIT_OK
+
+
+# ------------------------------------------------------------------ plan
+
+def _music_to_dict(mp: music.MusicPlan) -> dict:
+    return {"tracks": [{"path": str(t.path), "duration": t.duration, "lufs": t.lufs}
+                       for t in mp.tracks],
+            "total_s": mp.total_s, "shortfall_s": mp.shortfall_s}
+
+
+def _music_from_dict(d: dict) -> music.MusicPlan:
+    return music.MusicPlan([music.Track(Path(t["path"]), float(t["duration"]), float(t["lufs"]))
+                            for t in d["tracks"]], float(d["total_s"]), float(d["shortfall_s"]))
+
+
+def _shortfall_lines(plan: Plan, mp: music.MusicPlan) -> list[str]:
+    lines = []
+    if plan.shortfall_s > 0:
+        lines.append(f"CẢNH BÁO: footage thiếu {_fmt_hms(plan.shortfall_s)} "
+                     f"(cần {_fmt_hms(plan.request.duration_s)}, chỉ đủ "
+                     f"{_fmt_hms(plan.total_s)} mà không lặp clip). Thêm footage, thêm chủ đề "
+                     "hoặc giảm thời lượng.")
+    if mp.shortfall_s > 0:
+        lines.append(f"CẢNH BÁO: nhạc thiếu {_fmt_hms(mp.shortfall_s)} (có {len(mp.tracks)} bài, "
+                     f"tổng {_fmt_hms(mp.total_s)}). Thêm bài nhạc vào thư mục nhạc.")
+    return lines
+
+
+def cmd_plan(args) -> int:
+    settings, ff = _load(args)
+    topics = [t.strip() for t in args.topics.split(",") if t.strip()]
+    if not topics:
+        raise CliError("Chưa chọn chủ đề (--topics \"A,B\").")
+    try:
+        duration = parse_duration(args.duration) if args.duration else float(DEFAULT_DURATION_S)
+    except ValueError as e:
+        raise CliError(str(e)) from e
+    lut = Path(args.lut).resolve() if args.lut else None
+    if lut is not None and not lut.is_file():
+        raise CliError(f"Không tìm thấy file LUT: {lut}")
+    music_dir = Path(args.music).resolve()
+    if not music_dir.is_dir():
+        raise CliError(f"Không tìm thấy thư mục nhạc: {music_dir}")
+
+    cat = Catalog(settings.cache_db)
+    try:
+        known = cat.topics()
+        unknown = [t for t in topics if t not in known]
+        if unknown:
+            raise CliError(f"Không có chủ đề: {', '.join(unknown)}. "
+                           f"Các chủ đề hiện có: {', '.join(known) or '(trống — chạy scan trước)'}")
+        clips = cat.by_topics(topics)
+    finally:
+        cat.close()
+    shared = SharedStore(settings.shared_dir, settings.machine_name)
+    req = PlanRequest(name=args.name, topics=topics, theme_text=args.theme, duration_s=duration,
+                      lut=str(lut) if lut else None, music_dir=str(music_dir))
+    plan = build_plan(req, clips, shared.ratings(), shared.last_used(), settings.weights,
+                      now=datetime.now(timezone.utc))
+    say(f"Kế hoạch '{args.name}': {len(plan.items)} clip, mở đầu {plan.opening_count} clip, "
+        f"tổng {_fmt_hms(plan.total_s)}, {float(plan.fps):.3f} fps.")
+    say("Đang đo âm lượng các bài nhạc ...")
+    music_len = plan.total_s if plan.items else duration
+    mp = music.prepare_music(ff, music_dir, music_len, _music_seed(args.name), say)
+    say(f"Nhạc: {len(mp.tracks)} bài, tổng {_fmt_hms(mp.total_s)}.")
+
+    doc = json.loads(plan.to_json())
+    doc["music"] = _music_to_dict(mp)
+    out = Path(args.output)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    out.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+    say(f"Đã lưu kế hoạch: {out}")
+    warnings = _shortfall_lines(plan, mp)
+    for w in warnings:
+        say(w)
+    return EXIT_SHORT if warnings else EXIT_OK
+
+
+# ------------------------------------------------------------------ render
+
+class _Progress:
+    """Prints one line per stage change and every 5 %."""
+
+    def __init__(self) -> None:
+        self.label = None
+        self.pct = -100
+
+    def __call__(self, frac: float, label: str) -> None:
+        pct = int(frac * 100)
+        if label != self.label or pct >= self.pct + 5:
+            self.label, self.pct = label, pct
+            say(f"  [{pct:3d}%] {label}")
+
+
+def _read_plan(path: Path) -> tuple[Plan, dict | None]:
+    try:
+        text = path.read_text(encoding="utf-8")
+        return Plan.from_json(text), json.loads(text).get("music")
+    except OSError as e:
+        raise CliError(f"Không đọc được file kế hoạch {path}: {e}") from e
+    except (ValueError, KeyError, TypeError) as e:
+        raise CliError(f"File kế hoạch hỏng ({path}): {e}") from e
+
+
+def cmd_render(args) -> int:
+    settings, ff = _load(args)
+    plan, music_doc = _read_plan(Path(args.plan))
+    req = plan.request
+    if not plan.items:
+        raise CliError("Kế hoạch không có clip nào để dựng.")
+    if plan.shortfall_s > 0 and not args.allow_short:
+        say(f"Kế hoạch thiếu {_fmt_hms(plan.shortfall_s)} footage (chỉ có "
+            f"{_fmt_hms(plan.total_s)}). Không dựng. Thêm --allow-short để vẫn dựng bản ngắn hơn "
+            "(footage không bao giờ bị lặp).")
+        return EXIT_SHORT
+    if music_doc is not None:
+        mp = _music_from_dict(music_doc)
+    else:
+        if not req.music_dir:
+            raise CliError("Kế hoạch không có thư mục nhạc.")
+        mp = music.prepare_music(ff, Path(req.music_dir), plan.total_s, _music_seed(req.name), say)
+    if not mp.tracks or mp.total_s + 1e-6 < plan.total_s:
+        say(f"Nhạc thiếu {_fmt_hms(plan.total_s - mp.total_s)} so với video. Thêm bài nhạc rồi "
+            "chạy lại lệnh plan.")
+        return EXIT_SHORT
+
+    clone_root = Path(settings.clone_root)
+    lut = Path(req.lut) if req.lut else None
+    if lut is not None and not lut.is_file():
+        raise CliError(f"Không tìm thấy file LUT: {lut}")
+    out_dir = Path(settings.output_root) / req.name
+    work = out_dir / "_work"
+    out_mp4 = out_dir / f"{req.name}.mp4"
+    report_path = out_dir / f"{req.name}_baocao.txt"
+    xml_path = out_dir / f"{req.name}.xml"
+    cancel = threading.Event()
+    timings: dict[str, float] = {}
+    t_all = time.perf_counter()
+    try:
+        # 1. backend + colour self-test (abort before the long render on a colour error)
+        if args.backend == "auto":
+            first = clone_root / plan.items[0].clone_rel
+            if not first.is_file():
+                raise CliError(f"Không đọc được file clone: {first}")
+            backend = render.detect_backend(ff, first)
+        else:
+            backend = args.backend
+        say(f"Chế độ dựng: {'Vulkan (GPU)' if backend == 'vulkan' else 'CUDA + CPU'}")
+        say("Đang tự kiểm tra màu ...")
+        t0 = time.perf_counter()
+        try:
+            deltas = verify.color_selftest(ff, plan, clone_root, lut, backend, work / "selftest")
+            verify.assert_color_ok(deltas)
+        except verify.VerifyError as e:
+            say(f"Lỗi: {e}")
+            return EXIT_ERR
+        timings["Tự kiểm tra màu"] = time.perf_counter() - t0
+        say(f"  Sai lệch màu lớn nhất: {max(deltas, default=0.0):.2f} (đơn vị 10-bit)")
+
+        # 2. audio bed + segmented render
+        t0 = time.perf_counter()
+        audio = work / "nhac.m4a"
+        work.mkdir(parents=True, exist_ok=True)
+        say("Đang dựng nhạc nền ...")
+        music.build_audio(ff, mp, plan.total_s, audio, cancel=cancel)
+        timings["Dựng nhạc"] = time.perf_counter() - t0
+        t0 = time.perf_counter()
+        say(f"Đang dựng video {_fmt_hms(plan.total_s)} ({len(plan.items)} clip) ...")
+        render.render_plan(ff, plan, clone_root, lut, audio, out_mp4, work, backend,
+                           on_progress=_Progress(), cancel=cancel)
+        timings["Dựng video"] = time.perf_counter() - t0
+    except (KeyboardInterrupt, Cancelled):
+        cancel.set()
+        say("")
+        say("Đã dừng theo yêu cầu (Ctrl+C). Các đoạn đã dựng xong được giữ lại; chạy lại "
+            "đúng lệnh render này để tiếp tục từ chỗ dừng.")
+        return EXIT_CANCEL
+
+    # 3. verification (never fatal to the program: a failure is written to the report)
+    say("Đang kiểm tra thành phẩm (thời lượng, khung hình, đoạn đen, VMAF) ...")
+    t0 = time.perf_counter()
+    report = _verify(ff, plan, clone_root, lut, backend, work, out_mp4, deltas)
+    timings["Kiểm tra"] = time.perf_counter() - t0
+    verify.write_report(report, report_path)
+
+    # 4. Premiere XML (non-fatal)
+    try:
+        xmlexport.export_xmeml(plan, mp, Path(settings.library_root), xml_path)
+    except Exception as e:  # noqa: BLE001 - the MP4 and report are still valid
+        say(f"Cảnh báo: không xuất được file XML cho Premiere ({e}). Video và báo cáo vẫn dùng được.")
+    timings["Tổng"] = time.perf_counter() - t_all
+    _append_timings(report_path, timings)
+    for k, v in timings.items():
+        say(f"  {k}: {v:.1f} s")
+
+    if not report.ok:
+        say(f"KẾT QUẢ: KHÔNG ĐẠT. Xem báo cáo: {report_path}")
+        for m in report.messages:
+            say(f"  - {m}")
+        return EXIT_ERR
+    SharedStore(settings.shared_dir, settings.machine_name).add_usage(
+        req.name, [it.clip_id for it in plan.items])
+    shutil.rmtree(work, ignore_errors=True)
+    say(f"KẾT QUẢ: ĐẠT. Thành phẩm trong {out_dir}")
+    return EXIT_OK
+
+
+def _verify(ff, plan, clone_root, lut, backend, work, out_mp4, deltas) -> verify.VerifyReport:
+    notes: list[str] = []
+    ref = None
+    try:
+        ref = verify.render_vmaf_reference(ff, plan, clone_root, lut, backend, work / "vmaf")
+    except (verify.VerifyError, FFmpegError) as e:
+        notes.append(f"Không dựng được bản tham chiếu VMAF: {e}")
+    try:
+        rep = verify.verify_output(ff, out_mp4, plan, deltas, ref)
+    except (verify.VerifyError, FFmpegError) as e:
+        rep = verify.VerifyReport(False, 0.0, plan.total_s, -1, 0, color_deltas=list(deltas),
+                                  messages=[f"Không kiểm tra xong thành phẩm: {e}"])
+    if notes:
+        rep.ok = False
+        rep.messages = notes + rep.messages
+    return rep
+
+
+def _append_timings(path: Path, timings: dict[str, float]) -> None:
+    lines = ["", "Thời gian xử lý:"] + [f"- {k}: {v:.1f} s" for k, v in timings.items()]
+    with open(path, "a", encoding="utf-8") as f:
+        f.write("\n".join(lines) + "\n")
+
+
+# ------------------------------------------------------------------ main
+
+def build_parser() -> argparse.ArgumentParser:
+    p = argparse.ArgumentParser(prog="pianoflow",
+                                description="PianoFlow: tự dựng video piano 4K dài từ thư viện footage.")
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument("--config", default="config.toml",
+                        help="file cấu hình TOML (mặc định: config.toml)")
+    sub = p.add_subparsers(dest="command", required=True, metavar="LỆNH")
+
+    s = sub.add_parser("scan", parents=[common], help="quét thư viện footage vào danh mục")
+    s.set_defaults(func=cmd_scan)
+
+    s = sub.add_parser("clone", parents=[common], help="tạo bản clone HEVC nhẹ cho clip mới")
+    s.add_argument("--night-only", action="store_true", help="chỉ chạy trong khung giờ đêm")
+    s.add_argument("--limit", type=int, default=None, help="tối đa N clip lần này")
+    s.set_defaults(func=cmd_clone)
+
+    s = sub.add_parser("score", parents=[common], help="chấm điểm kỹ thuật các clip")
+    s.set_defaults(func=cmd_score)
+
+    s = sub.add_parser("plan", parents=[common], help="lập kế hoạch một video")
+    s.add_argument("--name", required=True, help="tên video (cũng là tên thư mục xuất)")
+    s.add_argument("--topics", required=True, help='các chủ đề, cách nhau dấu phẩy: "A,B"')
+    s.add_argument("--theme", default="", help="mô tả chủ đề video")
+    s.add_argument("--duration", default=None, help="thời lượng H:MM:SS (mặc định 3:00:00)")
+    s.add_argument("--lut", default=None, help="file LUT .cube (tùy chọn)")
+    s.add_argument("--music", required=True, help="thư mục nhạc")
+    s.add_argument("-o", "--output", required=True, help="file kế hoạch .json để lưu")
+    s.set_defaults(func=cmd_plan)
+
+    s = sub.add_parser("render", parents=[common], help="dựng video từ file kế hoạch")
+    s.add_argument("plan", help="file kế hoạch .json")
+    s.add_argument("--backend", choices=["auto", "vulkan", "cuda_cpu"], default="auto",
+                   help="chế độ GPU (mặc định: tự chọn)")
+    s.add_argument("--allow-short", action="store_true",
+                   help="vẫn dựng khi footage không đủ thời lượng yêu cầu")
+    s.set_defaults(func=cmd_render)
+    return p
+
+
+def _utf8_console() -> None:
+    for stream in (sys.stdout, sys.stderr):
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except (AttributeError, ValueError, OSError):
+            pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    _utf8_console()
+    logging.basicConfig(level=logging.INFO, format="%(message)s")
+    args = build_parser().parse_args(argv)
+    try:
+        return args.func(args)
+    except CliError as e:
+        say(f"Lỗi: {e}")
+        return EXIT_ERR
+    except KeyboardInterrupt:
+        say("Đã dừng theo yêu cầu (Ctrl+C).")
+        return EXIT_CANCEL
+    except (render.RenderError, verify.VerifyError, FFmpegError, ValueError, OSError) as e:
+        detail = getattr(e, "stderr_tail", "") or ""
+        say(f"Lỗi: {e}")
+        if detail.strip():
+            say(detail.strip().splitlines()[-1])
+        return EXIT_ERR
+
+
+if __name__ == "__main__":
+    sys.exit(main())

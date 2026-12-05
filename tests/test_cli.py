@@ -1,0 +1,290 @@
+import json
+import os
+import shutil
+from fractions import Fraction
+from pathlib import Path
+
+import pytest
+
+from pianoflow.catalog import Catalog, ClipRecord
+
+
+def _ffdir_or_skip() -> Path:
+    v = os.environ.get("PIANOFLOW_FFMPEG_DIR")
+    if not v or not (Path(v) / "ffmpeg.exe").exists():
+        pytest.skip("PIANOFLOW_FFMPEG_DIR not set")
+    return Path(v)
+
+
+def _write_config(tmp_path: Path, library: Path, min_tech: float = 0.0) -> Path:
+    ffdir = _ffdir_or_skip()
+    cfg = tmp_path / "config.toml"
+    p = lambda x: str(x).replace("\\", "/")  # noqa: E731
+    cfg.write_text(
+        f'ffmpeg_dir = "{p(ffdir)}"\n'
+        f'library_root = "{p(library)}"\n'
+        f'clone_root = "{p(tmp_path / "clones")}"\n'
+        f'shared_dir = "{p(tmp_path / "shared")}"\n'
+        f'cache_db = "{p(tmp_path / "cache" / "pf.db")}"\n'
+        f'output_root = "{p(tmp_path / "output")}"\n'
+        'machine_name = "TEST-PC"\n'
+        "nas_read_limit_mbps = 100000\n"
+        "[weights]\n"
+        f"min_tech_score = {min_tech}\n",
+        encoding="utf-8")
+    return cfg
+
+
+def _music_dir(make_tone, tmp_path: Path, n: int = 3, seconds: float = 25) -> Path:
+    d = tmp_path / "music"
+    d.mkdir()
+    for i in range(n):
+        src = make_tone(f"tone{i}", seconds, freq=330 + 110 * i)
+        shutil.move(str(src), str(d / src.name))
+    return d
+
+
+@pytest.mark.gpu
+def test_cli_full_flow(ff, make_clip, make_tone, tmp_path, capsys):
+    from pianoflow.cli import main
+
+    lib = tmp_path / "lib"
+    for i in range(12):
+        topic = "Zermatt" if i % 2 == 0 else "Québec"
+        src = make_clip(f"{topic.lower()}_view{i:02d}", 8)
+        dst = lib / topic / f"{topic.lower()}_view{i:02d}.mp4"
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+    music = _music_dir(make_tone, tmp_path)
+    cfg = str(_write_config(tmp_path, lib))
+
+    assert main(["scan", "--config", cfg]) == 0
+    assert main(["clone", "--config", cfg]) == 0
+    assert main(["score", "--config", cfg]) == 0
+    plan1 = tmp_path / "plan1.json"
+    assert main(["plan", "--config", cfg, "--name", "Video Một", "--topics", "Zermatt,Québec",
+                 "--theme", "núi tuyết", "--duration", "0:01:00", "--music", str(music),
+                 "-o", str(plan1)]) == 0
+    capsys.readouterr()
+    assert main(["render", str(plan1), "--config", cfg]) == 0
+    out_dir = tmp_path / "output" / "Video Một"
+    assert (out_dir / "Video Một.mp4").is_file()
+    assert (out_dir / "Video Một.xml").is_file()
+    report = (out_dir / "Video Một_baocao.txt").read_text(encoding="utf-8")
+    assert report.startswith("KẾT QUẢ: ĐẠT"), report
+    assert not (out_dir / "_work").exists()
+
+    plan2 = tmp_path / "plan2.json"
+    rc = main(["plan", "--config", cfg, "--name", "Video Hai", "--topics", "Zermatt,Québec",
+               "--theme", "núi tuyết", "--duration", "0:01:00", "--music", str(music),
+               "-o", str(plan2)])
+    assert rc in (0, 2)
+    first1 = json.loads(plan1.read_text(encoding="utf-8"))["items"][0]["clip_id"]
+    d2 = json.loads(plan2.read_text(encoding="utf-8"))
+    used1 = {it["clip_id"] for it in json.loads(plan1.read_text(encoding="utf-8"))["items"]}
+    assert d2["items"][0]["clip_id"] != first1
+    assert d2["items"][0]["clip_id"] not in used1
+
+
+def _fake_catalog(cfg_dir: Path, n: int = 5) -> None:
+    cat = Catalog(cfg_dir / "cache" / "pf.db")
+    for i in range(n):
+        cat.upsert(ClipRecord(
+            clip_id=f"c{i}", rel_path=f"Zermatt/z{i}.mov", topic="Zermatt", size=1, mtime=0.0,
+            duration=20.0, fps=Fraction(30000, 1001), width=3840, height=2160,
+            transfer="bt709", primaries="bt709", keywords=[f"z{i}"], tech_score=80.0,
+            clone_rel=f"Zermatt/z{i}.mov.mp4"))
+    cat.close()
+
+
+def test_cli_plan_shortfall_exit_code(make_tone, tmp_path, capsys):
+    from pianoflow.cli import main
+
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    cfg = _write_config(tmp_path, lib)
+    _fake_catalog(tmp_path)
+    music = _music_dir(make_tone, tmp_path, n=1, seconds=5)
+    out = tmp_path / "plan.json"
+    rc = main(["plan", "--config", str(cfg), "--name", "Dài", "--topics", "Zermatt",
+               "--theme", "x", "--music", str(music), "-o", str(out)])
+    text = capsys.readouterr().out
+    assert rc == 2
+    assert "thiếu" in text
+    assert out.is_file()  # still written so the user can inspect it
+
+
+def test_parse_duration():
+    from pianoflow.cli import parse_duration
+
+    assert parse_duration("3:00:00") == 10800
+    assert parse_duration("0:01:00") == 60
+    assert parse_duration("2:30") == 150
+    assert parse_duration("90") == 90
+    with pytest.raises(ValueError):
+        parse_duration("abc")
+    with pytest.raises(ValueError):
+        parse_duration("0:00:00")
+
+
+# ------------------------------------------------------------ render command (faked heavy steps)
+
+def _fake_plan_file(tmp_path: Path, shortfall: float = 0.0, music_short: float = 0.0) -> Path:
+    from pianoflow.planner import Plan, PlanItem, PlanRequest, timeline_length
+
+    items = [PlanItem(f"c{i}", f"Zermatt/z{i}.mov", f"Zermatt/z{i}.mov.mp4", 0.5, 10.5,
+                      Fraction(30000, 1001), 1.0, "Zermatt", 0.0, 0.0) for i in range(3)]
+    for it in items:  # placeholder clone files (every ffmpeg step is faked)
+        c = tmp_path / "clones" / it.clone_rel
+        c.parent.mkdir(parents=True, exist_ok=True)
+        c.write_bytes(b"x")
+    total = timeline_length(items)
+    plan = Plan(request=PlanRequest(name="Phim", topics=["Zermatt"], theme_text="x",
+                                    duration_s=total + shortfall, music_dir=str(tmp_path)),
+                fps=Fraction(30000, 1001), items=items, total_s=total, shortfall_s=shortfall)
+    doc = json.loads(plan.to_json())
+    doc["music"] = {"tracks": [{"path": str(tmp_path / "a.mp3"), "duration": total + 5,
+                                "lufs": -20.0}],
+                    "total_s": total + 5 - music_short, "shortfall_s": music_short}
+    p = tmp_path / "plan.json"
+    p.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    return p
+
+
+@pytest.fixture
+def fake_render(monkeypatch, tmp_path):
+    """Replace every GPU/ffmpeg step of `render`; returns a dict of calls/knobs."""
+    from pianoflow import cli, music, render, verify, xmlexport
+
+    state = {"calls": [], "deltas": [0.5], "ok": True, "verify_exc": None, "xml_exc": None,
+             "render_exc": None}
+
+    def call(name):
+        state["calls"].append(name)
+
+    monkeypatch.setattr(render, "detect_backend", lambda ff, s: call("detect") or "vulkan")
+    monkeypatch.setattr(verify, "color_selftest",
+                        lambda *a, **k: call("selftest") or list(state["deltas"]))
+
+    def build_audio(ff, mp, dur, out, **k):
+        call("audio")
+        Path(out).parent.mkdir(parents=True, exist_ok=True)
+        Path(out).write_bytes(b"a")
+
+    monkeypatch.setattr(music, "build_audio", build_audio)
+
+    def render_plan(ff, plan, clone_root, lut, audio, out_mp4, workdir, backend, **k):
+        call("render")
+        if state["render_exc"] is not None:
+            raise state["render_exc"]
+        Path(workdir).mkdir(parents=True, exist_ok=True)
+        Path(out_mp4).write_bytes(b"v")
+
+    monkeypatch.setattr(render, "render_plan", render_plan)
+    monkeypatch.setattr(verify, "render_vmaf_reference",
+                        lambda *a, **k: call("vmafref") or (tmp_path / "ref.mp4", 10.0))
+
+    def verify_output(ff, out, plan, deltas, ref):
+        call("verify")
+        if state["verify_exc"] is not None:
+            raise state["verify_exc"]
+        return verify.VerifyReport(state["ok"], plan.total_s, plan.total_s, 1, 1,
+                                   color_deltas=list(deltas), vmaf=97.0)
+
+    monkeypatch.setattr(verify, "verify_output", verify_output)
+
+    def export(plan, mp, root, out):
+        call("xml")
+        if state["xml_exc"] is not None:
+            raise state["xml_exc"]
+        Path(out).write_text("<xmeml/>", encoding="utf-8")
+
+    monkeypatch.setattr(xmlexport, "export_xmeml", export)
+    assert cli  # imported so the patched modules are the ones it uses
+    return state
+
+
+def _cfg(tmp_path):
+    lib = tmp_path / "lib"
+    lib.mkdir(exist_ok=True)
+    return str(_write_config(tmp_path, lib))
+
+
+def test_render_success_writes_outputs_and_usage(fake_render, tmp_path):
+    from pianoflow.cli import main
+    from pianoflow.shared import SharedStore
+
+    cfg = _cfg(tmp_path)
+    plan = _fake_plan_file(tmp_path)
+    assert main(["render", str(plan), "--config", cfg]) == 0
+    out = tmp_path / "output" / "Phim"
+    assert (out / "Phim.mp4").is_file() and (out / "Phim.xml").is_file()
+    assert (out / "Phim_baocao.txt").read_text(encoding="utf-8").startswith("KẾT QUẢ: ĐẠT")
+    assert not (out / "_work").exists()
+    assert fake_render["calls"] == ["detect", "selftest", "audio", "render", "vmafref",
+                                    "verify", "xml"]
+    used = SharedStore(tmp_path / "shared", "x").last_used()
+    assert set(used) == {"c0", "c1", "c2"}
+
+
+def test_render_refuses_video_shortfall_unless_allowed(fake_render, tmp_path, capsys):
+    from pianoflow.cli import main
+
+    cfg = _cfg(tmp_path)
+    plan = _fake_plan_file(tmp_path, shortfall=100.0)
+    assert main(["render", str(plan), "--config", cfg]) == 2
+    assert "thiếu" in capsys.readouterr().out
+    assert fake_render["calls"] == []
+    assert main(["render", str(plan), "--config", cfg, "--allow-short"]) == 0
+
+
+def test_render_refuses_music_shortfall(fake_render, tmp_path, capsys):
+    from pianoflow.cli import main
+
+    cfg = _cfg(tmp_path)
+    plan = _fake_plan_file(tmp_path, music_short=8.0)
+    assert main(["render", str(plan), "--config", cfg, "--allow-short"]) == 2
+    assert "thiếu" in capsys.readouterr().out
+    assert "render" not in fake_render["calls"]
+
+
+def test_render_color_selftest_failure_aborts(fake_render, tmp_path, capsys):
+    from pianoflow.cli import main
+
+    fake_render["deltas"] = [0.5, 3.5]
+    cfg = _cfg(tmp_path)
+    assert main(["render", str(_fake_plan_file(tmp_path)), "--config", cfg]) == 1
+    assert "Sai lệch màu" in capsys.readouterr().out
+    assert "render" not in fake_render["calls"]
+
+
+def test_render_verify_exception_reports_not_ok(fake_render, tmp_path):
+    from pianoflow.cli import main
+    from pianoflow.verify import VerifyError
+
+    fake_render["verify_exc"] = VerifyError("Quá thời gian chờ khi dò đoạn đen")
+    cfg = _cfg(tmp_path)
+    assert main(["render", str(_fake_plan_file(tmp_path)), "--config", cfg]) == 1
+    rep = (tmp_path / "output" / "Phim" / "Phim_baocao.txt").read_text(encoding="utf-8")
+    assert rep.startswith("KẾT QUẢ: KHÔNG ĐẠT")
+    assert "Quá thời gian chờ" in rep
+    assert (tmp_path / "output" / "Phim" / "_work").exists()  # kept for a re-run
+
+
+def test_render_xml_failure_is_not_fatal(fake_render, tmp_path, capsys):
+    from pianoflow.cli import main
+
+    fake_render["xml_exc"] = ValueError("boom")
+    cfg = _cfg(tmp_path)
+    assert main(["render", str(_fake_plan_file(tmp_path)), "--config", cfg]) == 0
+    assert "XML" in capsys.readouterr().out
+    assert (tmp_path / "output" / "Phim" / "Phim_baocao.txt").is_file()
+
+
+def test_render_ctrl_c_exits_130(fake_render, tmp_path, capsys):
+    from pianoflow.cli import main
+
+    fake_render["render_exc"] = KeyboardInterrupt()
+    cfg = _cfg(tmp_path)
+    assert main(["render", str(_fake_plan_file(tmp_path)), "--config", cfg]) == 130
+    assert "tiếp tục" in capsys.readouterr().out

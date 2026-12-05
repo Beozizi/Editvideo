@@ -580,3 +580,35 @@ def test_untagged_and_p3_clones_render(ff, make_tone, tmp_path, ffprobe_json, ba
     assert p.width == 3840 and p.pix_fmt == "yuv420p10le" and p.primaries == "bt709"
     assert abs(p.duration - plan.total_s) <= 0.1
     assert _decode_errors(ff, out) == ""
+
+
+def test_segment_joins_frame_exact_with_off_grid_starts(tmp_path):
+    """Items whose timeline start is off the output frame grid (7.008 s clips at 29.97):
+    a continued item must resume with the frame after the one shown before the join, and
+    the next dissolve must land on the same frame as in an uncut render (xfade rounds its
+    offset to the nearest frame)."""
+    import re
+
+    from pianoflow.render import segment_args, split_segments
+
+    items = [_item(i, 7.008) for i in range(12)]
+    plan = _plan(items)
+    fps = plan.fps
+    starts, t = [], 0.0
+    for it in items:
+        starts.append(t)
+        t += (it.src_out - it.src_in) - DISSOLVE_S
+    segs = split_segments(plan, tmp_path, target_s=15)
+    assert len(segs) >= 3
+    seg_start_f = 0
+    for a, b in zip(segs, segs[1:]):
+        seg_start_f += round(a.duration_s * fps)
+        j = b.pieces[0].item_index
+        shown_f = round(starts[j] * fps)  # frame where item j was first shown
+        assert b.pieces[0].src_in == pytest.approx(
+            items[j].src_in + (seg_start_f - shown_f) / float(fps), abs=1e-6)
+        if len(b.pieces) > 1:  # next dissolve: same frame as the uncut timeline
+            args = segment_args(b, plan, None, "vulkan", tmp_path / "o.mp4")
+            graph = args[args.index("-filter_complex") + 1]
+            off = float(re.search(r"offset=([0-9.]+)", graph).group(1))
+            assert round(off * fps) == round(starts[j + 1] * fps) - seg_start_f

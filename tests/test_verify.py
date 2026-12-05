@@ -141,7 +141,20 @@ def test_vmaf_reference_window_clamped():
     assert abs(f - round(f)) < 1e-6
     t0 = sum(5.0 - 1.0 for _ in range(idx))
     assert t0 + 1.0 - 1e-6 <= start <= t0 + 5.0 - 1.0 + 1e-6
-    assert cut == pytest.approx(0.5 + (start - t0))
+    # frame-exact: counted from the frame where item idx was first shown
+    assert cut == pytest.approx(0.5 + (round(start * NTSC) - round(t0 * NTSC)) / float(NTSC))
+
+
+def test_vmaf_reference_includes_clip_dissolving_in_before_window_end(tmp_path):
+    """Window ending inside a dissolve: the incoming clip must be in the reference."""
+    from pianoflow.verify import _reference_segment, _reference_window
+
+    items = [_item(i, f"T/c{i}.mov.mp4", 7.0) for i in range(3)]  # starts 0, 6, 12
+    plan = _plan(items)
+    start, idx, cut = _reference_window(plan, 2.5, 4.0)  # window 2.5..6.5 covers dissolve 6..7
+    seg = _reference_segment(plan, tmp_path, start, idx, cut, 4.0)
+    assert [p.item_index for p in seg.pieces] == [0, 1]
+    assert seg.pieces[1].dissolve_in
 
 
 @pytest.mark.gpu
