@@ -253,3 +253,21 @@ def test_fit_pulls_unused_clips_when_trim_cannot_absorb():
     assert abs(plan.total_s - d) < 0.01
     assert all(it.src_out - it.src_in >= MIN_CLIP_S - 1e-9 for it in plan.items)
     assert any(i.startswith("x") for i in ids)
+
+
+def test_low_resolution_clips_excluded():
+    """Ruling R20: eligibility needs width >= 3840 and height >= 2160."""
+    from dataclasses import replace
+
+    from pianoflow.planner import count_low_res
+
+    good = [rec(f"g{i}") for i in range(3)]
+    wide = replace(rec("wide"), width=4096, height=2160)
+    hd = replace(rec("hd"), width=1920, height=1080)
+    short = replace(rec("short"), width=3840, height=1600)
+    clips = good + [wide, hd, short]
+    plan = build_plan(req(duration=60), clips, {}, {}, W, NOW)
+    ids = {it.clip_id for it in plan.items}
+    assert "hd" not in ids and "short" not in ids
+    assert "wide" in ids
+    assert count_low_res(clips) == 2

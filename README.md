@@ -106,6 +106,9 @@ pianoflow plan --config config.toml --name "Thụy Sĩ mùa đông" --topics "Ze
 
 - `--duration` dạng `H:MM:SS` (mặc định `3:00:00`); `--lut` tùy chọn.
 - Chọn clip tốt nhất, **không lặp clip** trong một video, ưu tiên clip lâu chưa dùng.
+- Chỉ dùng clip có độ phân giải từ 3840×2160 trở lên (không phóng to); số clip bị loại vì
+  độ phân giải thấp được in ra. Clip khác tỉ lệ 16:9 (ví dụ 4096×2160) được cắt giữa thành
+  16:9 khi dựng, không bao giờ bị kéo giãn.
 - In số clip, số clip phần mở đầu, tổng thời lượng, fps.
 - Cần truy cập được `shared_dir` (đánh giá và lịch sử dùng clip của cả nhóm); nếu không,
   lệnh dừng với mã **1**. `--no-shared` vẫn lập kế hoạch nhưng **bỏ qua** đánh giá/loại clip

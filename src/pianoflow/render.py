@@ -310,6 +310,12 @@ def _needs_mixer(src_fps: Fraction, fps: Fraction) -> bool:
     return Fraction(src_fps) / Fraction(fps) != 2
 
 
+# Ruling R20: never stretch. Centre-crop any non-16:9 source to 16:9 before scaling to
+# 3840x2160 (a no-op for 16:9). Commas are escaped for the filtergraph level.
+CROP_W_EXPR = r"min(iw\,ih*16/9)"
+CROP_H_EXPR = r"min(ih\,iw*9/16)"
+
+
 def piece_filter(piece: SegPiece, item: PlanItem, fps: Fraction, lut: Path | None,
                  backend: Backend, src_tags: ColorTags | None = None) -> str:
     """Per-piece colour/scale/fps chain. Input side trim is done with -ss/-t.
@@ -321,7 +327,8 @@ def piece_filter(piece: SegPiece, item: PlanItem, fps: Fraction, lut: Path | Non
     if backend == "vulkan":
         temp = 6500.0 + float(item.norm_temperature_k)
         bright = float(item.norm_brightness)
-        opts = [f"w={OUT_WIDTH}", f"h={OUT_HEIGHT}", f"fps={_frac_str(fps)}", "format=p010le",
+        opts = [f"w={OUT_WIDTH}", f"h={OUT_HEIGHT}", f"crop_w={CROP_W_EXPR}",
+                f"crop_h={CROP_H_EXPR}", f"fps={_frac_str(fps)}", "format=p010le",
                 "colorspace=bt709", "color_primaries=bt709", "color_trc=bt709", "range=tv",
                 f"brightness={_num(bright)}", f"temperature={_num(temp)}"]
         if _needs_mixer(item.src_fps, fps):
@@ -333,7 +340,9 @@ def piece_filter(piece: SegPiece, item: PlanItem, fps: Fraction, lut: Path | Non
         tags = src_tags or ColorTags()
         rate = (f"framerate=fps={_frac_str(fps)}" if _needs_mixer(item.src_fps, fps)
                 else f"fps={_frac_str(fps)}")
-        chain = [f"scale_cuda=w={OUT_WIDTH}:h={OUT_HEIGHT}:format=p010le", "hwdownload",
+        # crop works on CUDA frames (sets the frame crop; scale_cuda honours it, measured)
+        chain = [f"crop=w={CROP_W_EXPR}:h={CROP_H_EXPR}",
+                 f"scale_cuda=w={OUT_WIDTH}:h={OUT_HEIGHT}:format=p010le", "hwdownload",
                  "format=p010le",
                  # explicit input props: untagged clones would make zscale fail with
                  # "no path between colorspaces"; untagged = BT.709, P3 is gamut-mapped

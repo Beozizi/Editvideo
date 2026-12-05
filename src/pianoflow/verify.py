@@ -13,6 +13,8 @@ from pathlib import Path
 from .ffmpeg import FFmpeg, FFmpegError
 from .planner import Plan, timeline_length
 from .render import (
+    CROP_H_EXPR,
+    CROP_W_EXPR,
     Backend,
     ColorTags,
     Segment,
@@ -263,7 +265,8 @@ def _gpu_frame_uv(ff: FFmpeg, plan: Plan, idx: int, clone: Path, t: float, lut: 
 
 def _cpu_frame_uv(ff: FFmpeg, clone: Path, t: float, lut: Path | None) -> tuple[float, float]:
     tg = probe_color_tags(ff, clone)
-    chain = [f"zscale=w={OUT_WIDTH}:h={OUT_HEIGHT}:primariesin={tg.primaries}"
+    chain = [f"crop=w={CROP_W_EXPR}:h={CROP_H_EXPR}",  # same 16:9 centre crop as the render
+             f"zscale=w={OUT_WIDTH}:h={OUT_HEIGHT}:primariesin={tg.primaries}"
              f":transferin={tg.transfer}:matrixin={tg.matrix}:rangein=limited"
              ":primaries=709:transfer=709:matrix=709:range=limited:filter=bilinear"]
     if lut is not None:

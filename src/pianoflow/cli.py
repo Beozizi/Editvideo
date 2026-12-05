@@ -23,7 +23,7 @@ from .clone import clone_all
 from .config import Settings, load_settings
 from .ffmpeg import Cancelled, FFmpeg, FFmpegError
 from .names import validate_video_name
-from .planner import Plan, PlanRequest, build_plan
+from .planner import Plan, PlanRequest, build_plan, count_low_res
 from .shared import SharedStore
 from .spec import DEFAULT_DURATION_S
 from .techscore import score_catalog
@@ -228,6 +228,9 @@ def cmd_plan(args) -> int:
                       lut=str(lut) if lut else None, music_dir=str(music_dir))
     plan = build_plan(req, clips, ratings, last_used, settings.weights,
                       now=datetime.now(timezone.utc))
+    low_res = count_low_res(clips)
+    if low_res:
+        say(f"Loại {low_res} clip có độ phân giải dưới 3840×2160 (không phóng to footage).")
     say(f"Kế hoạch '{args.name}': {len(plan.items)} clip, mở đầu {plan.opening_count} clip, "
         f"tổng {_fmt_hms(plan.total_s)}, {float(plan.fps):.3f} fps.")
     say("Đang đo âm lượng các bài nhạc ...")

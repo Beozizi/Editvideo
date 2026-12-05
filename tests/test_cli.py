@@ -46,8 +46,13 @@ def _music_dir(make_tone, tmp_path: Path, n: int = 3, seconds: float = 25) -> Pa
 
 
 @pytest.mark.gpu
-def test_cli_full_flow(ff, make_clip, make_tone, tmp_path, capsys):
+def test_cli_full_flow(ff, make_clip, make_tone, tmp_path, capsys, monkeypatch):
+    from pianoflow import planner
     from pianoflow.cli import main
+
+    # tiny test media: lift the 4K-only eligibility rule (R20) for this flow test
+    monkeypatch.setattr(planner, "MIN_SRC_WIDTH", 1)
+    monkeypatch.setattr(planner, "MIN_SRC_HEIGHT", 1)
 
     lib = tmp_path / "lib"
     for i in range(12):
@@ -489,3 +494,22 @@ def test_plan_rejects_reserved_device_name(tmp_path, capsys):
     rc = main(["plan", "--config", cfg, "--name", "nul.mp4", "--topics", "Zermatt",
                "--music", str(tmp_path / "m"), "-o", str(tmp_path / "p.json")])
     assert rc == 1 and "Tên video" in capsys.readouterr().out
+
+
+def test_plan_reports_low_resolution_exclusions(tmp_path, monkeypatch, capsys):
+    from dataclasses import replace
+
+    from pianoflow import cli, music
+
+    cfg = _cfg(tmp_path)
+    _fake_catalog(tmp_path, n=4)
+    cat = Catalog(tmp_path / "cache" / "pf.db")
+    r = cat.get("c0")
+    cat.upsert(replace(r, width=1920, height=1080))
+    cat.close()
+    monkeypatch.setattr(music, "prepare_music", lambda *a, **k: music.MusicPlan([], 0.0, 0.0))
+    cli.main(_plan_args(cfg, tmp_path))
+    out = capsys.readouterr().out
+    assert "Loại 1 clip có độ phân giải dưới 3840×2160" in out
+    ids = {it["clip_id"] for it in json.loads((tmp_path / "p.json").read_text("utf-8"))["items"]}
+    assert "c0" not in ids

@@ -700,3 +700,50 @@ def test_white_balance_normalisation_moves_warm_clip_toward_mean(ff, make_clip):
     u0, v0 = _vulkan_frame_uv(ff, warm, 0.0)
     u1, v1 = _vulkan_frame_uv(ff, warm, k)
     assert abs((v1 - u1) - mean_vu) < abs((v0 - u0) - mean_vu)
+
+
+def test_piece_filter_centre_crops_to_16_9(tmp_path):
+    """Ruling R20: never stretch; non-16:9 sources are centre-cropped before scaling."""
+    from pianoflow.render import SegPiece, piece_filter
+
+    it = _item(0, 10.0)
+    p = SegPiece(0, tmp_path / "a", 0.5, 10.5, False)
+    v = piece_filter(p, it, NTSC, None, "vulkan")
+    assert r"crop_w=min(iw\,ih*16/9)" in v and r"crop_h=min(ih\,iw*9/16)" in v
+    c = piece_filter(p, it, NTSC, None, "cuda_cpu")
+    assert c.startswith(r"crop=w=min(iw\,ih*16/9):h=min(ih\,iw*9/16),scale_cuda=")
+
+
+def _make_bars_clip(ff, path: Path) -> Path:
+    """512x270 (4096x2160 proportions): grey with 16-px red bars at both sides. A correct
+    centre crop to 16:9 (480x270) removes the bars completely."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    src = ("color=c=gray:s=512x270:r=30000/1001:d=6,"
+           "drawbox=x=0:y=0:w=16:h=270:c=red:t=fill,drawbox=x=496:y=0:w=16:h=270:c=red:t=fill")
+    subprocess.run([str(ff.ffmpeg), "-y", "-v", "error", "-f", "lavfi", "-i", src,
+                    "-c:v", "libx265", "-pix_fmt", "yuv420p10le", "-x265-params",
+                    "log-level=error", "-an", str(path)], check=True, timeout=120)
+    return path
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["vulkan", "cuda_cpu"])
+def test_wide_source_rendered_without_squeeze(ff, make_tone, tmp_path, backend):
+    from pianoflow.render import render_plan
+    from pianoflow.verify import _run_ff, _uv_avg
+
+    root = tmp_path / "clones"
+    _make_bars_clip(ff, root / "W" / "wide.mp4")
+    items = [PlanItem(f"w{i}", "W/wide", "W/wide.mp4", 0.5, 5.0, NTSC, 1.0, "W", 0.0, 0.0)
+             for i in range(2)]
+    plan = _plan(items)
+    out = tmp_path / "out" / f"{backend}.mp4"
+    render_plan(ff, plan, root, None, make_tone("m", 12), out, tmp_path / "w", backend)
+    p = ff.probe(out)
+    assert (p.width, p.height) == (3840, 2160)
+    for x in (0, 3800):  # left and right 40-px columns: grey, not red
+        err = _run_ff(ff, ["-ss", "2", "-i", out, "-vf",
+                           f"crop=40:2160:{x}:0,format=yuv420p10le,signalstats,metadata=print",
+                           "-frames:v", "1", "-an", "-f", "null", "-"], timeout=120)
+        _, v = _uv_avg(err)
+        assert v < 600, (backend, x, v)

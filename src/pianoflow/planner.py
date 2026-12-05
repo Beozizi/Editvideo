@@ -21,6 +21,8 @@ from .spec import (
     NORM_BRIGHTNESS_MAX,
     NORM_TEMP_MAX_K,
     OPENING_S,
+    OUT_HEIGHT,
+    OUT_WIDTH,
     TRIM_HEAD_S,
     TRIM_TAIL_S,
 )
@@ -29,6 +31,18 @@ TEMP_K_PER_UV = 4000.0  # kelvin per unit of (v - u) difference
 SIMILAR_COSINE = 0.92
 SIMILAR_JACCARD = 0.5
 _EPS = 1e-9
+# Ruling R20: only true 4K (or larger) sources are eligible; never upscale.
+MIN_SRC_WIDTH = OUT_WIDTH
+MIN_SRC_HEIGHT = OUT_HEIGHT
+
+
+def is_4k(rec: ClipRecord) -> bool:
+    return (rec.width or 0) >= MIN_SRC_WIDTH and (rec.height or 0) >= MIN_SRC_HEIGHT
+
+
+def count_low_res(clips: list[ClipRecord]) -> int:
+    """Clips excluded from planning because they are smaller than 3840x2160."""
+    return sum(1 for r in clips if not is_4k(r))
 
 
 @dataclass
@@ -309,7 +323,8 @@ def build_plan(req: PlanRequest, clips: list[ClipRecord], ratings: dict[str, Rat
         if (r.topic in topics and r.clone_rel
                 and not (rating is not None and rating.rejected)
                 and r.tech_score is not None and r.tech_score >= weights.min_tech_score
-                and _usable(r) >= MIN_CLIP_S):
+                and _usable(r) >= MIN_CLIP_S
+                and is_4k(r)):
             eligible.append(r)
     eligible.sort(key=lambda r: r.clip_id)
 
