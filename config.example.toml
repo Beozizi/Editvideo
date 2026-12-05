@@ -1,0 +1,37 @@
+# Cấu hình PianoFlow. Sao chép thành config.toml rồi chỉnh sửa.
+# Đường dẫn tương đối được tính từ thư mục chứa file này.
+
+# Thư mục chứa ffmpeg.exe và ffprobe.exe (bản full build).
+ffmpeg_dir = "vendor/ffmpeg"
+
+# Thư viện footage gốc trên NAS (chỉ máy dựng clone mới đọc).
+library_root = "Y:/4K Piano"
+
+# Thư mục clone (HEVC Main10 4K) trên máy chủ clone; máy render chỉ đọc từ đây.
+clone_root = "clones"
+
+# Thư mục chia sẻ giữa các máy (hàng đợi, báo cáo).
+shared_dir = "shared"
+
+# File SQLite lưu cache phân tích footage.
+cache_db = "cache/pianoflow.db"
+
+# Thư mục xuất video thành phẩm.
+output_root = "output"
+
+# Tên máy; bỏ trống thì dùng tên máy tính (hostname).
+# machine_name = "RENDER-01"
+
+# Giới hạn tốc độ đọc NAS (Mbps).
+nas_read_limit_mbps = 60
+
+# Trọng số chọn clip (tất cả đều tùy chọn).
+[weights]
+tech = 1.0                    # điểm kỹ thuật
+aesthetic = 1.0               # điểm thẩm mỹ
+theme = 1.0                   # độ khớp chủ đề
+stars = 1.0                   # đánh giá sao
+recency_half_life_days = 30.0 # chu kỳ bán rã của độ "mới" (ngày)
+recency_floor = 0.3           # sàn điểm mới, clip dùng gần đây không thấp hơn mức này
+min_tech_score = 40.0         # dưới mức này loại clip
+same_fps_bonus = 1.05         # thưởng khi clip liền kề cùng fps
