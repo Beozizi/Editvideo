@@ -63,7 +63,7 @@ Tool hiện tại (EditAutoPremiere, mua ngoài) dựng qua Premiere + Media Enc
 ### 7.1 Kho "clone nhẹ" (mezzanine)
 
 - Mỗi clip gốc được chuyển **một lần** sang **HEVC 4K 10-bit, khoảng 60 Mbps, giữ nguyên fps gốc, không âm thanh**. Toàn kho khoảng 1,2 TB. GPU giải mã được, vẫn giữ 10-bit để LUT không vỡ màu. Bitrate cao hơn video xuất (40 Mbps) để tránh mất chất lượng qua hai lần nén. **[Đề xuất]**
-- Kiểm tra chất lượng clone tự động: so PSNR với bản gốc, ngưỡng ≥ 40 dB.
+- Kiểm tra chất lượng clone tự động: so PSNR với bản gốc, ngưỡng ≥ 37,5 dB. *(Điều chỉnh khi triển khai, 2026-12-05: đo trên clip ProRes 4K thật cho thấy muốn đạt 40 dB cần khoảng 146 Mbps, vượt khả năng mạng khi 15 máy cùng đọc. Clone dùng chất lượng cố định CQ 20, trần 80 Mbps, trung bình khoảng 66 Mbps, đo được ProRes 38,1 dB và H.264 43,3 dB. Video xuất 40 Mbps nên chất lượng clone cao hơn mức này không nhìn thấy được.)*
 - **Vị trí kho clone: một "máy chủ clone" riêng.** **[Anh chốt]** Máy này luôn bật và làm 3 việc:
   1. **Đọc NAS một lần duy nhất:** quét kho gốc, tạo bản clone bằng GPU của nó. Việc đọc NAS chạy ban đêm, có giới hạn tốc độ.
   2. **Phát kho clone qua thư mục chia sẻ (SMB, chỉ đọc), mạng 10 GbE.** Các máy render **đọc bản clone trực tiếp từ máy chủ khi render**, không cần SSD riêng. **[Anh chốt]** Các máy render **không bao giờ đọc NAS** để lấy hình.
