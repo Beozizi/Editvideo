@@ -9,6 +9,7 @@ Finished segments survive a crash/cancel and are reused on the next run (resume)
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import math
 import os
@@ -137,6 +138,14 @@ def split_segments(plan: Plan, clone_root: Path, target_s: float = SEGMENT_TARGE
     total_f = round(total * fps)
     target_f = math.ceil(Fraction(target_s) * fps - Fraction(1, 10**6))
 
+    def body(j: int, after_f: int) -> tuple[int, int] | None:
+        """Frames where item j may be cut: its non-dissolve body, after after_f, before the end."""
+        s_ = starts[j]
+        e_ = s_ + (items[j].src_out - items[j].src_in)
+        lo = max(math.ceil((s_ + D) * fps - _EPS), after_f + 1)
+        hi = min(math.floor((e_ - D) * fps + _EPS), total_f - 1)
+        return (lo, hi) if lo <= hi else None
+
     segs: list[Segment] = []
     pieces: list[SegPiece] = []
     seg_start_f = 0
@@ -144,23 +153,34 @@ def split_segments(plan: Plan, clone_root: Path, target_s: float = SEGMENT_TARGE
     piece_in = items[0].src_in
     dissolve = False
     while i < len(items):
-        it = items[i]
-        path = Path(clone_root) / it.clone_rel
-        s = starts[i]
-        e = s + (it.src_out - it.src_in)
-        b0f = math.ceil((s + D) * fps - _EPS)
-        b1f = math.floor((e - D) * fps + _EPS)
         want_f = seg_start_f + target_f
         forced = len(pieces) + 1 >= max_pieces
+        bd = body(i, seg_start_f)
         cand = None
-        if b0f <= b1f:
-            if want_f <= b1f:
-                cand = max(b0f, want_f)
+        if bd is not None:
+            if want_f <= bd[1]:
+                cand = max(bd[0], want_f)
             elif forced:
-                cand = max(b0f, min(want_f, (b0f + b1f) // 2))
-        if cand is not None and seg_start_f < cand < total_f:
-            src_cut = it.src_in + (cand / fps - s)
-            src_cut = float(src_cut)
+                cand = max(bd[0], min(want_f, (bd[0] + bd[1]) // 2))
+        if cand is None and forced:
+            # This clip has no body to cut (shorter than 2 x DISSOLVE_S): cut an earlier
+            # piece of the segment instead, so the piece cap always holds. Piece 0 of a
+            # later segment is a continuation; cutting it again would make no progress.
+            for k in range(len(pieces) - 1, 0 if segs else -1, -1):
+                bk = body(pieces[k].item_index, seg_start_f)
+                if bk is not None:
+                    cand = max(bk[0], min(want_f, (bk[0] + bk[1]) // 2))
+                    i = pieces[k].item_index
+                    piece_in, dissolve = pieces[k].src_in, pieces[k].dissolve_in
+                    pieces = pieces[:k]
+                    break
+            else:
+                raise ValueError(f"Không chia được đoạn quanh clip {i + 1}: các clip quá ngắn "
+                                 f"(cần dài hơn {2 * D:g} s) để giữ tối đa {max_pieces} clip/đoạn.")
+        it = items[i]
+        path = Path(clone_root) / it.clone_rel
+        if cand is not None:
+            src_cut = float(it.src_in + (cand / fps - starts[i]))
             pieces.append(SegPiece(i, path, piece_in, src_cut, dissolve))
             segs.append(Segment(len(segs), pieces, float(Fraction(cand - seg_start_f) / fps)))
             pieces = []
@@ -177,6 +197,47 @@ def split_segments(plan: Plan, clone_root: Path, target_s: float = SEGMENT_TARGE
     return segs
 
 
+# ------------------------------------------------------------------------ colour tags
+
+# Values zscale accepts for its *in options (ffprobe spells them the same way).
+_Z_PRIMARIES = {"bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "film", "bt2020",
+                "smpte428", "smpte431", "smpte432", "jedec-p22", "ebu3213"}
+_Z_TRANSFER = {"bt709", "bt470m", "bt470bg", "smpte170m", "smpte240m", "linear", "log100",
+               "log316", "bt2020-10", "bt2020-12", "smpte2084", "iec61966-2-4",
+               "iec61966-2-1", "arib-std-b67"}
+_Z_MATRIX = {"bt709", "fcc", "bt470bg", "smpte170m", "smpte240m", "ycgco", "bt2020nc",
+             "bt2020c", "chroma-derived-nc", "chroma-derived-c", "ictcp"}
+
+
+@dataclass(frozen=True)
+class ColorTags:
+    """Input colour description for the CPU path; missing/unknown tags mean BT.709."""
+    primaries: str = "bt709"
+    transfer: str = "bt709"
+    matrix: str = "bt709"
+
+    @staticmethod
+    def from_probe(primaries: str | None, transfer: str | None, matrix: str | None) -> ColorTags:
+        return ColorTags(primaries if primaries in _Z_PRIMARIES else "bt709",
+                         transfer if transfer in _Z_TRANSFER else "bt709",
+                         matrix if matrix in _Z_MATRIX else "bt709")
+
+
+def probe_color_tags(ff: FFmpeg, path: Path) -> ColorTags:
+    try:
+        r = subprocess.run(
+            [str(ff.ffprobe), "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=color_primaries,color_transfer,color_space", "-of", "json", str(path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=_NO_WINDOW, timeout=60,
+        )
+        st = (json.loads(r.stdout or "{}").get("streams") or [{}])[0]
+    except (OSError, subprocess.TimeoutExpired, ValueError):
+        st = {}
+    return ColorTags.from_probe(st.get("color_primaries"), st.get("color_transfer"),
+                                st.get("color_space"))
+
+
 # ------------------------------------------------------------------------ filters
 
 def _needs_mixer(src_fps: Fraction, fps: Fraction) -> bool:
@@ -186,8 +247,12 @@ def _needs_mixer(src_fps: Fraction, fps: Fraction) -> bool:
 
 
 def piece_filter(piece: SegPiece, item: PlanItem, fps: Fraction, lut: Path | None,
-                 backend: Backend) -> str:
-    """Per-piece colour/scale/fps chain. Input side trim is done with -ss/-t."""
+                 backend: Backend, src_tags: ColorTags | None = None) -> str:
+    """Per-piece colour/scale/fps chain. Input side trim is done with -ss/-t.
+
+    src_tags (cuda_cpu only): the clone's colour tags; libplacebo reads them from the
+    frames itself and treats untagged input as BT.709.
+    """
     fps = Fraction(fps)
     temp = 6500.0 + float(item.norm_temperature_k)
     bright = float(item.norm_brightness)
@@ -201,11 +266,16 @@ def piece_filter(piece: SegPiece, item: PlanItem, fps: Fraction, lut: Path | Non
             opts += [f"lut={filter_path(lut)}", "lut_type=normalized"]
         return "libplacebo=" + ":".join(opts)
     if backend == "cuda_cpu":
+        tags = src_tags or ColorTags()
         rate = (f"framerate=fps={_frac_str(fps)}" if _needs_mixer(item.src_fps, fps)
                 else f"fps={_frac_str(fps)}")
         chain = [f"scale_cuda=w={OUT_WIDTH}:h={OUT_HEIGHT}:format=p010le", "hwdownload",
                  "format=p010le",
-                 "zscale=primaries=709:transfer=709:matrix=709:range=limited",
+                 # explicit input props: untagged clones would make zscale fail with
+                 # "no path between colorspaces"; untagged = BT.709, P3 is gamut-mapped
+                 f"zscale=primariesin={tags.primaries}:transferin={tags.transfer}"
+                 f":matrixin={tags.matrix}:rangein=limited"
+                 ":primaries=709:transfer=709:matrix=709:range=limited",
                  "format=yuv420p10le", rate,
                  f"settb={fps.denominator}/{fps.numerator}",  # xfade needs equal timebases
                  f"eq=brightness={_num(bright)}",
@@ -218,7 +288,7 @@ def piece_filter(piece: SegPiece, item: PlanItem, fps: Fraction, lut: Path | Non
 
 
 def segment_args(seg: Segment, plan: Plan, lut: Path | None, backend: Backend,
-                 out: Path) -> list[str]:
+                 out: Path, tags: dict[Path, ColorTags] | None = None) -> list[str]:
     fps = Fraction(plan.fps)
     margin = INPUT_MARGIN_FRAMES / float(fps)
     n_frames = round(seg.duration_s * fps)
@@ -240,7 +310,8 @@ def segment_args(seg: Segment, plan: Plan, lut: Path | None, backend: Backend,
     parts: list[str] = []
     n = len(seg.pieces)
     for k, p in enumerate(seg.pieces):
-        f = piece_filter(p, plan.items[p.item_index], fps, lut, backend)
+        f = piece_filter(p, plan.items[p.item_index], fps, lut, backend,
+                         (tags or {}).get(p.clone_path))
         if k + 1 < n and not seg.pieces[k + 1].dissolve_in:
             f += f",trim=duration={_piece_len(p):.6f}"  # hard cut: drop the input margin
         # zero-based pts: after -ss the first frame sits at ~+2 ms and libplacebo/fps would
@@ -363,6 +434,12 @@ def _missing_clone(path: Path) -> RenderError:
                        "Kiểm tra máy chủ clone rồi chạy lại để tiếp tục.")
 
 
+def _check_clones(seg: Segment) -> None:
+    for p in seg.pieces:
+        if not p.clone_path.is_file():
+            raise _missing_clone(p.clone_path)
+
+
 def _unlink(p: Path) -> None:
     try:
         p.unlink()
@@ -372,21 +449,28 @@ def _unlink(p: Path) -> None:
 
 def _render_segment(ff: FFmpeg, seg: Segment, plan: Plan, lut: Path | None, backend: Backend,
                     out: Path, *, on_progress: Callable[[float], None] | None = None,
-                    cancel: threading.Event | None = None) -> None:
+                    cancel: threading.Event | None = None,
+                    tags_cache: dict[Path, ColorTags] | None = None) -> None:
     part = out.with_name(out.stem + ".part.mp4")
     _unlink(part)
     expected = round(seg.duration_s * Fraction(plan.fps))
+    tags: dict[Path, ColorTags] | None = None
+    if backend == "cuda_cpu":
+        cache = tags_cache if tags_cache is not None else {}
+        for p in seg.pieces:
+            if p.clone_path not in cache:
+                cache[p.clone_path] = probe_color_tags(ff, p.clone_path)
+        tags = cache
     try:
         try:
-            ff.run(segment_args(seg, plan, lut, backend, part), duration_s=seg.duration_s,
+            ff.run(segment_args(seg, plan, lut, backend, part, tags), duration_s=seg.duration_s,
                    on_progress=on_progress, cancel=cancel)
         except FFmpegError as e:
-            for p in seg.pieces:
-                if not p.clone_path.is_file():
-                    raise _missing_clone(p.clone_path) from e
+            _check_clones(seg)
             raise RenderError(f"Lỗi khi dựng đoạn {seg.index + 1}: {e}\n{e.stderr_tail}") from e
         got = count_frames(ff, part)
         if got != expected:
+            _check_clones(seg)  # a share that drops mid-run looks like an early EOF
             raise RenderError(f"Đoạn {seg.index + 1} có {got} khung hình, cần {expected}.")
         os.replace(part, out)
     finally:
@@ -483,6 +567,7 @@ def render_plan(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | None, audi
 
     # 3. segments
     video_share = 1.0 - CONCAT_PROGRESS_SHARE
+    tags_cache: dict[Path, ColorTags] = {}
     done_s = 0.0
     n = len(segs)
     paths: list[Path] = []
@@ -492,19 +577,18 @@ def render_plan(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | None, audi
         base = done_s / total * video_share if total > 0 else 0.0
         label = f"Đang dựng đoạn {seg.index + 1}/{n}"
         report(base, label)
-        for p in seg.pieces:
-            if not p.clone_path.is_file():
-                raise _missing_clone(p.clone_path)
         expected = round(seg.duration_s * Fraction(plan.fps))
         if out.is_file() and ff is not None and count_frames(ff, out) == expected:
             report(base, f"Bỏ qua đoạn {seg.index + 1}/{n} (đã dựng xong)")
         else:
+            _check_clones(seg)  # only segments that still need rendering
             seg_d = seg.duration_s
 
             def prog(f: float, base=base, seg_d=seg_d, label=label) -> None:
                 report(base + f * seg_d / total * video_share if total > 0 else 0.0, label)
 
-            _render_segment(ff, seg, plan, lut, backend, out, on_progress=prog, cancel=cancel)
+            _render_segment(ff, seg, plan, lut, backend, out, on_progress=prog, cancel=cancel,
+                            tags_cache=tags_cache)
         done_s += seg.duration_s
 
     # 4. concat + audio

@@ -431,3 +431,152 @@ def test_detect_backend_falls_back(tmp_path, caplog):
         assert detect_backend(FakeFF(False), tmp_path / "s.mp4") == "cuda_cpu"
         assert detect_backend(FakeFF(True), tmp_path / "s.mp4") == "cuda_cpu"
     assert "VK_ERROR_INITIALIZATION_FAILED" in caplog.text and "CUDA" in caplog.text
+
+
+# ---------------------------------------------------------------- fix round 1
+
+def test_cuda_cpu_zscale_gets_explicit_input_tags(tmp_path):
+    from pianoflow.render import ColorTags, SegPiece, piece_filter
+
+    it = _item(0, 10.0)
+    p = SegPiece(0, tmp_path / "a", 0.5, 10.5, False)
+    untagged = piece_filter(p, it, NTSC, None, "cuda_cpu")
+    assert "primariesin=bt709:transferin=bt709:matrixin=bt709:rangein=limited" in untagged
+    p3 = ColorTags.from_probe("smpte432", "iec61966-2-1", None)
+    f = piece_filter(p, it, NTSC, None, "cuda_cpu", p3)
+    assert "primariesin=smpte432:transferin=iec61966-2-1:matrixin=bt709" in f
+    assert "primaries=709:transfer=709:matrix=709" in f
+    assert ColorTags.from_probe("unknown", "reserved", "") == ColorTags()
+
+
+def test_split_segments_cap_holds_with_short_clip(tmp_path):
+    from pianoflow.render import split_segments
+
+    plan = _plan([_item(0, 10.0), _item(1, 10.0), _item(2, 1.8), _item(3, 10.0),
+                  _item(4, 10.0), _item(5, 1.8), _item(6, 10.0)])
+    segs = split_segments(plan, tmp_path, target_s=600, max_pieces=3)
+    assert all(len(s.pieces) <= 3 for s in segs)
+    assert abs(sum(s.duration_s for s in segs) - plan.total_s) <= 1 / float(plan.fps)
+    for a, b in zip(segs, segs[1:]):
+        last = a.pieces[-1]
+        it = plan.items[last.item_index]
+        assert it.src_in + DISSOLVE_S - 1e-9 <= last.src_out <= it.src_out - DISSOLVE_S + 1e-9
+        assert b.pieces[0].item_index == last.item_index
+        assert b.pieces[0].src_in == pytest.approx(last.src_out)
+    # every item is covered exactly in order
+    order = [p.item_index for s in segs for p in s.pieces]
+    assert sorted(set(order)) == list(range(7)) and order == sorted(order)
+
+
+def test_split_segments_cap_impossible_raises(tmp_path):
+    from pianoflow.render import split_segments
+
+    plan = _plan([_item(0, 10.0), _item(1, 1.8), _item(2, 1.8), _item(3, 10.0)])
+    with pytest.raises(ValueError):
+        split_segments(plan, tmp_path, target_s=600, max_pieces=3)
+
+
+def _prep_clones(plan, root):
+    for it in plan.items:
+        p = root / it.clone_rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x")
+
+
+def test_resume_ignores_missing_clone_of_finished_segment(monkeypatch, tmp_path):
+    import pianoflow.render as r
+
+    plan = _plan([_item(i, 8.0) for i in range(8)])
+    root = tmp_path / "clones"
+    _prep_clones(plan, root)
+    monkeypatch.setattr(r.shutil, "disk_usage", lambda p: DU(10**13, 0, 10**13))
+    monkeypatch.setattr(r, "measure_read_speed", lambda *a, **k: 500.0)
+    segs = r.split_segments(plan, root)
+    assert len(segs) >= 2
+    rendered = []
+
+    def fake_seg(ff, seg, plan_, lut, backend, out, **kw):
+        out.write_bytes(b"seg")
+        rendered.append(seg.index)
+
+    expected = {r._seg_path(tmp_path / "work", s.index): round(s.duration_s * plan.fps)
+                for s in segs}
+    monkeypatch.setattr(r, "_render_segment", fake_seg)
+    monkeypatch.setattr(r, "_concat_and_mux", lambda *a, **k: None)
+    monkeypatch.setattr(r, "count_frames", lambda ff, path: expected.get(path, -1))
+    fake_ff = object()
+    r.render_plan(fake_ff, plan, root, None, tmp_path / "a.m4a", tmp_path / "o" / "v.mp4",
+                  tmp_path / "work", "vulkan")
+    assert rendered == list(range(len(segs)))
+    # clone used only by segment 0 disappears; segment 0 is done -> resume must not stop
+    later = {p.clone_path for s in segs[1:] for p in s.pieces}
+    only0 = next(p.clone_path for p in segs[0].pieces if p.clone_path not in later)
+    only0.unlink()
+    rendered.clear()
+    (tmp_path / "work" / "seg_0001.mp4").unlink()
+    r.render_plan(fake_ff, plan, root, None, tmp_path / "a.m4a", tmp_path / "o" / "v.mp4",
+                  tmp_path / "work", "vulkan")
+    assert rendered == [1]
+
+
+def test_short_segment_with_vanished_clone_reports_clone(monkeypatch, tmp_path):
+    import pianoflow.render as r
+
+    plan = _plan([_item(i, 8.0) for i in range(2)])
+    root = tmp_path / "clones"
+    _prep_clones(plan, root)
+    seg = r.split_segments(plan, root)[0]
+    victim = seg.pieces[1].clone_path
+
+    class FakeFF:
+        def run(self, args, **kw):  # share drops mid-run: ffmpeg sees EOF, exits 0
+            victim.unlink()
+            Path(args[-1]).write_bytes(b"short")
+            return ""
+
+    monkeypatch.setattr(r, "count_frames", lambda ff, path: 10)
+    with pytest.raises(r.RenderError) as ei:
+        r._render_segment(FakeFF(), seg, plan, None, "vulkan", tmp_path / "seg_0000.mp4")
+    assert str(ei.value).startswith("Không đọc được file clone: ") and str(victim) in str(ei.value)
+    assert not (tmp_path / "seg_0000.mp4").exists()
+
+
+def _make_tagged_clip(ff, path: Path, tags: dict | None, seconds: float = 5) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    x265 = "log-level=error"
+    extra: list[str] = []
+    if tags:
+        x265 += (f":colorprim={tags['primaries']}:transfer={tags['transfer']}"
+                 f":colormatrix={tags['matrix']}")
+        extra = ["-color_primaries", tags["primaries"], "-color_trc", tags["transfer"],
+                 "-colorspace", tags["matrix"]]
+    subprocess.run([str(ff.ffmpeg), "-y", "-v", "error", "-f", "lavfi", "-i",
+                    f"testsrc2=s=640x360:r=30000/1001:d={seconds}", "-c:v", "libx265",
+                    "-pix_fmt", "yuv420p10le", "-x265-params", x265, *extra, "-an", str(path)],
+                   check=True)
+    return path
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["vulkan", "cuda_cpu"])
+def test_untagged_and_p3_clones_render(ff, make_tone, tmp_path, ffprobe_json, backend):
+    from pianoflow.render import render_plan
+
+    root = tmp_path / "clones"
+    _make_tagged_clip(ff, root / "U" / "untagged.mp4", None)
+    _make_tagged_clip(ff, root / "P" / "p3.mp4", {"primaries": "smpte432",
+                                                  "transfer": "iec61966-2-1",
+                                                  "matrix": "bt709"})
+    v0 = next(s for s in ffprobe_json(root / "U" / "untagged.mp4")["streams"])
+    assert v0.get("color_primaries") in (None, "unknown")
+    v1 = next(s for s in ffprobe_json(root / "P" / "p3.mp4")["streams"])
+    assert v1.get("color_primaries") == "smpte432"
+    items = [PlanItem("u", "U/untagged", "U/untagged.mp4", 0.5, 4.5, NTSC, 1.0, "U", 0.0, 0.0),
+             PlanItem("p", "P/p3", "P/p3.mp4", 0.5, 4.5, NTSC, 1.0, "P", 0.0, 0.0)]
+    plan = _plan(items)
+    out = tmp_path / "out" / f"{backend}.mp4"
+    render_plan(ff, plan, root, None, make_tone("m", 10), out, tmp_path / "w", backend)
+    p = ff.probe(out)
+    assert p.width == 3840 and p.pix_fmt == "yuv420p10le" and p.primaries == "bt709"
+    assert abs(p.duration - plan.total_s) <= 0.1
+    assert _decode_errors(ff, out) == ""
