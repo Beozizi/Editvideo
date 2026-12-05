@@ -221,3 +221,32 @@ def test_trim_keeps_min_clip():
     assert plan.shortfall_s == 0
     assert all(it.src_out - it.src_in >= MIN_CLIP_S - 1e-9 for it in plan.items)
     assert all(it.src_in == 0.5 for it in plan.items)
+
+
+def test_opening_boundary_no_low_score_before_900():
+    # Regression (review I1): opening ending in [900, 901) let a low-score clip start < 900 s.
+    clips = [rec(f"hi{i:03d}", topic="Lakes", dur=19.99, tech=95, kw=[f"h{i}"]) for i in range(300)]
+    clips += [rec(f"lo{i:03d}", topic="Snow", dur=19.99, tech=50, kw=[f"l{i}"]) for i in range(300)]
+    by_id = {c.clip_id: c for c in clips}
+    plan = build_plan(req(topics=("Lakes", "Snow")), clips, {}, {}, W, NOW)
+    st = starts(plan.items)
+    early = [it for it, s in zip(plan.items, st) if s < OPENING_S]
+    assert all(by_id[it.clip_id].tech_score >= 90 for it in early)
+    assert plan.opening_count == len(early)
+    assert st[plan.opening_count] >= OPENING_S
+
+
+def test_fit_pulls_unused_clips_when_trim_cannot_absorb():
+    # 9 top clips at exactly MIN_CLIP_S usable, then one short-ish clip last: trimming
+    # cannot absorb the excess, dropping it leaves a gap -> pull the next unused clips in.
+    clips = [rec(f"s{i}", dur=MIN_CLIP_S + 1.0, tech=99, kw=[f"s{i}"]) for i in range(9)]
+    clips.append(rec("L", dur=6.0, tech=90, kw=["L"]))
+    clips += [rec(f"x{i:02d}", dur=20.0, tech=80, kw=[f"x{i}"]) for i in range(20)]
+    d = 30.0
+    plan = build_plan(req(duration=d), clips, {}, {}, W, NOW)
+    ids = [it.clip_id for it in plan.items]
+    assert len(ids) == len(set(ids))
+    assert plan.shortfall_s == 0
+    assert abs(plan.total_s - d) < 0.01
+    assert all(it.src_out - it.src_in >= MIN_CLIP_S - 1e-9 for it in plan.items)
+    assert any(i.startswith("x") for i in ids)

@@ -230,23 +230,70 @@ def _theme_sims(recs: list[ClipRecord], embeddings: dict[str, np.ndarray] | None
     return out
 
 
-def _fit_to_duration(lengths: list[float], target: float) -> list[float]:
-    """Shorten from the end so the timeline equals ``target``; keep every clip >= MIN_CLIP_S."""
-    lengths = list(lengths)
-    while lengths:
-        total = sum(lengths) - DISSOLVE_S * (len(lengths) - 1)
-        excess = total - target
+def _length_of(lengths: list[float]) -> float:
+    return sum(lengths) - DISSOLVE_S * (len(lengths) - 1) if lengths else 0.0
+
+
+def _trim(lengths: list[float], target: float) -> list[float] | None:
+    """Shorten from the end so the timeline equals ``target``, keeping every clip
+    >= MIN_CLIP_S. Returns the lengths unchanged when already <= target, or None
+    when trimming alone cannot absorb the excess."""
+    excess = _length_of(lengths) - target
+    if excess <= _EPS:
+        return list(lengths)
+    trial = list(lengths)
+    for i in range(len(trial) - 1, -1, -1):
+        cut = min(excess, max(0.0, trial[i] - MIN_CLIP_S))
+        trial[i] -= cut
+        excess -= cut
         if excess <= _EPS:
-            return lengths
-        trial = list(lengths)
-        for i in range(len(trial) - 1, -1, -1):
-            cut = min(excess, max(0.0, trial[i] - MIN_CLIP_S))
-            trial[i] -= cut
-            excess -= cut
-            if excess <= _EPS:
-                return trial
-        lengths.pop()  # cannot absorb by trimming; drop the last clip
-    return lengths
+            return trial
+    return None
+
+
+def _fit_to_duration(chosen: list[ClipRecord], unused: list[ClipRecord],
+                     target: float) -> tuple[list[ClipRecord], list[float]]:
+    """Make ``chosen`` land exactly on ``target`` (or as close as possible below it).
+
+    When trimming cannot absorb the excess (clips already at MIN_CLIP_S), first try
+    removing one clip (searching from the end) whose removal leaves an absorbable
+    excess; otherwise drop the last clip and pull the next best ``unused`` clips back
+    in. Every iteration permanently removes a clip, so this terminates; clips are
+    never repeated.
+    """
+    chosen = list(chosen)
+    unused = list(unused)
+    while True:
+        lens = [_usable(r) for r in chosen]
+        fitted = _trim(lens, target)
+        if fitted is not None:
+            return chosen, fitted
+        excess = _length_of(lens) - target
+        slack = sum(max(0.0, ln - MIN_CLIP_S) for ln in lens)
+        removed = False
+        for i in range(len(lens) - 1, -1, -1):
+            rest = lens[:i] + lens[i + 1:]
+            new_excess = _length_of(rest) - target
+            new_slack = slack - max(0.0, lens[i] - MIN_CLIP_S)
+            if -_EPS <= new_excess <= new_slack + _EPS:
+                chosen.pop(i)
+                removed = True
+                break
+        if removed:
+            continue
+        chosen.pop()
+        while unused and _length_of([_usable(r) for r in chosen]) < target:
+            chosen.append(unused.pop(0))
+
+
+def _count_starting_before(items: list[PlanItem], t: float) -> int:
+    start, n = 0.0, 0
+    for it in items:
+        if start >= t:
+            break
+        n += 1
+        start += (it.src_out - it.src_in) - DISSOLVE_S
+    return n
 
 
 def build_plan(req: PlanRequest, clips: list[ClipRecord], ratings: dict[str, Rating],
@@ -288,7 +335,9 @@ def build_plan(req: PlanRequest, clips: list[ClipRecord], ratings: dict[str, Rat
     remaining = list(ranked)
     opening: list[ClipRecord] = []
     length = DISSOLVE_S  # empty-sum baseline (see identity above)
-    while remaining and (not opening or length < opening_goal):
+    # Keep adding while the NEXT clip would start before the goal (start = length - DISSOLVE),
+    # so nothing outside the opening starts inside the first OPENING_S seconds.
+    while remaining and (not opening or length - DISSOLVE_S < opening_goal):
         idx = 0
         if opening:
             prev = opening[-1].clip_id
@@ -321,8 +370,8 @@ def build_plan(req: PlanRequest, clips: list[ClipRecord], ratings: dict[str, Rat
         cur = nxt.clip_id
 
     chosen = opening + ordered
-    lengths = _fit_to_duration([_usable(r) for r in chosen], target)
-    chosen = chosen[:len(lengths)]
+    unused = remaining[len(rest):]
+    chosen, lengths = _fit_to_duration(chosen, unused, target)
 
     metric = [r for r in chosen
               if r.mean_luma is not None and r.mean_u is not None and r.mean_v is not None]
@@ -348,4 +397,4 @@ def build_plan(req: PlanRequest, clips: list[ClipRecord], ratings: dict[str, Rat
     if shortfall <= _EPS:
         shortfall = 0.0
     return Plan(request=req, fps=fps, items=items, total_s=total, shortfall_s=shortfall,
-                opening_count=min(len(opening), len(items)), created=now)
+                opening_count=_count_starting_before(items, OPENING_S), created=now)
