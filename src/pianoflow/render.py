@@ -277,9 +277,13 @@ def piece_filter(piece: SegPiece, item: PlanItem, fps: Fraction, lut: Path | Non
                  f":matrixin={tags.matrix}:rangein=limited"
                  ":primaries=709:transfer=709:matrix=709:range=limited",
                  "format=yuv420p10le", rate,
-                 f"settb={fps.denominator}/{fps.numerator}",  # xfade needs equal timebases
-                 f"eq=brightness={_num(bright)}",
-                 f"colortemperature=temperature={_num(temp)}"]
+                 f"settb={fps.denominator}/{fps.numerator}"]  # xfade needs equal timebases
+        # neutral values are skipped: ffmpeg's colortemperature is not an identity at 6500 K
+        # (measured ~-3 U units), unlike libplacebo
+        if bright != 0.0:
+            chain.append(f"eq=brightness={_num(bright)}")
+        if float(item.norm_temperature_k) != 0.0:
+            chain.append(f"colortemperature=temperature={_num(temp)}")
         if lut is not None:
             chain.append(f"lut3d=file={filter_path(lut)}:interp=tetrahedral")
         chain.append("format=p010le")

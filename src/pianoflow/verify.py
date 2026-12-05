@@ -186,3 +186,77 @@ def compute_vmaf(ff: FFmpeg, out_mp4: Path, ref: Path, start_s: float) -> float:
     if not m:
         raise VerifyError("Không đọc được điểm VMAF từ ffmpeg.")
     return float(m.group(1))
+
+
+# ------------------------------------------------------------------------ colour self-test
+
+_UV_RE = re.compile(r"lavfi\.signalstats\.(UAVG|VAVG)=([0-9.]+)")
+
+
+def _uv_avg(stderr: str) -> tuple[float, float]:
+    vals = dict(_UV_RE.findall(stderr))
+    if "UAVG" not in vals or "VAVG" not in vals:
+        raise VerifyError("Không đo được màu (signalstats không trả kết quả).")
+    return float(vals["UAVG"]), float(vals["VAVG"])
+
+
+_STATS = "format=yuv420p10le,signalstats,metadata=print"
+
+
+def _gpu_frame_uv(ff: FFmpeg, plan: Plan, idx: int, clone: Path, t: float, lut: Path | None,
+                  backend: Backend) -> tuple[float, float]:
+    item = replace(plan.items[idx], norm_brightness=0.0, norm_temperature_k=0.0)
+    piece = SegPiece(idx, clone, t, t + 1.0, False)
+    fps = Fraction(plan.fps)
+    if backend == "vulkan":
+        pre = ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk", "-threads", "1",
+               "-hwaccel", "vulkan", "-hwaccel_output_format", "vulkan"]
+        tail = "hwdownload,format=p010le"
+        tags = None
+    else:
+        pre = ["-init_hw_device", "cuda=cu", "-filter_hw_device", "cu",
+               "-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+        tail = None
+        tags = probe_color_tags(ff, clone)
+    chain = "setpts=PTS-STARTPTS," + piece_filter(piece, item, fps, lut, backend, tags)
+    if tail:
+        chain += "," + tail
+    err = _run_ff(ff, [*pre, "-ss", f"{t:.6f}", "-i", clone, "-vf", f"{chain},{_STATS}",
+                       "-frames:v", "1", "-an", "-f", "null", "-"], timeout=180)
+    return _uv_avg(err)
+
+
+def _cpu_frame_uv(ff: FFmpeg, clone: Path, t: float, lut: Path | None) -> tuple[float, float]:
+    tg = probe_color_tags(ff, clone)
+    chain = [f"zscale=w={OUT_WIDTH}:h={OUT_HEIGHT}:primariesin={tg.primaries}"
+             f":transferin={tg.transfer}:matrixin={tg.matrix}:rangein=limited"
+             ":primaries=709:transfer=709:matrix=709:range=limited:filter=bilinear"]
+    if lut is not None:
+        chain.append(f"lut3d=file={filter_path(lut)}:interp=tetrahedral")
+    err = _run_ff(ff, ["-ss", f"{t:.6f}", "-i", clone, "-vf",
+                       ",".join(chain) + "," + _STATS, "-frames:v", "1", "-an", "-f", "null", "-"],
+                  timeout=180)
+    return _uv_avg(err)
+
+
+def color_selftest(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | None,
+                   backend: Backend, workdir: Path, n: int = 5) -> list[float]:
+    """max(|dU|,|dV|) (10-bit) between the GPU filter and a CPU zscale+lut3d reference,
+    for n plan items spread across the timeline (frame at the middle of each item)."""
+    items = plan.items
+    if not items or n <= 0:
+        return []
+    n = min(n, len(items))
+    idxs = sorted({round(k * (len(items) - 1) / max(n - 1, 1)) for k in range(n)})
+    Path(workdir).mkdir(parents=True, exist_ok=True)
+    out: list[float] = []
+    for i in idxs:
+        it = items[i]
+        clone = Path(clone_root) / it.clone_rel
+        if not clone.is_file():
+            raise VerifyError(f"Không đọc được file clone: {clone}")
+        t = it.src_in + (it.src_out - it.src_in) / 2
+        gu, gv = _gpu_frame_uv(ff, plan, i, clone, t, lut, backend)
+        cu, cv = _cpu_frame_uv(ff, clone, t, lut)
+        out.append(max(abs(gu - cu), abs(gv - cv)))
+    return out
