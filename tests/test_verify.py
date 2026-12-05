@@ -331,3 +331,28 @@ def test_color_selftest_skipped_when_no_bt709_clone(tmp_path, monkeypatch):
                         lambda ff, p: ColorTags.from_probe("smpte432", "iec61966-2-1", None))
     monkeypatch.setattr(v, "_gpu_frame_uv", lambda *a: pytest.fail("must not sample P3"))
     assert v.color_selftest(None, plan, tmp_path, None, "vulkan", tmp_path / "w") == []
+
+
+def test_verify_output_logs_black_and_vmaf_stages(tmp_path, monkeypatch):
+    import pianoflow.verify as v
+    from pianoflow.ffmpeg import ProbeInfo
+
+    plan = _plan([_item(0, "T/a.mp4", 10.0)])
+
+    class FF:
+        def probe(self, p):
+            return ProbeInfo(plan.total_s, NTSC, 3840, 2160, "hevc", "yuv420p10le", "bt709",
+                             "bt709", 1, True)
+
+        def has_filter(self, n):
+            return True
+
+    monkeypatch.setattr(v, "count_frames", lambda ff, p: round(plan.total_s * NTSC))
+    monkeypatch.setattr(v, "detect_black", lambda ff, p: [])
+    monkeypatch.setattr(v, "compute_vmaf", lambda ff, out, ref, st: 98.0)
+    logs, timings = [], {}
+    rep = v.verify_output(FF(), tmp_path / "o.mp4", plan, [0.1], (tmp_path / "r.mp4", 1.0),
+                          log=logs.append, timings=timings)
+    assert rep.ok
+    assert logs == ["Đang dò đoạn đen ...", "Đang đo VMAF ..."]
+    assert set(timings) == {"Dò đoạn đen", "VMAF"}

@@ -600,8 +600,11 @@ def render_plan(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | None, audi
                 on_progress: Callable[[float, str], None] | None = None,
                 cancel: threading.Event | None = None,
                 segment_target_s: float = SEGMENT_TARGET_S,
-                max_pieces: int = MAX_PIECES_PER_SEGMENT) -> None:
+                max_pieces: int = MAX_PIECES_PER_SEGMENT,
+                timings: dict[str, float] | None = None) -> None:
+    """timings (optional): filled with seconds for the segment and concat/mux stages."""
     report = on_progress or (lambda f, m: None)
+    timings = timings if timings is not None else {}
     out_mp4 = Path(out_mp4)
     workdir = Path(workdir)
     total = plan.total_s or timeline_length(plan.items)
@@ -644,6 +647,7 @@ def render_plan(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | None, audi
         sig_file.write_text(sig, encoding="utf-8")
 
     # 3. segments
+    t_seg = time.perf_counter()
     video_share = 1.0 - CONCAT_PROGRESS_SHARE
     tags_cache: dict[Path, ColorTags] = {}
     done_s = 0.0
@@ -669,10 +673,13 @@ def render_plan(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | None, audi
                             tags_cache=tags_cache)
         done_s += seg.duration_s
 
+    timings["Dựng các đoạn"] = time.perf_counter() - t_seg
     # 4. concat + audio
     label = "Đang ghép các đoạn và âm thanh"
     report(video_share, label)
+    t_mux = time.perf_counter()
     _concat_and_mux(ff, paths, audio, out_mp4, workdir, duration_s=total,
                     on_progress=lambda f: report(video_share + f * CONCAT_PROGRESS_SHARE, label),
                     cancel=cancel)
+    timings["Ghép đoạn + âm thanh"] = time.perf_counter() - t_mux
     report(1.0, "Hoàn tất")

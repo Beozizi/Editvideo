@@ -192,7 +192,7 @@ def fake_render(monkeypatch, tmp_path):
     monkeypatch.setattr(verify, "render_vmaf_reference",
                         lambda *a, **k: call("vmafref") or (tmp_path / "ref.mp4", 10.0))
 
-    def verify_output(ff, out, plan, deltas, ref):
+    def verify_output(ff, out, plan, deltas, ref, **k):
         call("verify")
         if state["verify_exc"] is not None:
             raise state["verify_exc"]
@@ -513,3 +513,16 @@ def test_plan_reports_low_resolution_exclusions(tmp_path, monkeypatch, capsys):
     assert "Loại 1 clip có độ phân giải dưới 3840×2160" in out
     ids = {it["clip_id"] for it in json.loads((tmp_path / "p.json").read_text("utf-8"))["items"]}
     assert "c0" not in ids
+
+
+def test_render_prints_stage_lines_in_order(fake_render, tmp_path, capsys):
+    from pianoflow.cli import main
+
+    cfg = _cfg(tmp_path)
+    assert main(["render", str(_fake_plan_file(tmp_path)), "--config", cfg]) == 0
+    out = capsys.readouterr().out
+    stages = ["Đang tự kiểm tra màu", "Đang dựng nhạc nền", "Đang dựng video",
+              "Đang kiểm tra thành phẩm", "Đang dựng bản tham chiếu VMAF", "Đang ghi báo cáo",
+              "Đang xuất file XML"]
+    pos = [out.index(s) for s in stages]
+    assert pos == sorted(pos)

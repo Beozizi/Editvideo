@@ -6,9 +6,11 @@ import logging
 import math
 import re
 import subprocess
+import time
 from dataclasses import dataclass, field, replace
 from fractions import Fraction
 from pathlib import Path
+from typing import Callable
 
 from .ffmpeg import FFmpeg, FFmpegError
 from .planner import Plan, timeline_length
@@ -121,7 +123,12 @@ def assert_color_ok(deltas: list[float]) -> None:
 # ------------------------------------------------------------------------ verify_output
 
 def verify_output(ff: FFmpeg, out_mp4: Path, plan: Plan, color_deltas: list[float],
-                  vmaf_reference: tuple[Path, float] | None) -> VerifyReport:
+                  vmaf_reference: tuple[Path, float] | None, *,
+                  log: Callable[[str], None] | None = None,
+                  timings: dict[str, float] | None = None) -> VerifyReport:
+    """log: stage lines (Vietnamese) before each long step; timings: seconds per step."""
+    say = log or (lambda m: None)
+    timings = timings if timings is not None else {}
     expected_s = float(plan.total_s or timeline_length(plan.items))
     fps = Fraction(plan.fps)
     expected_frames = round(expected_s * fps)
@@ -139,7 +146,10 @@ def verify_output(ff: FFmpeg, out_mp4: Path, plan: Plan, color_deltas: list[floa
         ok = False
         msgs.append(f"Sai số khung hình: có {frames}, cần {expected_frames}.")
 
+    say("Đang dò đoạn đen ...")
+    t0 = time.perf_counter()
     black = detect_black(ff, out_mp4)
+    timings["Dò đoạn đen"] = time.perf_counter() - t0
     bad = [(s, e) for s, e in black if e - s >= BLACK_MAX_S]
     for s, e in bad:
         ok = False
@@ -155,11 +165,14 @@ def verify_output(ff: FFmpeg, out_mp4: Path, plan: Plan, color_deltas: list[floa
         if not ff.has_filter("libvmaf"):
             msgs.append("Bỏ qua kiểm tra VMAF: bản ffmpeg không có libvmaf.")
         else:
+            say("Đang đo VMAF ...")
+            t0 = time.perf_counter()
             try:
                 vmaf = compute_vmaf(ff, out_mp4, *vmaf_reference)
             except (FFmpegError, VerifyError) as e:
                 ok = False
                 msgs.append(f"Không hoàn tất được kiểm tra VMAF: {e}")
+            timings["VMAF"] = time.perf_counter() - t0
             if vmaf is not None and vmaf < VMAF_MIN:
                 ok = False
                 msgs.append(f"VMAF {vmaf:.2f} thấp hơn ngưỡng {VMAF_MIN:g}.")

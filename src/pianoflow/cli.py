@@ -276,7 +276,8 @@ def _read_plan(path: Path) -> tuple[Plan, dict | None]:
         raise CliError(f"File kế hoạch hỏng ({path}): {e}") from e
 
 
-def cmd_render(args) -> int:
+def cmd_render(args, timings: dict[str, float] | None = None) -> int:
+    """timings (optional): filled with seconds per stage (also used by tools/dryrun_3h.py)."""
     settings, ff = _load(args)
     plan, music_doc = _read_plan(Path(args.plan))
     req = plan.request
@@ -321,7 +322,8 @@ def cmd_render(args) -> int:
                        "đè. Thêm --overwrite nếu thật sự muốn dựng lại, hoặc đặt tên khác.")
     xml_path = out_dir / f"{req.name}.xml"
     cancel = threading.Event()
-    timings: dict[str, float] = {}
+    if timings is None:
+        timings = {}
     t_all = time.perf_counter()
     try:
         # 1. backend + colour self-test (abort before the long render on a colour error)
@@ -362,8 +364,8 @@ def cmd_render(args) -> int:
         t0 = time.perf_counter()
         say(f"Đang dựng video {_fmt_hms(plan.total_s)} ({len(plan.items)} clip) ...")
         render.render_plan(ff, plan, clone_root, lut, audio, out_mp4, work, backend,
-                           on_progress=_Progress(), cancel=cancel)
-        timings["Dựng video"] = time.perf_counter() - t0
+                           on_progress=_Progress(), cancel=cancel, timings=timings)
+        timings["Dựng video (gồm ghép)"] = time.perf_counter() - t0
     except (KeyboardInterrupt, Cancelled):
         cancel.set()
         say("")
@@ -374,15 +376,19 @@ def cmd_render(args) -> int:
     # 3. verification (never fatal to the program: a failure is written to the report)
     say("Đang kiểm tra thành phẩm (thời lượng, khung hình, đoạn đen, VMAF) ...")
     t0 = time.perf_counter()
-    report = _verify(ff, plan, clone_root, lut, backend, work, out_mp4, deltas)
-    timings["Kiểm tra"] = time.perf_counter() - t0
+    report = _verify(ff, plan, clone_root, lut, backend, work, out_mp4, deltas, timings)
+    timings["Kiểm tra (tổng)"] = time.perf_counter() - t0
+    say("Đang ghi báo cáo ...")
     verify.write_report(report, report_path)
 
     # 4. Premiere XML (non-fatal)
+    say("Đang xuất file XML cho Premiere ...")
+    t0 = time.perf_counter()
     try:
         xmlexport.export_xmeml(plan, mp, Path(settings.library_root), xml_path)
     except Exception as e:  # noqa: BLE001 - the MP4 and report are still valid
         say(f"Cảnh báo: không xuất được file XML cho Premiere ({e}). Video và báo cáo vẫn dùng được.")
+    timings["Xuất XML"] = time.perf_counter() - t0
     timings["Tổng"] = time.perf_counter() - t_all
     _append_timings(report_path, timings)
     for k, v in timings.items():
@@ -412,15 +418,20 @@ def _report_passed(path: Path) -> bool:
         return False
 
 
-def _verify(ff, plan, clone_root, lut, backend, work, out_mp4, deltas) -> verify.VerifyReport:
+def _verify(ff, plan, clone_root, lut, backend, work, out_mp4, deltas,
+            timings: dict[str, float] | None = None) -> verify.VerifyReport:
+    timings = timings if timings is not None else {}
     notes: list[str] = []
     ref = None
+    say("Đang dựng bản tham chiếu VMAF ...")
+    t0 = time.perf_counter()
     try:
         ref = verify.render_vmaf_reference(ff, plan, clone_root, lut, backend, work / "vmaf")
     except (verify.VerifyError, FFmpegError) as e:
         notes.append(f"Không dựng được bản tham chiếu VMAF: {e}")
+    timings["Bản tham chiếu VMAF"] = time.perf_counter() - t0
     try:
-        rep = verify.verify_output(ff, out_mp4, plan, deltas, ref)
+        rep = verify.verify_output(ff, out_mp4, plan, deltas, ref, log=say, timings=timings)
     except (verify.VerifyError, FFmpegError) as e:
         rep = verify.VerifyReport(False, 0.0, plan.total_s, -1, 0, color_deltas=list(deltas),
                                   messages=[f"Không kiểm tra xong thành phẩm: {e}"])
