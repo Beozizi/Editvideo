@@ -17,7 +17,18 @@ def _ffdir() -> Path:
 
 
 def _run(args):
-    subprocess.run([str(a) for a in args], check=True, capture_output=True)
+    r = subprocess.run([str(a) for a in args], capture_output=True, text=True,
+                       encoding="utf-8", errors="replace")
+    if r.returncode != 0:
+        cmd = " ".join(map(str, args))
+        raise RuntimeError(f"ffmpeg failed ({r.returncode}): {cmd}\n{r.stderr}")
+
+
+@pytest.fixture(scope="session")
+def ff():
+    from pianoflow.ffmpeg import FFmpeg
+
+    return FFmpeg(_ffdir())
 
 
 @pytest.fixture
@@ -50,7 +61,7 @@ def make_clip(tmp_path):
             src = f"{pattern}=s={size}:r={fps}:d={seconds}"
         _run([d / "ffmpeg.exe", "-y", "-v", "error", "-f", "lavfi", "-i", src,
               "-c:v", "libx265", "-pix_fmt", "yuv420p10le",
-              "-x265-params", "log-level=error",
+              "-x265-params", "log-level=error:colorprim=bt709:transfer=bt709:colormatrix=bt709",
               "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
               "-an", out])
         return out

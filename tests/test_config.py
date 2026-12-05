@@ -1,5 +1,4 @@
 import socket
-import subprocess
 from pathlib import Path
 
 from pianoflow.config import Settings, Weights, load_settings
