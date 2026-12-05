@@ -64,38 +64,50 @@ class FFmpeg:
         self._encoders: set[str] | None = None
 
     def probe(self, path: Path) -> ProbeInfo:
-        r = subprocess.run(
-            [str(self.ffprobe), "-v", "error", "-show_streams", "-show_format",
-             "-of", "json", str(path)],
-            capture_output=True, text=True, encoding="utf-8", errors="replace",
-            creationflags=_NO_WINDOW,
-        )
+        try:
+            r = subprocess.run(
+                [str(self.ffprobe), "-v", "error", "-show_streams", "-show_format",
+                 "-of", "json", str(path)],
+                capture_output=True, text=True, encoding="utf-8", errors="replace",
+                creationflags=_NO_WINDOW, timeout=60,
+            )
+        except subprocess.TimeoutExpired as e:
+            raise FFmpegError(f"ffprobe timed out for {path}") from e
+        except OSError as e:
+            raise FFmpegError(f"ffprobe could not run for {path}: {e}") from e
         if r.returncode != 0:
             raise FFmpegError(f"ffprobe failed for {path}", "\n".join(r.stderr.splitlines()[-40:]))
-        data = json.loads(r.stdout)
-        streams = data.get("streams", [])
-        v = next((s for s in streams if s.get("codec_type") == "video"), None)
-        if v is None:
-            raise FFmpegError(f"no video stream in {path}")
-        fmt = data.get("format", {})
-        dur = fmt.get("duration") or v.get("duration") or 0
-        return ProbeInfo(
-            duration=float(dur),
-            fps=_frac(v.get("r_frame_rate")),
-            width=int(v["width"]),
-            height=int(v["height"]),
-            codec=v.get("codec_name", ""),
-            pix_fmt=v.get("pix_fmt", ""),
-            transfer=_tag(v.get("color_transfer")),
-            primaries=_tag(v.get("color_primaries")),
-            bitrate=_int(fmt.get("bit_rate")) or _int(v.get("bit_rate")),
-            has_audio=any(s.get("codec_type") == "audio" for s in streams),
-        )
+        try:
+            data = json.loads(r.stdout)
+            streams = data.get("streams", [])
+            v = next((s for s in streams if s.get("codec_type") == "video"), None)
+            if v is None:
+                raise FFmpegError(f"no video stream in {path}")
+            fmt = data.get("format", {})
+            dur = fmt.get("duration") or v.get("duration")
+            if dur in (None, "", "N/A"):
+                raise FFmpegError(f"no duration in {path}")
+            return ProbeInfo(
+                duration=float(dur),
+                fps=_frac(v.get("r_frame_rate")),
+                width=int(v["width"]),
+                height=int(v["height"]),
+                codec=v.get("codec_name", ""),
+                pix_fmt=v.get("pix_fmt", ""),
+                transfer=_tag(v.get("color_transfer")),
+                primaries=_tag(v.get("color_primaries")),
+                bitrate=_int(fmt.get("bit_rate")) or _int(v.get("bit_rate")),
+                has_audio=any(s.get("codec_type") == "audio" for s in streams),
+            )
+        except FFmpegError:
+            raise
+        except (ValueError, KeyError, TypeError, AttributeError) as e:
+            raise FFmpegError(f"unreadable probe output for {path}: {e}") from e
 
     def run(self, args: list[str], *, duration_s: float | None = None,
             on_progress: Callable[[float], None] | None = None,
             cancel: threading.Event | None = None) -> str:
-        cmd = [str(self.ffmpeg), "-hide_banner", "-nostdin", "-y", "-progress", "pipe:1",
+        cmd = [str(self.ffmpeg), "-hide_banner", "-nostdin", "-nostats", "-y", "-progress", "pipe:1",
                *[str(a) for a in args]]
         proc = subprocess.Popen(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,

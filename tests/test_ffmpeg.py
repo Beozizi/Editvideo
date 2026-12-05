@@ -44,3 +44,11 @@ def test_has_filter(ff):
     assert not ff.has_filter("nope")
     assert ff.has_encoder("libx264")
     assert not ff.has_encoder("nope")
+
+
+def test_probe_garbage_raises_ffmpeg_error(ff, tmp_path):
+    import os
+    bad = tmp_path / "junk.mov"
+    bad.write_bytes(os.urandom(4096))
+    with pytest.raises(FFmpegError):
+        ff.probe(bad)

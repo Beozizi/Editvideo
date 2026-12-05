@@ -1,0 +1,234 @@
+"""Library discovery and the SQLite clip catalog (local file, one per machine)."""
+from __future__ import annotations
+
+import hashlib
+import json
+import re
+import sqlite3
+import threading
+from dataclasses import dataclass
+from fractions import Fraction
+from pathlib import Path
+from typing import Callable, Iterator
+
+from .ffmpeg import FFmpeg, FFmpegError
+from .spec import JUNK_DIR_NAMES, JUNK_SUFFIXES, VIDEO_EXT
+
+MAX_SUBDIRS = 2  # subfolders allowed between a topic folder and the file
+
+_STAMP = re.compile(r"\d{4}(-\d{2}){5}")
+_DROP = {"4k", "utc", "hd", "uhd", "fps"}
+
+
+def iter_source_files(root: Path) -> Iterator[Path]:
+    root = Path(root)
+
+    def walk(d: Path, depth: int) -> Iterator[Path]:
+        # depth = number of folders below the topic folder (topic folder itself = 0)
+        try:
+            entries = sorted(d.iterdir(), key=lambda p: p.name.lower())
+        except OSError:
+            return
+        for p in entries:
+            name = p.name
+            if name.startswith("."):
+                continue
+            if p.is_dir():
+                if name in JUNK_DIR_NAMES:
+                    continue
+                if depth < MAX_SUBDIRS:
+                    yield from walk(p, depth + 1)
+            elif p.is_file():
+                suffix = p.suffix.lower()
+                if suffix in JUNK_SUFFIXES or suffix not in VIDEO_EXT:
+                    continue
+                try:
+                    if p.stat().st_size == 0:
+                        continue
+                except OSError:
+                    continue
+                yield p
+
+    try:
+        tops = sorted(root.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return
+    for t in tops:
+        if t.name.startswith(".") or t.name in JUNK_DIR_NAMES:
+            continue
+        if t.is_dir():
+            yield from walk(t, 0)
+        # files directly under root have no topic folder: ignored
+
+
+def topic_of(path: Path, root: Path) -> str:
+    return Path(path).relative_to(root).parts[0]
+
+
+def keywords_of(path: Path) -> list[str]:
+    stem = _STAMP.sub(" ", Path(path).stem.lower())
+    out: list[str] = []
+    for tok in re.split(r"[-_ .]+", stem):
+        if len(tok) <= 2 or tok.isdigit() or tok in _DROP or tok in out:
+            continue
+        out.append(tok)
+    return out
+
+
+def clip_id_for(rel_path: str) -> str:
+    return hashlib.sha1(rel_path.replace("\\", "/").encode("utf-8")).hexdigest()[:16]
+
+
+@dataclass
+class ClipRecord:
+    clip_id: str
+    rel_path: str
+    topic: str
+    size: int
+    mtime: float
+    duration: float
+    fps: Fraction
+    width: int
+    height: int
+    transfer: str | None
+    primaries: str | None
+    keywords: list[str]
+    tech_score: float | None = None
+    mean_luma: float | None = None
+    mean_u: float | None = None
+    mean_v: float | None = None
+    clone_rel: str | None = None
+    clone_failed: str | None = None
+    embedding: bytes | None = None
+
+
+@dataclass
+class ScanStats:
+    added: int = 0
+    updated: int = 0
+    unchanged: int = 0
+    skipped: int = 0
+
+
+_COLS = ("clip_id", "rel_path", "topic", "size", "mtime", "duration", "fps_num", "fps_den",
+         "width", "height", "transfer", "primaries", "keywords", "tech_score", "mean_luma",
+         "mean_u", "mean_v", "clone_rel", "clone_failed", "embedding")
+
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS clips (
+    clip_id TEXT PRIMARY KEY, rel_path TEXT NOT NULL, topic TEXT NOT NULL,
+    size INTEGER NOT NULL, mtime REAL NOT NULL, duration REAL NOT NULL,
+    fps_num INTEGER NOT NULL, fps_den INTEGER NOT NULL,
+    width INTEGER NOT NULL, height INTEGER NOT NULL,
+    transfer TEXT, primaries TEXT, keywords TEXT NOT NULL,
+    tech_score REAL, mean_luma REAL, mean_u REAL, mean_v REAL,
+    clone_rel TEXT, clone_failed TEXT, embedding BLOB
+);
+CREATE INDEX IF NOT EXISTS idx_clips_topic ON clips(topic);
+"""
+
+
+def _row_to_rec(r: sqlite3.Row) -> ClipRecord:
+    return ClipRecord(
+        clip_id=r["clip_id"], rel_path=r["rel_path"], topic=r["topic"], size=r["size"],
+        mtime=r["mtime"], duration=r["duration"], fps=Fraction(r["fps_num"], r["fps_den"] or 1),
+        width=r["width"], height=r["height"], transfer=r["transfer"], primaries=r["primaries"],
+        keywords=json.loads(r["keywords"]), tech_score=r["tech_score"], mean_luma=r["mean_luma"],
+        mean_u=r["mean_u"], mean_v=r["mean_v"], clone_rel=r["clone_rel"],
+        clone_failed=r["clone_failed"],
+        embedding=bytes(r["embedding"]) if r["embedding"] is not None else None,
+    )
+
+
+class Catalog:
+    def __init__(self, db_path: Path):
+        db_path = Path(db_path)
+        db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._db = sqlite3.connect(str(db_path), check_same_thread=False)
+        self._db.row_factory = sqlite3.Row
+        self._db.execute("PRAGMA journal_mode=WAL")
+        self._db.executescript(_SCHEMA)
+        self._db.commit()
+
+    def upsert(self, rec: ClipRecord) -> None:
+        vals = (rec.clip_id, rec.rel_path, rec.topic, rec.size, rec.mtime, rec.duration,
+                rec.fps.numerator, rec.fps.denominator, rec.width, rec.height, rec.transfer,
+                rec.primaries, json.dumps(rec.keywords, ensure_ascii=False), rec.tech_score,
+                rec.mean_luma, rec.mean_u, rec.mean_v, rec.clone_rel, rec.clone_failed,
+                rec.embedding)
+        sql = (f"INSERT OR REPLACE INTO clips ({','.join(_COLS)}) "
+               f"VALUES ({','.join('?' * len(_COLS))})")
+        with self._lock:
+            self._db.execute(sql, vals)
+            self._db.commit()
+
+    def _query(self, where: str = "", args: tuple = ()) -> list[ClipRecord]:
+        with self._lock:
+            rows = self._db.execute(
+                f"SELECT * FROM clips {where} ORDER BY rel_path", args).fetchall()
+        return [_row_to_rec(r) for r in rows]
+
+    def get(self, clip_id: str) -> ClipRecord | None:
+        r = self._query("WHERE clip_id = ?", (clip_id,))
+        return r[0] if r else None
+
+    def all(self) -> list[ClipRecord]:
+        return self._query()
+
+    def by_topics(self, topics: list[str]) -> list[ClipRecord]:
+        if not topics:
+            return []
+        return self._query(f"WHERE topic IN ({','.join('?' * len(topics))})", tuple(topics))
+
+    def topics(self) -> list[str]:
+        with self._lock:
+            rows = self._db.execute("SELECT DISTINCT topic FROM clips").fetchall()
+        return sorted(r[0] for r in rows)
+
+    def needs_clone(self) -> list[ClipRecord]:
+        return self._query("WHERE clone_rel IS NULL AND clone_failed IS NULL")
+
+    def needs_score(self) -> list[ClipRecord]:
+        return self._query("WHERE tech_score IS NULL")
+
+    def close(self) -> None:
+        with self._lock:
+            self._db.close()
+
+
+def scan_library(ff: FFmpeg, root: Path, catalog: Catalog,
+                 log: Callable[[str], None]) -> ScanStats:
+    root = Path(root)
+    stats = ScanStats()
+    for path in iter_source_files(root):
+        rel = path.relative_to(root).as_posix()
+        cid = clip_id_for(rel)
+        try:
+            st = path.stat()
+        except OSError:
+            log(f"Bỏ qua (không đọc được): {rel}")
+            stats.skipped += 1
+            continue
+        old = catalog.get(cid)
+        if old is not None and old.size == st.st_size and old.mtime == st.st_mtime:
+            stats.unchanged += 1
+            continue
+        try:
+            info = ff.probe(path)
+        except FFmpegError:
+            log(f"Bỏ qua (không đọc được): {rel}")
+            stats.skipped += 1
+            continue
+        # a changed file gets a fresh record: stale clone/score data is reset
+        catalog.upsert(ClipRecord(
+            clip_id=cid, rel_path=rel, topic=topic_of(path, root), size=st.st_size,
+            mtime=st.st_mtime, duration=info.duration, fps=info.fps, width=info.width,
+            height=info.height, transfer=info.transfer, primaries=info.primaries,
+            keywords=keywords_of(path),
+        ))
+        if old is None:
+            stats.added += 1
+        else:
+            stats.updated += 1
+    return stats
