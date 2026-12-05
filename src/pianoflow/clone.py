@@ -13,11 +13,10 @@ from typing import Callable
 from .catalog import Catalog, ClipRecord
 from .config import Settings
 from .ffmpeg import Cancelled, FFmpeg, FFmpegError, ProbeInfo
-from .spec import CLONE_BITRATE, CLONE_MIN_PSNR, NIGHT_END_H, NIGHT_START_H
+from .spec import (CLONE_BUFSIZE, CLONE_CQ, CLONE_MAXRATE, CLONE_MIN_PSNR, NIGHT_END_H,
+                   NIGHT_START_H)
 
 _GPU_DECODE_CODECS = {"h264", "hevc"}
-_MAXRATE = "80M"
-_BUFSIZE = "120M"
 _EXCERPT_S = 1.0
 _PSNR_Y = re.compile(r"PSNR y:(inf|[0-9.]+)")
 
@@ -40,7 +39,7 @@ class CloneStats:
 
 
 def clone_rel_for(rel_path: str) -> str:
-    return Path(rel_path.replace("\\", "/")).with_suffix(".mp4").as_posix()
+    return Path(rel_path.replace("\\", "/")).as_posix() + ".mp4"
 
 
 def _colorspace_for(primaries: str | None) -> str | None:
@@ -51,7 +50,8 @@ def _colorspace_for(primaries: str | None) -> str | None:
     return None
 
 
-def clone_args(src: Path, dst: Path, info: ProbeInfo, *, gpu_decode: bool | None = None) -> list[str]:
+def clone_args(src: Path, dst: Path, info: ProbeInfo, *, gpu_decode: bool | None = None,
+               cq: int | None = None) -> list[str]:
     if gpu_decode is None:
         gpu_decode = info.codec in _GPU_DECODE_CODECS
     args: list[str] = []
@@ -64,12 +64,14 @@ def clone_args(src: Path, dst: Path, info: ProbeInfo, *, gpu_decode: bool | None
         args += ["-pix_fmt", "p010le"]
     fps = float(info.fps) if info.fps else 30.0
     args += ["-c:v", "hevc_nvenc", "-preset", "p5", "-profile:v", "main10",
-             "-rc", "vbr", "-b:v", CLONE_BITRATE, "-maxrate", _MAXRATE, "-bufsize", _BUFSIZE,
+             "-rc", "vbr", "-cq", str(cq if cq is not None else CLONE_CQ), "-b:v", "0",
+             "-maxrate", CLONE_MAXRATE, "-bufsize", CLONE_BUFSIZE,
              "-g", str(max(1, round(2 * fps))), "-fps_mode", "passthrough"]
     if info.primaries:
         args += ["-color_primaries", info.primaries]
     if info.transfer:
         args += ["-color_trc", info.transfer]
+    args += ["-color_range", "pc" if info.pix_fmt.startswith("yuvj") else "tv"]
     cs = _colorspace_for(info.primaries)
     if cs:
         args += ["-colorspace", cs]
@@ -110,6 +112,14 @@ def _unlink(p: Path) -> None:
         pass
 
 
+_HW_FAIL = re.compile(r"cuda|cuvid|nvdec|hwaccel|decoder surfaces|not supported|"
+                      r"impossible to convert|hardware", re.I)
+
+
+def _is_hw_failure(e: FFmpegError) -> bool:
+    return bool(_HW_FAIL.search(e.stderr_tail or ""))
+
+
 def build_clone(ff: FFmpeg, src: Path, dst: Path, info: ProbeInfo,
                 cancel: threading.Event | None = None) -> CloneResult:
     src, dst = Path(src), Path(dst)
@@ -119,8 +129,8 @@ def build_clone(ff: FFmpeg, src: Path, dst: Path, info: ProbeInfo,
     try:
         try:
             ff.run(clone_args(src, part, info), duration_s=info.duration, cancel=cancel)
-        except FFmpegError:
-            if info.codec not in _GPU_DECODE_CODECS:
+        except FFmpegError as e:
+            if info.codec not in _GPU_DECODE_CODECS or not _is_hw_failure(e):
                 raise
             # some GPUs/profiles cannot hw-decode (e.g. 10-bit H.264): retry with CPU decode
             _unlink(part)
@@ -195,6 +205,7 @@ def clone_all(ff: FFmpeg, settings: Settings, catalog: Catalog, *, night_only: b
             catalog.upsert(replace(rec, clone_failed=msg))
             stats.failed += 1
             log(f"{msg} ({rec.rel_path})")
+            throttle.after_file(rec.size, time.monotonic() - t0)
             continue
         catalog.upsert(replace(rec, clone_rel=clone_rel, clone_failed=None))
         stats.added += 1

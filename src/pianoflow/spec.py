@@ -1,7 +1,10 @@
 """Pinned numbers for PianoFlow. Import from here; never re-type them."""
 
 # Clone (HEVC Main10 4K, original fps, no audio)
-CLONE_BITRATE = "60M"
+CLONE_BITRATE = "60M"  # nominal average (documentation); encode is constant-quality
+CLONE_CQ = 14  # measured on real 4K ProRes (>=40.5 dB needs ~145 Mbps); see task-5 report
+CLONE_MAXRATE = "150M"
+CLONE_BUFSIZE = "225M"
 CLONE_MIN_PSNR = 40.0
 
 # Output (3840x2160 HEVC Main10, p010le, VBR)

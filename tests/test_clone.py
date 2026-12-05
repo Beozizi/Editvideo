@@ -19,13 +19,16 @@ def _info(codec="h264", fps=Fraction(30000, 1001)):
 
 
 def test_clone_rel_for():
-    assert clone_rel_for("Québec/a/b.MOV") == "Québec/a/b.mp4"
+    assert clone_rel_for("Québec/a/b.MOV") == "Québec/a/b.MOV.mp4"
+    assert clone_rel_for("T/x.mov") != clone_rel_for("T/x.mp4")
 
 
 def test_clone_args_prores_uses_cpu_decode():
     args = clone_args(Path("a.mov"), Path("b.part.mp4"), _info("prores"))
     assert "-hwaccel" not in args
-    assert "hevc_nvenc" in args and "60M" in args and "main10" in args
+    assert "hevc_nvenc" in args and "-cq" in args and "main10" in args
+    assert "-b:v" in args and args[args.index("-b:v") + 1] == "0"
+    assert "tv" in args  # color_range
     assert "p010le" in args
 
 
@@ -104,8 +107,8 @@ def test_clone_all_continues_after_broken_file(ff, make_clip, tmp_path):
     st = clone_all(ff, s, cat, night_only=False, limit=None, log=logs.append,
                    cancel=threading.Event())
     assert st.added == 1 and st.failed == 1
-    assert cat.get(gid).clone_rel == "T1/good.mp4"
-    assert (s.clone_root / "T1" / "good.mp4").exists()
+    assert cat.get(gid).clone_rel == "T1/good.mp4.mp4"
+    assert (s.clone_root / "T1" / "good.mp4.mp4").exists()
     assert cat.get(bid).clone_failed.startswith("Lỗi clone: ")
     st2 = clone_all(ff, s, cat, night_only=False, limit=None, log=logs.append,
                     cancel=threading.Event())
@@ -125,3 +128,21 @@ def test_clone_all_outside_window(tmp_path, monkeypatch):
     st = clone_all(None, s, cat, night_only=True, limit=None, log=lambda m: None,
                    cancel=threading.Event())
     assert st.skipped_outside_window == 1 and st.added == 0
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+@pytest.mark.parametrize("name", ["h264_4k_2997.mov", "prores_4k_23976.mov"])
+def test_build_clone_real_4k_samples(ff, tmp_path, name):
+    import os
+    d = os.environ.get("PIANOFLOW_REAL_SAMPLES")
+    if not d or not (Path(d) / name).exists():
+        pytest.skip("PIANOFLOW_REAL_SAMPLES not set or sample missing")
+    src = Path(d) / name
+    info = ff.probe(src)
+    dst = tmp_path / (name + ".mp4")
+    res = build_clone(ff, src, dst, info)
+    assert res.psnr >= 40
+    out = ff.probe(dst)
+    assert out.codec == "hevc" and out.pix_fmt == "yuv420p10le"
+    assert out.fps == info.fps
