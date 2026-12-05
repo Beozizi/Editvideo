@@ -436,3 +436,56 @@ def test_score_skips_unclone_clips_unless_from_source(tmp_path, monkeypatch, cap
     seen.clear()
     assert cli.main(["score", "--config", cfg, "--from-source"]) == 0
     assert len(seen) == 3
+
+
+def _plan_with_name(tmp_path, name):
+    p = _fake_plan_file(tmp_path)
+    doc = json.loads(p.read_text(encoding="utf-8"))
+    doc["request"]["name"] = name
+    p.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    return p
+
+
+@pytest.mark.parametrize("name", ["../../thoát", "CON", "a/b", "x."])
+def test_render_rejects_unsafe_name_from_plan(fake_render, tmp_path, capsys, name):
+    from pianoflow.cli import main
+
+    cfg = _cfg(tmp_path)
+    assert main(["render", str(_plan_with_name(tmp_path, name)), "--config", cfg]) == 1
+    assert "Tên video" in capsys.readouterr().out
+    assert fake_render["calls"] == []
+
+
+def test_render_refuses_to_overwrite_passed_video(fake_render, tmp_path, capsys):
+    from pianoflow.cli import main
+
+    cfg = _cfg(tmp_path)
+    plan = _fake_plan_file(tmp_path)
+    assert main(["render", str(plan), "--config", cfg]) == 0
+    fake_render["calls"].clear()
+    assert main(["render", str(plan), "--config", cfg]) == 1
+    assert "--overwrite" in capsys.readouterr().out
+    assert fake_render["calls"] == []
+    assert main(["render", str(plan), "--config", cfg, "--overwrite"]) == 0
+    assert "render" in fake_render["calls"]
+
+
+def test_render_reruns_when_previous_report_failed(fake_render, tmp_path):
+    from pianoflow.cli import main
+
+    cfg = _cfg(tmp_path)
+    plan = _fake_plan_file(tmp_path)
+    fake_render["ok"] = False
+    assert main(["render", str(plan), "--config", cfg]) == 1
+    fake_render["ok"] = True
+    assert main(["render", str(plan), "--config", cfg]) == 0
+
+
+def test_plan_rejects_reserved_device_name(tmp_path, capsys):
+    from pianoflow.cli import main
+
+    cfg = _cfg(tmp_path)
+    (tmp_path / "m").mkdir()
+    rc = main(["plan", "--config", cfg, "--name", "nul.mp4", "--topics", "Zermatt",
+               "--music", str(tmp_path / "m"), "-o", str(tmp_path / "p.json")])
+    assert rc == 1 and "Tên video" in capsys.readouterr().out

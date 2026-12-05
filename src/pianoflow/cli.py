@@ -22,6 +22,7 @@ from .catalog import Catalog, scan_library
 from .clone import clone_all
 from .config import Settings, load_settings
 from .ffmpeg import Cancelled, FFmpeg, FFmpegError
+from .names import validate_video_name
 from .planner import Plan, PlanRequest, build_plan
 from .shared import SharedStore
 from .spec import DEFAULT_DURATION_S
@@ -176,16 +177,12 @@ def _shortfall_lines(plan: Plan, mp: music.MusicPlan) -> list[str]:
     return lines
 
 
-_BAD_NAME_CHARS = set('<>:"/\\|?*')
-
-
 def cmd_plan(args) -> int:
     settings, ff = _load(args)
-    name = args.name.strip()
-    if not name or set(name) & _BAD_NAME_CHARS or name.endswith("."):
-        raise CliError(f"Tên video không dùng được làm tên thư mục: {args.name!r} "
-                       '(không được chứa < > : " / \\ | ? *).')
-    args.name = name
+    try:
+        args.name = validate_video_name(args.name.strip())
+    except ValueError as e:
+        raise CliError(str(e)) from e
     topics = [t.strip() for t in args.topics.split(",") if t.strip()]
     if not topics:
         raise CliError("Chưa chọn chủ đề (--topics \"A,B\").")
@@ -304,10 +301,20 @@ def cmd_render(args) -> int:
     lut = Path(req.lut) if req.lut else None
     if lut is not None and not lut.is_file():
         raise CliError(f"Không tìm thấy file LUT: {lut}")
+    try:
+        validate_video_name(req.name)
+    except ValueError as e:
+        raise CliError(f"{e} Sửa tên trong file kế hoạch hoặc lập lại kế hoạch.") from e
+    out_root = Path(settings.output_root).resolve()
     out_dir = Path(settings.output_root) / req.name
+    if not out_dir.resolve().is_relative_to(out_root):
+        raise CliError(f"Thư mục xuất {out_dir} nằm ngoài output_root ({out_root}).")
     work = out_dir / "_work"
     out_mp4 = out_dir / f"{req.name}.mp4"
     report_path = out_dir / f"{req.name}_baocao.txt"
+    if out_mp4.is_file() and _report_passed(report_path) and not args.overwrite:
+        raise CliError(f"Video '{req.name}' đã dựng xong và ĐẠT kiểm tra ({out_mp4}). Không ghi "
+                       "đè. Thêm --overwrite nếu thật sự muốn dựng lại, hoặc đặt tên khác.")
     xml_path = out_dir / f"{req.name}.xml"
     cancel = threading.Event()
     timings: dict[str, float] = {}
@@ -393,6 +400,14 @@ def cmd_render(args) -> int:
     return EXIT_OK
 
 
+def _report_passed(path: Path) -> bool:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.readline().strip() == "KẾT QUẢ: ĐẠT"
+    except OSError:
+        return False
+
+
 def _verify(ff, plan, clone_root, lut, backend, work, out_mp4, deltas) -> verify.VerifyReport:
     notes: list[str] = []
     ref = None
@@ -461,6 +476,8 @@ def build_parser() -> argparse.ArgumentParser:
                    help="chế độ GPU (mặc định: tự chọn)")
     s.add_argument("--allow-short", action="store_true",
                    help="vẫn dựng khi footage không đủ thời lượng yêu cầu")
+    s.add_argument("--overwrite", action="store_true",
+                   help="dựng lại và ghi đè video đã dựng xong (báo cáo ĐẠT)")
     s.set_defaults(func=cmd_render)
     return p
 
