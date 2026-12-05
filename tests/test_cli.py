@@ -361,3 +361,12 @@ def test_clone_prints_effective_nas_limit(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(cli, "clone_all", lambda *a, **k: CloneStats())
     assert cli.main(["clone", "--config", cfg]) == 0
     assert "Giới hạn đọc NAS: 100000 MB/s" in capsys.readouterr().out
+
+
+def test_render_notes_skipped_colour_selftest(fake_render, tmp_path, capsys):
+    from pianoflow.cli import main
+
+    fake_render["deltas"] = []
+    cfg = _cfg(tmp_path)
+    assert main(["render", str(_fake_plan_file(tmp_path)), "--config", cfg]) == 0
+    assert "bỏ qua tự kiểm tra màu" in capsys.readouterr().out

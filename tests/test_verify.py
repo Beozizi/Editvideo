@@ -286,3 +286,48 @@ def test_detect_black_fallback_rules(monkeypatch, tmp_path):
     with pytest.raises(FFmpegError):
         v.detect_black(None, tmp_path / "x.mp4")
     assert calls == ["gpu"]
+
+
+# ---------------------------------------------------------------- I3 / ruling R18
+
+def _tag_plan(tmp_path, tags_by_name):
+    from pianoflow.planner import Plan, PlanItem, PlanRequest, timeline_length
+
+    items = []
+    for i, name in enumerate(tags_by_name):
+        rel = f"T/{name}.mp4"
+        (tmp_path / "T").mkdir(exist_ok=True)
+        (tmp_path / rel).write_bytes(b"x")
+        items.append(PlanItem(name, rel, rel, 0.5, 8.5, Fraction(30000, 1001), 1.0, "T", 0.0, 0.0))
+    return Plan(PlanRequest("t", ["T"], ""), Fraction(30000, 1001), items,
+                total_s=timeline_length(items))
+
+
+def test_color_selftest_samples_only_bt709_or_untagged(tmp_path, monkeypatch):
+    import pianoflow.verify as v
+    from pianoflow.render import ColorTags
+
+    tags = {"a709": ColorTags(), "p3x": ColorTags.from_probe("smpte432", "iec61966-2-1", None),
+            "untag": ColorTags.from_probe(None, None, None),
+            "p3y": ColorTags.from_probe("smpte432", "iec61966-2-1", "bt709")}
+    plan = _tag_plan(tmp_path, list(tags))
+    monkeypatch.setattr(v, "probe_color_tags", lambda ff, p: tags[Path(p).stem])
+    sampled = []
+    monkeypatch.setattr(v, "_gpu_frame_uv",
+                        lambda ff, plan, i, clone, t, lut, b: sampled.append(Path(clone).stem)
+                        or (512.0, 512.0))
+    monkeypatch.setattr(v, "_cpu_frame_uv", lambda ff, clone, t, lut: (512.5, 512.0))
+    deltas = v.color_selftest(None, plan, tmp_path, None, "vulkan", tmp_path / "w", n=5)
+    assert sorted(sampled) == ["a709", "untag"]
+    assert deltas == [0.5, 0.5]
+
+
+def test_color_selftest_skipped_when_no_bt709_clone(tmp_path, monkeypatch):
+    import pianoflow.verify as v
+    from pianoflow.render import ColorTags
+
+    plan = _tag_plan(tmp_path, ["p1", "p2"])
+    monkeypatch.setattr(v, "probe_color_tags",
+                        lambda ff, p: ColorTags.from_probe("smpte432", "iec61966-2-1", None))
+    monkeypatch.setattr(v, "_gpu_frame_uv", lambda *a: pytest.fail("must not sample P3"))
+    assert v.color_selftest(None, plan, tmp_path, None, "vulkan", tmp_path / "w") == []

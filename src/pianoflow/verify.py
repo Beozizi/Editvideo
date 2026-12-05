@@ -277,19 +277,43 @@ def _cpu_frame_uv(ff: FFmpeg, clone: Path, t: float, lut: Path | None) -> tuple[
 def color_selftest(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | None,
                    backend: Backend, workdir: Path, n: int = 5) -> list[float]:
     """max(|dU|,|dV|) (10-bit) between the GPU filter and a CPU zscale+lut3d reference,
-    for n plan items spread across the timeline (frame at the middle of each item)."""
+    for up to n plan items spread across the timeline (frame at the middle of each item).
+
+    Ruling R18: only clones tagged BT.709 (or untagged, which means BT.709) are sampled;
+    libplacebo and zscale gamut-map wide-gamut (e.g. P3) sources differently, so those
+    would fail the 2.0 tolerance without any real error. Returns [] when the plan has no
+    BT.709/untagged clone (the caller reports the self-test as skipped)."""
     items = plan.items
     if not items or n <= 0:
         return []
     n = min(n, len(items))
-    idxs = sorted({round(k * (len(items) - 1) / max(n - 1, 1)) for k in range(n)})
+    targets = [round(k * (len(items) - 1) / max(n - 1, 1)) for k in range(n)]
+    tag_cache: dict[Path, bool] = {}
+
+    def eligible(i: int) -> bool:
+        clone = Path(clone_root) / items[i].clone_rel
+        if clone not in tag_cache:
+            if not clone.is_file():
+                raise VerifyError(f"Không đọc được file clone: {clone}")
+            tag_cache[clone] = probe_color_tags(ff, clone) == ColorTags()
+        return tag_cache[clone]
+
+    chosen: list[int] = []
+    for tgt in targets:
+        # nearest eligible item to this spread position that is not already sampled
+        for d in range(len(items)):
+            hit = next((i for i in (tgt - d, tgt + d) if 0 <= i < len(items)
+                        and i not in chosen and eligible(i)), None)
+            if hit is not None:
+                chosen.append(hit)
+                break
+        else:
+            break  # no eligible item left anywhere
     Path(workdir).mkdir(parents=True, exist_ok=True)
     out: list[float] = []
-    for i in idxs:
+    for i in sorted(chosen):
         it = items[i]
         clone = Path(clone_root) / it.clone_rel
-        if not clone.is_file():
-            raise VerifyError(f"Không đọc được file clone: {clone}")
         t = it.src_in + (it.src_out - it.src_in) / 2
         gu, gv = _gpu_frame_uv(ff, plan, i, clone, t, lut, backend)
         cu, cv = _cpu_frame_uv(ff, clone, t, lut)

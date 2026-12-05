@@ -313,7 +313,11 @@ def cmd_render(args) -> int:
             say(f"Lỗi: {e}")
             return EXIT_ERR
         timings["Tự kiểm tra màu"] = time.perf_counter() - t0
-        say(f"  Sai lệch màu lớn nhất: {max(deltas, default=0.0):.2f} (đơn vị 10-bit)")
+        if deltas:
+            say(f"  Sai lệch màu lớn nhất: {max(deltas, default=0.0):.2f} (đơn vị 10-bit)")
+        else:
+            say("  Lưu ý: bỏ qua tự kiểm tra màu — kế hoạch không có clip nào gắn thẻ màu "
+                "BT.709 hoặc không gắn thẻ (ví dụ toàn clip P3).")
 
         # 2. audio bed + segmented render
         t0 = time.perf_counter()
