@@ -92,7 +92,9 @@ def prepare_music(ff: FFmpeg, music_dir: Path, duration_s: float, seed: int,
     return plan_music(good, duration_s, seed)
 
 
-def _filter_graph(plan: MusicPlan, out_len: float) -> str:
+def _filter_graph(plan: MusicPlan, out_len: float, fade_end: float | None = None) -> str:
+    """fade_end: where the fade-out reaches silence (the video end); everything after it
+    (the mux pad) is silent. Defaults to out_len."""
     parts = []
     for i, t in enumerate(plan.tracks):
         gain = spec.MUSIC_LUFS - t.lufs
@@ -104,24 +106,28 @@ def _filter_graph(plan: MusicPlan, out_len: float) -> str:
         parts.append(f"[{prev}][a{i}]acrossfade=d={spec.MUSIC_XFADE_S:g}:c1=tri:c2=tri[x{i}]")
         prev = f"x{i}"
     limit = 10 ** (spec.MUSIC_TRUE_PEAK / 20)
-    fade_out_len = min(spec.FADE_OUT_S, out_len)
-    fade_out_st = max(0.0, out_len - fade_out_len)
+    end = out_len if fade_end is None else max(0.0, min(fade_end, out_len))
+    fade_out_len = min(spec.FADE_OUT_S, end)
+    fade_out_st = max(0.0, end - fade_out_len)
+    # curve=cub: reaches < -70 dB in the last 0.3 s (a linear fade is still ~-40 dBFS there)
     parts.append(
         f"[{prev}]alimiter=limit={limit:.5f}:level=false,"
         f"afade=t=in:d={min(spec.FADE_IN_S, out_len):g},"
-        f"afade=t=out:st={fade_out_st:.3f}:d={fade_out_len:.3f},"
-        f"atrim=0:{out_len:.3f},asetpts=PTS-STARTPTS,aresample={spec.AUDIO_RATE}[out]")
+        f"afade=t=out:st={fade_out_st:.3f}:d={fade_out_len:.3f}:curve=cub,"
+        f"apad,atrim=0:{out_len:.3f},asetpts=PTS-STARTPTS,aresample={spec.AUDIO_RATE}[out]")
     return ";".join(parts)
 
 
 def build_audio(ff: FFmpeg, plan: MusicPlan, duration_s: float, out: Path, *,
                 cancel: threading.Event | None = None,
-                on_progress: Callable[[float], None] | None = None) -> None:
+                on_progress: Callable[[float], None] | None = None,
+                fade_end_s: float | None = None) -> None:
+    """fade_end_s: video end; the fade-out ends there and the rest (pad) is silent."""
     if not plan.tracks:
         raise FFmpegError("no music tracks to build audio from")
     out = Path(out)
     out_len = min(duration_s, plan.total_s)
-    graph = _filter_graph(plan, out_len)
+    graph = _filter_graph(plan, out_len, fade_end_s)
     inputs: list[str] = []
     for t in plan.tracks:
         inputs += ["-i", str(t.path)]

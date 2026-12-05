@@ -87,3 +87,27 @@ def test_build_audio_uses_filter_script_for_long_commands(ff, make_tone, tmp_pat
     build_audio(ff, plan, 20.0, out)
     assert abs(_probe_duration(ff, out) - 18.0) < 0.15
     assert not out.with_suffix(".filter.txt").exists()
+
+
+def test_fade_out_ends_at_video_end_and_pad_is_silent(ff, make_tone, tmp_path):
+    """M1: the 5 s fade must END at the video end; the +0.5 s pad after it is silent."""
+    import re
+    import subprocess
+
+    t = measure_track(ff, make_tone("a", 20, volume_db=-6))
+    plan = plan_music([t], 10.5, seed=1)
+    out = tmp_path / "bed.m4a"
+    build_audio(ff, plan, 10.5, out, fade_end_s=10.0)
+
+    def max_db(ss, dur):
+        r = subprocess.run([str(ff.ffmpeg), "-hide_banner", "-nostats", "-ss", str(ss), "-t",
+                            str(dur), "-i", str(out), "-af", "volumedetect", "-f", "null", "-"],
+                           capture_output=True, text=True, encoding="utf-8", timeout=60)
+        m = re.search(r"max_volume:\s*(-?inf|-?[0-9.]+) dB", r.stderr)
+        return float(m.group(1)) if m and m.group(1) not in ("-inf", "inf") else -200.0
+
+    assert max_db(9.7, 0.3) <= -50.0
+    assert max_db(10.05, 0.4) <= -50.0
+    assert max_db(4.0, 0.5) > -30.0  # still audible before the fade
+    from pianoflow.music import _audio_duration
+    assert abs(_audio_duration(ff, out) - 10.5) < 0.1

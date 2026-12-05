@@ -288,7 +288,8 @@ def cmd_render(args) -> int:
             "(footage không bao giờ bị lặp).")
         return EXIT_SHORT
     fps = Fraction(plan.fps)
-    audio_len = max(plan.total_s, float(round(plan.total_s * fps) / fps)) + AUDIO_PAD_S
+    video_end = max(plan.total_s, float(round(plan.total_s * fps) / fps))
+    audio_len = video_end + AUDIO_PAD_S
     if music_doc is not None:
         mp = _music_from_dict(music_doc)
     else:
@@ -356,7 +357,7 @@ def cmd_render(args) -> int:
         audio = work / "nhac.m4a"
         work.mkdir(parents=True, exist_ok=True)
         say("Đang dựng nhạc nền ...")
-        music.build_audio(ff, mp, audio_len, audio, cancel=cancel)
+        music.build_audio(ff, mp, audio_len, audio, cancel=cancel, fade_end_s=video_end)
         timings["Dựng nhạc"] = time.perf_counter() - t0
         t0 = time.perf_counter()
         say(f"Đang dựng video {_fmt_hms(plan.total_s)} ({len(plan.items)} clip) ...")
