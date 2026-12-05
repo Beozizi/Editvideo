@@ -1,0 +1,516 @@
+"""Segmented GPU render: plan -> per-segment HEVC Main10 4K files -> concat + audio mux.
+
+Each segment is one ffmpeg run: one ``-ss/-t`` input per piece, every frame passes a
+per-piece colour filter (libplacebo on the Vulkan path), consecutive pieces are joined
+with a 1 s ``xfade`` dissolve. Segments end in the middle of a clip body (never inside a
+dissolve), so the joins between segments are invisible and ``-c copy`` concat is exact.
+Finished segments survive a crash/cancel and are reused on the next run (resume).
+"""
+from __future__ import annotations
+
+import hashlib
+import logging
+import math
+import os
+import shutil
+import subprocess
+import threading
+import time
+from dataclasses import dataclass
+from fractions import Fraction
+from pathlib import Path
+from typing import Callable, Literal
+
+from .ffmpeg import FFmpeg, FFmpegError
+from .planner import Plan, PlanItem, timeline_length
+from .spec import (
+    CLONE_BITRATE,
+    DISSOLVE_S,
+    OUT_BITRATE,
+    OUT_HEIGHT,
+    OUT_MAXRATE,
+    OUT_WIDTH,
+    READ_WARN_MBPS,
+    SEGMENT_TARGET_S,
+)
+
+log = logging.getLogger(__name__)
+
+Backend = Literal["vulkan", "cuda_cpu"]
+
+# Every input of a segment holds its own hardware decoder (+ surface pool) for the whole
+# ffmpeg run. Measured on RTX 5060 8 GB, 4K HEVC Main10, -threads 1: ~0.65 GB VRAM per
+# input; 35 inputs (a 600 s segment) fail with VK_ERROR_OUT_OF_DEVICE_MEMORY. Cap the
+# pieces per segment so a segment needs ~3.5 GB on top of the desktop.
+MAX_PIECES_PER_SEGMENT = 4
+# Extra source time read past each piece's end: xfade discards input-0 frames after the
+# dissolve, and the output is capped with -frames:v, so a small surplus is harmless while
+# a deficit of one frame would shorten the segment. Clones keep TRIM_TAIL_S behind src_out.
+INPUT_MARGIN_FRAMES = 3
+CONCAT_PROGRESS_SHARE = 0.03
+OUTPUT_OVERHEAD = 1.05
+DISK_FACTOR = 2.2  # segments + final file side by side
+RENDER_VERSION = 1  # bump when segment encoding changes so stale segments are not reused
+
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+_EPS = 1e-6
+
+
+class RenderError(RuntimeError):
+    pass
+
+
+@dataclass
+class SegPiece:
+    item_index: int
+    clone_path: Path
+    src_in: float
+    src_out: float
+    dissolve_in: bool
+
+
+@dataclass
+class Segment:
+    index: int
+    pieces: list[SegPiece]
+    duration_s: float
+
+
+# ------------------------------------------------------------------------ helpers
+
+def _rate(s: str) -> float:
+    s = s.strip().upper()
+    mult = {"K": 1e3, "M": 1e6, "G": 1e9}.get(s[-1:], 1.0)
+    return float(s[:-1]) * mult if s[-1:] in "KMG" else float(s)
+
+
+def _frac_str(f: Fraction) -> str:
+    return f"{f.numerator}/{f.denominator}"
+
+
+def _num(x: float) -> str:
+    return f"{x:.6g}"
+
+
+def _opt_escape(v: str) -> str:
+    """Escape a value for the filter-option level (key=value:key=value)."""
+    return "".join("\\" + c if c in "\\':" else c for c in v)
+
+
+def _graph_escape(v: str) -> str:
+    """Escape for the filtergraph level (applied on top of the option level)."""
+    return "".join("\\" + c if c in "\\'[],;" else c for c in v)
+
+
+def filter_path(p: Path) -> str:
+    """A file path usable as a filter option value inside a -filter_complex graph."""
+    return _graph_escape(_opt_escape(str(Path(p).resolve()).replace("\\", "/")))
+
+
+def _piece_len(p: SegPiece) -> float:
+    return p.src_out - p.src_in
+
+
+# ------------------------------------------------------------------------ splitting
+
+def split_segments(plan: Plan, clone_root: Path, target_s: float = SEGMENT_TARGET_S,
+                   max_pieces: int = MAX_PIECES_PER_SEGMENT) -> list[Segment]:
+    """Cut the timeline into segments of >= target_s (or <= max_pieces inputs).
+
+    A cut always lands on the output frame grid and inside a clip's non-dissolve body
+    (>= DISSOLVE_S from both clip ends); the clip continues as the first piece of the
+    next segment from the same source time, without a dissolve.
+    """
+    if max_pieces < 2:
+        raise ValueError("max_pieces must be >= 2")
+    items = plan.items
+    if not items:
+        return []
+    fps = Fraction(plan.fps)
+    D = DISSOLVE_S
+    starts: list[float] = []
+    t = 0.0
+    for it in items:
+        starts.append(t)
+        t += (it.src_out - it.src_in) - D
+    total = timeline_length(items)
+    total_f = round(total * fps)
+    target_f = math.ceil(Fraction(target_s) * fps - Fraction(1, 10**6))
+
+    segs: list[Segment] = []
+    pieces: list[SegPiece] = []
+    seg_start_f = 0
+    i = 0
+    piece_in = items[0].src_in
+    dissolve = False
+    while i < len(items):
+        it = items[i]
+        path = Path(clone_root) / it.clone_rel
+        s = starts[i]
+        e = s + (it.src_out - it.src_in)
+        b0f = math.ceil((s + D) * fps - _EPS)
+        b1f = math.floor((e - D) * fps + _EPS)
+        want_f = seg_start_f + target_f
+        forced = len(pieces) + 1 >= max_pieces
+        cand = None
+        if b0f <= b1f:
+            if want_f <= b1f:
+                cand = max(b0f, want_f)
+            elif forced:
+                cand = max(b0f, min(want_f, (b0f + b1f) // 2))
+        if cand is not None and seg_start_f < cand < total_f:
+            src_cut = it.src_in + (cand / fps - s)
+            src_cut = float(src_cut)
+            pieces.append(SegPiece(i, path, piece_in, src_cut, dissolve))
+            segs.append(Segment(len(segs), pieces, float(Fraction(cand - seg_start_f) / fps)))
+            pieces = []
+            seg_start_f = cand
+            piece_in = src_cut
+            dissolve = False
+            continue  # the same clip may be cut again
+        pieces.append(SegPiece(i, path, piece_in, it.src_out, dissolve))
+        i += 1
+        if i < len(items):
+            piece_in = items[i].src_in
+            dissolve = True
+    segs.append(Segment(len(segs), pieces, total - float(seg_start_f / fps)))
+    return segs
+
+
+# ------------------------------------------------------------------------ filters
+
+def _needs_mixer(src_fps: Fraction, fps: Fraction) -> bool:
+    if not src_fps or src_fps == fps:
+        return False
+    return Fraction(src_fps) / Fraction(fps) != 2
+
+
+def piece_filter(piece: SegPiece, item: PlanItem, fps: Fraction, lut: Path | None,
+                 backend: Backend) -> str:
+    """Per-piece colour/scale/fps chain. Input side trim is done with -ss/-t."""
+    fps = Fraction(fps)
+    temp = 6500.0 + float(item.norm_temperature_k)
+    bright = float(item.norm_brightness)
+    if backend == "vulkan":
+        opts = [f"w={OUT_WIDTH}", f"h={OUT_HEIGHT}", f"fps={_frac_str(fps)}", "format=p010le",
+                "colorspace=bt709", "color_primaries=bt709", "color_trc=bt709", "range=tv",
+                f"brightness={_num(bright)}", f"temperature={_num(temp)}"]
+        if _needs_mixer(item.src_fps, fps):
+            opts.append("frame_mixer=mitchell_clamp")
+        if lut is not None:
+            opts += [f"lut={filter_path(lut)}", "lut_type=normalized"]
+        return "libplacebo=" + ":".join(opts)
+    if backend == "cuda_cpu":
+        rate = (f"framerate=fps={_frac_str(fps)}" if _needs_mixer(item.src_fps, fps)
+                else f"fps={_frac_str(fps)}")
+        chain = [f"scale_cuda=w={OUT_WIDTH}:h={OUT_HEIGHT}:format=p010le", "hwdownload",
+                 "format=p010le",
+                 "zscale=primaries=709:transfer=709:matrix=709:range=limited",
+                 "format=yuv420p10le", rate,
+                 f"settb={fps.denominator}/{fps.numerator}",  # xfade needs equal timebases
+                 f"eq=brightness={_num(bright)}",
+                 f"colortemperature=temperature={_num(temp)}"]
+        if lut is not None:
+            chain.append(f"lut3d=file={filter_path(lut)}:interp=tetrahedral")
+        chain.append("format=p010le")
+        return ",".join(chain)
+    raise ValueError(f"unknown backend {backend!r}")
+
+
+def segment_args(seg: Segment, plan: Plan, lut: Path | None, backend: Backend,
+                 out: Path) -> list[str]:
+    fps = Fraction(plan.fps)
+    margin = INPUT_MARGIN_FRAMES / float(fps)
+    n_frames = round(seg.duration_s * fps)
+    args: list[str] = []
+    if backend == "vulkan":
+        args += ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"]
+    else:
+        args += ["-init_hw_device", "cuda=cu", "-filter_hw_device", "cu"]
+    for p in seg.pieces:
+        if backend == "vulkan":
+            # -threads 1: one decode context per input keeps the surface pool small
+            args += ["-threads", "1", "-hwaccel", "vulkan", "-hwaccel_output_format", "vulkan"]
+        else:
+            args += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+        args += ["-ss", f"{p.src_in:.6f}", "-t", f"{_piece_len(p) + margin:.6f}",
+                 "-i", str(p.clone_path)]
+
+    xfade = "xfade_vulkan" if backend == "vulkan" else "xfade"
+    parts: list[str] = []
+    n = len(seg.pieces)
+    for k, p in enumerate(seg.pieces):
+        f = piece_filter(p, plan.items[p.item_index], fps, lut, backend)
+        if k + 1 < n and not seg.pieces[k + 1].dissolve_in:
+            f += f",trim=duration={_piece_len(p):.6f}"  # hard cut: drop the input margin
+        # zero-based pts: after -ss the first frame sits at ~+2 ms and libplacebo/fps would
+        # emit a black (fill) frame for t=0 — a visible flash at every segment start.
+        parts.append(f"[{k}:v]setpts=PTS-STARTPTS,{f}[p{k}]")
+    cur = "p0"
+    t_end = _piece_len(seg.pieces[0])
+    for k in range(1, n):
+        p = seg.pieces[k]
+        nxt = f"x{k}"
+        if p.dissolve_in:
+            offset = max(0.0, t_end - DISSOLVE_S)
+            parts.append(f"[{cur}][p{k}]{xfade}=transition=fade:duration={_num(DISSOLVE_S)}"
+                         f":offset={offset:.6f}[{nxt}]")
+            t_end = offset + _piece_len(p)
+        else:
+            parts.append(f"[{cur}][p{k}]concat=n=2:v=1:a=0[{nxt}]")
+            t_end += _piece_len(p)
+        cur = nxt
+    if backend == "vulkan":
+        out_label = cur
+    else:
+        parts.append(f"[{cur}]format=p010le,hwupload_cuda[vout]")
+        out_label = "vout"
+    args += ["-filter_complex", ";".join(parts), "-map", f"[{out_label}]", "-an",
+             "-r", _frac_str(fps), "-frames:v", str(n_frames)]
+    gop = str(round(2 * fps))
+    if backend == "vulkan":
+        # hevc_vulkan has no -forced-idr; every segment starts with an IDR anyway.
+        args += ["-c:v", "hevc_vulkan", "-rc_mode", "vbr", "-b:v", OUT_BITRATE,
+                 "-maxrate", OUT_MAXRATE, "-profile:v", "main10", "-g", gop]
+    else:
+        args += ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-b:v", OUT_BITRATE,
+                 "-maxrate", OUT_MAXRATE, "-profile:v", "main10", "-g", gop,
+                 "-forced-idr", "1"]
+    args += ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+             "-color_range", "tv", str(out)]
+    return args
+
+
+# ------------------------------------------------------------------------ backend / IO
+
+def detect_backend(ff: FFmpeg, sample: Path) -> Backend:
+    """1-second Vulkan test render (decode -> libplacebo -> xfade_vulkan -> hevc_vulkan)."""
+    missing = [n for n, ok in (("libplacebo", ff.has_filter("libplacebo")),
+                               ("xfade_vulkan", ff.has_filter("xfade_vulkan")),
+                               ("hevc_vulkan", ff.has_encoder("hevc_vulkan"))) if not ok]
+    if missing:
+        log.warning("Bản ffmpeg thiếu %s — chuyển sang chế độ CUDA + CPU (chậm hơn).",
+                    ", ".join(missing))
+        return "cuda_cpu"
+    hw = ["-hwaccel", "vulkan", "-hwaccel_output_format", "vulkan", "-t", "1", "-i", str(sample)]
+    pl = f"libplacebo=w={OUT_WIDTH}:h={OUT_HEIGHT}:fps=30:format=p010le"
+    graph = f"[0:v]{pl}[a];[1:v]{pl}[b];[a][b]xfade_vulkan=transition=fade:duration=0.5:offset=0.2[v]"
+    try:
+        ff.run(["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk", *hw, *hw,
+                "-filter_complex", graph, "-map", "[v]", "-an", "-frames:v", "20",
+                "-c:v", "hevc_vulkan", "-f", "null", "-"])
+    except FFmpegError as e:
+        log.warning("GPU không chạy được Vulkan (%s) — chuyển sang chế độ CUDA + CPU (chậm hơn).",
+                    ((e.stderr_tail or str(e)).strip().splitlines() or [str(e)])[-1])
+        return "cuda_cpu"
+    return "vulkan"
+
+
+def estimate_output_bytes(duration_s: float) -> int:
+    return int(duration_s * _rate(OUT_MAXRATE) / 8 * OUTPUT_OVERHEAD)
+
+
+def measure_read_speed(paths: list[Path], max_bytes: int = 256 * 2**20) -> float:
+    """MB/s (1 MB = 10^6 bytes) reading up to max_bytes sequentially; 0.0 if nothing read."""
+    chunk = 8 * 2**20
+    total = 0
+    t0 = time.perf_counter()
+    for p in paths:
+        if total >= max_bytes:
+            break
+        try:
+            with open(p, "rb", buffering=0) as fh:
+                while total < max_bytes:
+                    b = fh.read(min(chunk, max_bytes - total))
+                    if not b:
+                        break
+                    total += len(b)
+        except OSError:
+            continue
+    elapsed = time.perf_counter() - t0
+    if total == 0:
+        return 0.0
+    return total / 1e6 / max(elapsed, 1e-6)
+
+
+def count_frames(ff: FFmpeg, path: Path) -> int:
+    """Video packet count (== frames for our encodes); -1 if unreadable."""
+    try:
+        r = subprocess.run(
+            [str(ff.ffprobe), "-v", "error", "-select_streams", "v:0", "-count_packets",
+             "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, encoding="utf-8", errors="replace",
+            creationflags=_NO_WINDOW, timeout=300,
+        )
+    except (OSError, subprocess.TimeoutExpired):
+        return -1
+    try:
+        return int(r.stdout.strip().split(",")[0]) if r.returncode == 0 else -1
+    except ValueError:
+        return -1
+
+
+def write_concat_list(paths: list[Path], dst: Path) -> None:
+    lines = []
+    for p in paths:
+        s = str(Path(p).resolve()).replace("\\", "/").replace("'", "'\\''")
+        lines.append(f"file '{s}'")
+    dst.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def _missing_clone(path: Path) -> RenderError:
+    return RenderError(f"Không đọc được file clone: {path}. "
+                       "Kiểm tra máy chủ clone rồi chạy lại để tiếp tục.")
+
+
+def _unlink(p: Path) -> None:
+    try:
+        p.unlink()
+    except OSError:
+        pass
+
+
+def _render_segment(ff: FFmpeg, seg: Segment, plan: Plan, lut: Path | None, backend: Backend,
+                    out: Path, *, on_progress: Callable[[float], None] | None = None,
+                    cancel: threading.Event | None = None) -> None:
+    part = out.with_name(out.stem + ".part.mp4")
+    _unlink(part)
+    expected = round(seg.duration_s * Fraction(plan.fps))
+    try:
+        try:
+            ff.run(segment_args(seg, plan, lut, backend, part), duration_s=seg.duration_s,
+                   on_progress=on_progress, cancel=cancel)
+        except FFmpegError as e:
+            for p in seg.pieces:
+                if not p.clone_path.is_file():
+                    raise _missing_clone(p.clone_path) from e
+            raise RenderError(f"Lỗi khi dựng đoạn {seg.index + 1}: {e}\n{e.stderr_tail}") from e
+        got = count_frames(ff, part)
+        if got != expected:
+            raise RenderError(f"Đoạn {seg.index + 1} có {got} khung hình, cần {expected}.")
+        os.replace(part, out)
+    finally:
+        _unlink(part)
+
+
+def _concat_and_mux(ff: FFmpeg, segs: list[Path], audio: Path, out: Path, workdir: Path, *,
+                    duration_s: float | None = None,
+                    on_progress: Callable[[float], None] | None = None,
+                    cancel: threading.Event | None = None) -> None:
+    lst = workdir / "concat.txt"
+    write_concat_list(segs, lst)
+    part = out.with_name(out.stem + ".part.mp4")
+    _unlink(part)
+    try:
+        ff.run(["-f", "concat", "-safe", "0", "-i", str(lst), "-i", str(audio),
+                "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "copy",
+                "-shortest", "-movflags", "+faststart", str(part)],
+               duration_s=duration_s, on_progress=on_progress, cancel=cancel)
+        os.replace(part, out)
+    except FFmpegError as e:
+        raise RenderError(f"Lỗi khi ghép các đoạn và âm thanh: {e}\n{e.stderr_tail}") from e
+    finally:
+        _unlink(part)
+
+
+def _signature(plan: Plan, lut: Path | None, backend: Backend, target_s: float,
+               max_pieces: int) -> str:
+    h = hashlib.sha256()
+    h.update(plan.to_json().encode("utf-8"))
+    if lut is not None:
+        h.update(str(Path(lut).resolve()).encode("utf-8"))
+        try:
+            h.update(Path(lut).read_bytes())
+        except OSError:
+            pass
+    h.update(f"|v{RENDER_VERSION}|{backend}|{target_s}|{max_pieces}|{OUT_BITRATE}|{OUT_MAXRATE}".encode())
+    return h.hexdigest()
+
+
+def _seg_path(workdir: Path, index: int) -> Path:
+    return workdir / f"seg_{index:04d}.mp4"
+
+
+# ------------------------------------------------------------------------ main entry
+
+def render_plan(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | None, audio: Path,
+                out_mp4: Path, workdir: Path, backend: Backend, *,
+                on_progress: Callable[[float, str], None] | None = None,
+                cancel: threading.Event | None = None,
+                segment_target_s: float = SEGMENT_TARGET_S,
+                max_pieces: int = MAX_PIECES_PER_SEGMENT) -> None:
+    report = on_progress or (lambda f, m: None)
+    out_mp4 = Path(out_mp4)
+    workdir = Path(workdir)
+    total = plan.total_s or timeline_length(plan.items)
+
+    # 1. disk space (segments + final side by side); finished segments already count
+    out_mp4.parent.mkdir(parents=True, exist_ok=True)
+    need = DISK_FACTOR * estimate_output_bytes(total)
+    have = shutil.disk_usage(out_mp4.parent).free
+    if workdir.is_dir():
+        have += sum(p.stat().st_size for p in workdir.glob("seg_*.mp4"))
+    if have < need:
+        raise RenderError(f"Không đủ dung lượng: cần {need / 1e9:.1f} GB, "
+                          f"còn {have / 1e9:.1f} GB")
+
+    segs = split_segments(plan, clone_root, segment_target_s, max_pieces)
+    if not segs:
+        raise RenderError("Kế hoạch không có clip nào để dựng.")
+
+    # 2. clone read speed (warning only)
+    clone_paths = list(dict.fromkeys(Path(clone_root) / it.clone_rel for it in plan.items))
+    speed = measure_read_speed(clone_paths)
+    if 0 < speed < READ_WARN_MBPS:
+        clone_bytes = sum(it.src_out - it.src_in for it in plan.items) * _rate(CLONE_BITRATE) / 8
+        minutes = clone_bytes / (speed * 1e6) / 60
+        report(0.0, f"Cảnh báo: tốc độ đọc file clone chậm ({speed:.0f} MB/s, dưới "
+                    f"{READ_WARN_MBPS} MB/s). Thời gian dựng ước tính ít nhất "
+                    f"{math.ceil(minutes)} phút.")
+
+    # stale segments from a different plan/LUT/backend must not be reused
+    workdir.mkdir(parents=True, exist_ok=True)
+    sig = _signature(plan, lut, backend, segment_target_s, max_pieces)
+    sig_file = workdir / "render.sig"
+    try:
+        old = sig_file.read_text(encoding="utf-8").strip()
+    except OSError:
+        old = None
+    if old != sig:
+        for p in workdir.glob("seg_*.mp4"):
+            _unlink(p)
+        sig_file.write_text(sig, encoding="utf-8")
+
+    # 3. segments
+    video_share = 1.0 - CONCAT_PROGRESS_SHARE
+    done_s = 0.0
+    n = len(segs)
+    paths: list[Path] = []
+    for seg in segs:
+        out = _seg_path(workdir, seg.index)
+        paths.append(out)
+        base = done_s / total * video_share if total > 0 else 0.0
+        label = f"Đang dựng đoạn {seg.index + 1}/{n}"
+        report(base, label)
+        for p in seg.pieces:
+            if not p.clone_path.is_file():
+                raise _missing_clone(p.clone_path)
+        expected = round(seg.duration_s * Fraction(plan.fps))
+        if out.is_file() and ff is not None and count_frames(ff, out) == expected:
+            report(base, f"Bỏ qua đoạn {seg.index + 1}/{n} (đã dựng xong)")
+        else:
+            seg_d = seg.duration_s
+
+            def prog(f: float, base=base, seg_d=seg_d, label=label) -> None:
+                report(base + f * seg_d / total * video_share if total > 0 else 0.0, label)
+
+            _render_segment(ff, seg, plan, lut, backend, out, on_progress=prog, cancel=cancel)
+        done_s += seg.duration_s
+
+    # 4. concat + audio
+    label = "Đang ghép các đoạn và âm thanh"
+    report(video_share, label)
+    _concat_and_mux(ff, paths, audio, out_mp4, workdir, duration_s=total,
+                    on_progress=lambda f: report(video_share + f * CONCAT_PROGRESS_SHARE, label),
+                    cancel=cancel)
+    report(1.0, "Hoàn tất")

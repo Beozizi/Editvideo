@@ -1,0 +1,433 @@
+import shutil
+import subprocess
+import threading
+from collections import namedtuple
+from fractions import Fraction
+from pathlib import Path
+
+import pytest
+
+from pianoflow.planner import Plan, PlanItem, PlanRequest, timeline_length
+from pianoflow.spec import DISSOLVE_S, SEGMENT_TARGET_S
+
+NTSC = Fraction(30000, 1001)
+
+
+def _item(i: int, length: float, fps: Fraction = NTSC, clone_rel: str | None = None,
+          brightness: float = 0.0, temp: float = 0.0) -> PlanItem:
+    rel = clone_rel or f"T/c{i:03d}.mov.mp4"
+    return PlanItem(clip_id=f"id{i}", rel_path=rel[:-4], clone_rel=rel, src_in=0.5,
+                    src_out=0.5 + length, src_fps=fps, score=1.0, topic="T",
+                    norm_brightness=brightness, norm_temperature_k=temp)
+
+
+def _plan(items: list[PlanItem], fps: Fraction = NTSC, duration_s: float | None = None) -> Plan:
+    total = timeline_length(items)
+    return Plan(request=PlanRequest(name="t", topics=["T"], theme_text="",
+                                    duration_s=duration_s or total),
+                fps=fps, items=items, total_s=total)
+
+
+# ---------------------------------------------------------------- split_segments
+
+def test_split_segments_conserves_duration_and_cuts_in_body(tmp_path):
+    from pianoflow.render import split_segments
+
+    plan = _plan([_item(i, 20.0) for i in range(100)])
+    segs = split_segments(plan, tmp_path, max_pieces=1000)
+    assert len(segs) >= 2
+    for s in segs[:-1]:
+        assert s.duration_s >= SEGMENT_TARGET_S
+    assert abs(sum(s.duration_s for s in segs) - plan.total_s) <= 1 / float(plan.fps)
+    for a, b in zip(segs, segs[1:]):
+        last, first = a.pieces[-1], b.pieces[0]
+        assert last.item_index == first.item_index
+        assert first.dissolve_in is False
+        assert first.src_in == pytest.approx(last.src_out)
+        it = plan.items[last.item_index]
+        assert last.src_out >= it.src_in + DISSOLVE_S - 1e-9
+        assert last.src_out <= it.src_out - DISSOLVE_S + 1e-9
+    # every piece after the first of a segment dissolves in
+    for s in segs:
+        assert all(p.dissolve_in for p in s.pieces[1:])
+    assert segs[0].pieces[0].dissolve_in is False
+    assert segs[0].pieces[0].clone_path == tmp_path / "T/c000.mov.mp4"
+
+
+def test_split_segments_caps_pieces_per_segment(tmp_path):
+    from pianoflow.render import split_segments
+
+    plan = _plan([_item(i, 20.0) for i in range(100)])
+    segs = split_segments(plan, tmp_path, max_pieces=4)
+    assert all(len(s.pieces) <= 4 for s in segs)
+    assert abs(sum(s.duration_s for s in segs) - plan.total_s) <= 1 / float(plan.fps)
+    fps = float(plan.fps)
+    for s in segs[:-1]:  # cuts land on the frame grid
+        assert abs(s.duration_s * fps - round(s.duration_s * fps)) < 1e-6
+
+
+def test_split_segments_long_clip_split_several_times(tmp_path):
+    from pianoflow.render import split_segments
+
+    plan = _plan([_item(0, 50.0), _item(1, 10.0)])
+    segs = split_segments(plan, tmp_path, target_s=15)
+    assert [p.item_index for p in segs[0].pieces] == [0]
+    assert len(segs) >= 3
+    assert abs(sum(s.duration_s for s in segs) - plan.total_s) <= 1 / float(plan.fps)
+
+
+# ---------------------------------------------------------------- filters / args
+
+def test_piece_filter_vulkan_has_libplacebo_lut_normalized(tmp_path):
+    from pianoflow.render import SegPiece, piece_filter
+
+    it = _item(0, 10.0, brightness=0.03, temp=-200)
+    lut = tmp_path / "Québec" / "O'Hare warm.cube"
+    p = SegPiece(0, tmp_path / it.clone_rel, it.src_in, it.src_out, False)
+    f = piece_filter(p, it, NTSC, lut, "vulkan")
+    assert f.startswith("libplacebo=")
+    assert "w=3840:h=2160" in f and "fps=30000/1001" in f and "format=p010le" in f
+    assert "colorspace=bt709" in f and "color_primaries=bt709" in f and "color_trc=bt709" in f
+    assert "range=tv" in f and "brightness=0.03" in f and "temperature=6300" in f
+    assert "lut_type=normalized" in f
+    assert "O\\\\\\'Hare" in f  # option-level \' then graph-level escaping
+    assert "'Hare" not in f.replace("\\'", "")
+    assert "\\\\:" in f  # drive-letter colon: option-level \: then graph-level \\:
+    assert "frame_mixer" not in f
+
+
+def test_piece_filter_no_lut(tmp_path):
+    from pianoflow.render import SegPiece, piece_filter
+
+    it = _item(0, 10.0)
+    p = SegPiece(0, tmp_path / it.clone_rel, it.src_in, it.src_out, False)
+    f = piece_filter(p, it, NTSC, None, "vulkan")
+    assert "lut" not in f
+
+
+def test_piece_filter_frame_mixer_only_for_odd_ratio(tmp_path):
+    from pianoflow.render import SegPiece, piece_filter
+
+    it25 = _item(0, 10.0, fps=Fraction(25))
+    it5994 = _item(1, 10.0, fps=Fraction(60000, 1001))
+    p25 = SegPiece(0, tmp_path / "a", 0.5, 10.5, False)
+    p5994 = SegPiece(1, tmp_path / "b", 0.5, 10.5, False)
+    assert "frame_mixer=mitchell_clamp" in piece_filter(p25, it25, NTSC, None, "vulkan")
+    assert "frame_mixer" not in piece_filter(p5994, it5994, NTSC, None, "vulkan")
+    assert "framerate=" in piece_filter(p25, it25, NTSC, None, "cuda_cpu")
+    assert "framerate=" not in piece_filter(p5994, it5994, NTSC, None, "cuda_cpu")
+
+
+def test_piece_filter_cuda_cpu_chain(tmp_path):
+    from pianoflow.render import SegPiece, piece_filter
+
+    it = _item(0, 10.0, brightness=0.02, temp=300)
+    p = SegPiece(0, tmp_path / "a", 0.5, 10.5, False)
+    f = piece_filter(p, it, NTSC, tmp_path / "w.cube", "cuda_cpu")
+    order = ["scale_cuda", "hwdownload", "zscale", "eq=brightness=0.02",
+             "colortemperature=temperature=6800", "lut3d=", "interp=tetrahedral"]
+    pos = [f.index(k) for k in order]
+    assert pos == sorted(pos)
+    assert f.endswith("format=p010le")
+
+
+def _seg_plan(tmp_path):
+    from pianoflow.render import split_segments
+
+    plan = _plan([_item(i, 8.0) for i in range(5)])
+    segs = split_segments(plan, tmp_path, target_s=SEGMENT_TARGET_S, max_pieces=10)
+    assert len(segs) == 1
+    return plan, segs[0]
+
+
+def test_segment_args_uses_xfade_vulkan_and_bitrate(tmp_path):
+    from pianoflow.render import segment_args
+
+    plan, seg = _seg_plan(tmp_path)
+    out = tmp_path / "seg_0000.mp4"
+    args = segment_args(seg, plan, tmp_path / "w.cube", "vulkan", out)
+    s = " ".join(map(str, args))
+    assert args.count("-i") == len(seg.pieces) == 5
+    assert args.count("-ss") == 5 and args.count("-t") == 5
+    assert "-init_hw_device" in args and "-hwaccel" in args and "vulkan" in args
+    graph = args[args.index("-filter_complex") + 1]
+    assert graph.count("xfade_vulkan=transition=fade:duration=1:offset=") == 4
+    assert graph.count("libplacebo=") == 5
+    # offsets: 7, 14, 21, 28 (8 s clips, 1 s dissolve)
+    for o in (7, 14, 21, 28):
+        assert f"offset={o:.6f}" in graph
+    for kv in ("-c:v hevc_vulkan", "-rc_mode vbr", "-b:v 40M", "-maxrate 45M",
+               "-profile:v main10", "-g 60", "-an", "-r 30000/1001",
+               "-color_primaries bt709", "-color_trc bt709", "-colorspace bt709"):
+        assert kv in s
+    n = round(seg.duration_s * float(plan.fps))
+    assert args[args.index("-frames:v") + 1] == str(n)
+    assert args[-1] == str(out)
+
+
+def test_segment_args_cuda_cpu(tmp_path):
+    from pianoflow.render import segment_args
+
+    plan, seg = _seg_plan(tmp_path)
+    args = segment_args(seg, plan, None, "cuda_cpu", tmp_path / "o.mp4")
+    s = " ".join(map(str, args))
+    graph = args[args.index("-filter_complex") + 1]
+    assert graph.count("xfade=transition=fade:duration=1:offset=") == 4
+    assert "xfade_vulkan" not in graph and "libplacebo" not in graph
+    assert "hwupload_cuda" in graph
+    for kv in ("-c:v hevc_nvenc", "-preset p5", "-rc vbr", "-b:v 40M", "-maxrate 45M",
+               "-profile:v main10", "-an"):
+        assert kv in s
+
+
+def test_estimate_output_bytes():
+    from pianoflow.render import estimate_output_bytes
+
+    assert estimate_output_bytes(100.0) == int(100 * 45e6 / 8 * 1.05)
+
+
+def test_measure_read_speed(tmp_path):
+    from pianoflow.render import measure_read_speed
+
+    a = tmp_path / "a.bin"
+    a.write_bytes(b"x" * (3 * 2**20))
+    mbps = measure_read_speed([tmp_path / "missing.bin", a], max_bytes=2**20)
+    assert mbps > 0
+    assert measure_read_speed([tmp_path / "missing.bin"]) == 0.0
+
+
+# ---------------------------------------------------------------- render_plan (no GPU)
+
+DU = namedtuple("DU", "total used free")
+
+
+def _big_plan():
+    items = [_item(i, 18.0) for i in range(640)]
+    return _plan(items, duration_s=10800)
+
+
+def test_disk_precheck(monkeypatch, tmp_path):
+    import pianoflow.render as r
+
+    plan = _big_plan()
+    assert plan.total_s > 10000
+    monkeypatch.setattr(r.shutil, "disk_usage", lambda p: DU(10**12, 10**12 - 10 * 10**9, 10 * 10**9))
+    called = []
+    monkeypatch.setattr(r, "measure_read_speed", lambda *a, **k: called.append(1) or 500.0)
+    with pytest.raises(r.RenderError) as ei:
+        r.render_plan(None, plan, tmp_path / "clones", None, tmp_path / "a.m4a",
+                      tmp_path / "out" / "v.mp4", tmp_path / "work", "vulkan")
+    assert "GB" in str(ei.value) and "Không đủ dung lượng" in str(ei.value)
+    assert not called
+
+
+def test_read_speed_warning(monkeypatch, tmp_path):
+    import pianoflow.render as r
+
+    plan = _plan([_item(i, 8.0) for i in range(5)])
+    monkeypatch.setattr(r.shutil, "disk_usage", lambda p: DU(10**13, 0, 10**13))
+    monkeypatch.setattr(r, "measure_read_speed", lambda *a, **k: 20.0)
+    for it in plan.items:
+        p = tmp_path / "clones" / it.clone_rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x")
+    rendered, concatenated = [], []
+
+    def fake_seg(ff, seg, plan_, lut, backend, out, **kw):
+        out.write_bytes(b"seg")
+        rendered.append(seg.index)
+
+    monkeypatch.setattr(r, "_render_segment", fake_seg)
+    monkeypatch.setattr(r, "_concat_and_mux", lambda ff, segs, audio, out, workdir, **kw:
+                        concatenated.append(out))
+    msgs = []
+    r.render_plan(None, plan, tmp_path / "clones", None, tmp_path / "a.m4a",
+                  tmp_path / "out" / "v.mp4", tmp_path / "work", "vulkan",
+                  on_progress=lambda f, m: msgs.append((f, m)))
+    assert any("chậm" in m for _, m in msgs)
+    assert rendered == list(range(len(r.split_segments(plan, tmp_path / "clones")))) and concatenated
+    fr = [f for f, _ in msgs]
+    assert fr == sorted(fr) and fr[-1] == pytest.approx(1.0)
+
+
+def test_missing_clone_error_message(monkeypatch, tmp_path):
+    import pianoflow.render as r
+
+    plan = _plan([_item(i, 8.0) for i in range(3)])
+    monkeypatch.setattr(r.shutil, "disk_usage", lambda p: DU(10**13, 0, 10**13))
+    monkeypatch.setattr(r, "measure_read_speed", lambda *a, **k: 500.0)
+    with pytest.raises(r.RenderError) as ei:
+        r.render_plan(None, plan, tmp_path / "clones", None, tmp_path / "a.m4a",
+                      tmp_path / "out" / "v.mp4", tmp_path / "work", "vulkan")
+    msg = str(ei.value)
+    assert msg.startswith("Không đọc được file clone: ")
+    assert "c000.mov.mp4" in msg and "chạy lại để tiếp tục" in msg
+
+
+def test_concat_list_escapes_apostrophe(tmp_path):
+    from pianoflow.render import write_concat_list
+
+    segs = [tmp_path / "O'Hare" / "seg_0000.mp4", tmp_path / "Québec" / "seg_0001.mp4"]
+    lst = tmp_path / "list.txt"
+    write_concat_list(segs, lst)
+    text = lst.read_text(encoding="utf-8")
+    assert "O'\\''Hare" in text and "Québec" in text
+    assert text.count("file '") == 2
+
+
+# ---------------------------------------------------------------- GPU end to end
+
+def _write_warm_lut(path: Path, n: int = 17) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f"LUT_3D_SIZE {n}"]
+    for b in range(n):
+        for g in range(n):
+            for r_ in range(n):
+                R, G, B = r_ / (n - 1), g / (n - 1), b / (n - 1)
+                lines.append(f"{min(1.0, R * 1.08):.6f} {G:.6f} {B * 0.92:.6f}")
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    return path
+
+
+def _e2e_setup(make_clip, tmp_path):
+    clone_root = tmp_path / "clone root"
+    specs = [("a", "Alps", "30000/1001"), ("b", "Québec", "25"), ("O'Hare view", "US", "30000/1001"),
+             ("d", "Alps", "25"), ("e", "Alps", "30000/1001"), ("f", "Alps", "30000/1001"),
+             ("g", "Alps", "30000/1001")]
+    items = []
+    for i, (name, folder, fps) in enumerate(specs):
+        src = make_clip(name, 8, fps=fps, size="640x360")
+        rel = f"{folder}/{name}.mov.mp4"
+        dst = clone_root / rel
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        shutil.move(str(src), str(dst))
+        length = 7.0 if i < 6 else 4.0  # 6×7 + 4 − 6×1 = 40 s
+        items.append(PlanItem(clip_id=f"id{i}", rel_path=rel[:-4], clone_rel=rel, src_in=0.5,
+                              src_out=0.5 + length, src_fps=Fraction(fps), score=1.0,
+                              topic=folder, norm_brightness=0.02 * (i % 3 - 1),
+                              norm_temperature_k=100.0 * (i % 3 - 1)))
+    plan = _plan(items, duration_s=40.0)
+    assert plan.total_s == pytest.approx(40.0)
+    lut = _write_warm_lut(tmp_path / "LUTs" / "O'Hare warm.cube")
+    return plan, clone_root, lut
+
+
+def _decode_errors(ff, path: Path) -> str:
+    r = subprocess.run([str(ff.ffmpeg), "-v", "error", "-i", str(path), "-f", "null", "-"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    return r.stderr.strip()
+
+
+def _min_luma(ff, path: Path) -> float:
+    """Lowest per-frame average luma (10-bit units) over the whole video."""
+    r = subprocess.run([str(ff.ffmpeg), "-hide_banner", "-i", str(path), "-vf",
+                        "scale=480:-2,signalstats,metadata=print:key=lavfi.signalstats.YAVG:file=-",
+                        "-an", "-f", "null", "-"],
+                       capture_output=True, text=True, encoding="utf-8", errors="replace")
+    vals = [float(line.split("=", 1)[1]) for line in r.stdout.splitlines()
+            if line.startswith("lavfi.signalstats.YAVG=")]
+    assert vals, r.stderr[-2000:]
+    return min(vals)
+
+
+@pytest.mark.gpu
+def test_render_small_plan_end_to_end(ff, make_clip, make_tone, tmp_path, ffprobe_json):
+    import time
+
+    from pianoflow.render import render_plan
+
+    plan, clone_root, lut = _e2e_setup(make_clip, tmp_path)
+    audio = make_tone("music", 41)
+    out = tmp_path / "out dir" / "Phim O'Hare.mp4"
+    work = tmp_path / "work"
+    prog = []
+    t0 = time.perf_counter()
+    render_plan(ff, plan, clone_root, lut, audio, out, work, "vulkan",
+                on_progress=lambda f, m: prog.append((f, m)), segment_target_s=15)
+    elapsed = time.perf_counter() - t0
+    assert out.exists()
+    info = ffprobe_json(out)
+    v = next(s for s in info["streams"] if s["codec_type"] == "video")
+    assert any(s["codec_type"] == "audio" for s in info["streams"])
+    assert v["width"] == 3840 and v["height"] == 2160
+    assert v["pix_fmt"] == "yuv420p10le"
+    assert v.get("color_primaries") == "bt709" and v.get("color_transfer") == "bt709"
+    assert abs(float(v["duration"]) - 40.0) <= 1 / 29.97 + 1e-6
+    assert len(list(work.glob("seg_*.mp4"))) == 3
+    assert not list(work.glob("*.part.mp4"))
+    assert _decode_errors(ff, out) == ""
+    # no black flash at segment / piece starts (libplacebo fps needs zero-based pts)
+    assert _min_luma(ff, out) > 150
+    print(f"\nE2E render: 40 s @ 29.97 = 1199 frames in {elapsed:.1f} s "
+          f"-> {1199 / elapsed:.0f} fps overall")
+
+
+@pytest.mark.gpu
+def test_resume_after_missing_clone(ff, make_clip, make_tone, tmp_path):
+    from pianoflow.render import RenderError, render_plan, split_segments
+
+    plan, clone_root, lut = _e2e_setup(make_clip, tmp_path)
+    audio = make_tone("music", 41)
+    out = tmp_path / "out" / "v.mp4"
+    work = tmp_path / "work"
+    segs = split_segments(plan, clone_root, target_s=15)
+    assert len(segs) == 3
+    early = {p.clone_path for s in segs[:2] for p in s.pieces}
+    victim = next(p.clone_path for p in segs[2].pieces if p.clone_path not in early)
+    hidden = victim.with_name(victim.name + ".hidden")
+    victim.rename(hidden)
+    with pytest.raises(RenderError) as ei:
+        render_plan(ff, plan, clone_root, lut, audio, out, work, "vulkan", segment_target_s=15)
+    assert str(victim) in str(ei.value)
+    seg0 = work / "seg_0000.mp4"
+    assert seg0.exists()
+    m0 = seg0.stat().st_mtime_ns
+    hidden.rename(victim)
+    render_plan(ff, plan, clone_root, lut, audio, out, work, "vulkan", segment_target_s=15)
+    assert seg0.stat().st_mtime_ns == m0
+    assert out.exists()
+    assert _decode_errors(ff, out) == ""
+
+
+@pytest.mark.gpu
+def test_detect_backend_vulkan(ff, make_clip):
+    from pianoflow.render import detect_backend
+
+    assert detect_backend(ff, make_clip("s", 2)) == "vulkan"
+
+
+@pytest.mark.gpu
+def test_render_cuda_cpu_backend_small(ff, make_clip, make_tone, tmp_path):
+    from pianoflow.render import render_plan
+
+    plan, clone_root, lut = _e2e_setup(make_clip, tmp_path)
+    audio = make_tone("music", 41)
+    out = tmp_path / "out" / "cpu.mp4"
+    render_plan(ff, plan, clone_root, lut, audio, out, tmp_path / "w", "cuda_cpu",
+                segment_target_s=15)
+    p = ff.probe(out)
+    assert p.width == 3840 and p.pix_fmt == "yuv420p10le" and p.has_audio
+    assert abs(p.duration - 40.0) <= 0.1
+
+
+def test_detect_backend_falls_back(tmp_path, caplog):
+    from pianoflow.ffmpeg import FFmpegError
+    from pianoflow.render import detect_backend
+
+    class FakeFF:
+        def __init__(self, ok_caps: bool):
+            self.ok = ok_caps
+
+        def has_filter(self, n):
+            return self.ok
+
+        def has_encoder(self, n):
+            return self.ok
+
+        def run(self, args, **kw):
+            raise FFmpegError("ffmpeg exited with code 1", "VK_ERROR_INITIALIZATION_FAILED")
+
+    with caplog.at_level("WARNING"):
+        assert detect_backend(FakeFF(False), tmp_path / "s.mp4") == "cuda_cpu"
+        assert detect_backend(FakeFF(True), tmp_path / "s.mp4") == "cuda_cpu"
+    assert "VK_ERROR_INITIALIZATION_FAILED" in caplog.text and "CUDA" in caplog.text
