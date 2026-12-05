@@ -526,3 +526,37 @@ def test_render_prints_stage_lines_in_order(fake_render, tmp_path, capsys):
               "Đang xuất file XML"]
     pos = [out.index(s) for s in stages]
     assert pos == sorted(pos)
+
+
+def test_render_reuses_music_bed_on_resume(fake_render, tmp_path, monkeypatch, capsys):
+    from pianoflow import music
+    from pianoflow.cli import main
+
+    cfg = _cfg(tmp_path)
+    plan = _fake_plan_file(tmp_path)
+    monkeypatch.setattr(music, "_audio_duration", lambda ff, p: fake_render["audio_dur"])
+    fake_render["ok"] = False  # keep _work for the re-run
+    assert main(["render", str(plan), "--config", cfg]) == 1
+    assert fake_render["calls"].count("audio") == 1
+    assert main(["render", str(plan), "--config", cfg]) == 1
+    assert fake_render["calls"].count("audio") == 1  # reused
+    assert "Dùng lại nhạc nền" in capsys.readouterr().out
+    # a changed music plan invalidates the cached bed
+    doc = json.loads(plan.read_text(encoding="utf-8"))
+    doc["music"]["tracks"][0]["lufs"] = -18.0
+    plan.write_text(json.dumps(doc, ensure_ascii=False), encoding="utf-8")
+    assert main(["render", str(plan), "--config", cfg]) == 1
+    assert fake_render["calls"].count("audio") == 2
+
+
+def test_render_rebuilds_music_bed_with_wrong_duration(fake_render, tmp_path, monkeypatch):
+    from pianoflow import music
+    from pianoflow.cli import main
+
+    cfg = _cfg(tmp_path)
+    plan = _fake_plan_file(tmp_path)
+    monkeypatch.setattr(music, "_audio_duration", lambda ff, p: 3.0)  # truncated file
+    fake_render["ok"] = False
+    assert main(["render", str(plan), "--config", cfg]) == 1
+    assert main(["render", str(plan), "--config", cfg]) == 1
+    assert fake_render["calls"].count("audio") == 2

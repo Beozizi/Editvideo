@@ -1,6 +1,8 @@
 """Music bed: pick tracks without repeats, normalise loudness, crossfade into one AAC file."""
 from __future__ import annotations
 
+import hashlib
+import json
 import random
 import re
 import subprocess
@@ -90,6 +92,36 @@ def prepare_music(ff: FFmpeg, music_dir: Path, duration_s: float, seed: int,
         except FFmpegError:
             log(f"Bỏ qua bài nhạc lỗi: {p.name}")
     return plan_music(good, duration_s, seed)
+
+
+def bed_signature(plan: MusicPlan, duration_s: float, fade_end_s: float | None) -> str:
+    """Identity of a built music bed: track paths, durations, loudness and the timing."""
+    doc = {"tracks": [[str(t.path), round(t.duration, 6), round(t.lufs, 4)]
+                      for t in plan.tracks],
+           "total": round(min(duration_s, plan.total_s), 6),
+           "fade_end": None if fade_end_s is None else round(fade_end_s, 6),
+           "v": 1}
+    return hashlib.sha256(json.dumps(doc, ensure_ascii=False).encode("utf-8")).hexdigest()
+
+
+def _sig_path(out: Path) -> Path:
+    return Path(out).with_name(Path(out).name + ".sig")
+
+
+def reusable_bed(ff: FFmpeg, out: Path, sig: str, expected_s: float) -> bool:
+    """True when out exists, its sidecar signature matches and its duration is within
+    0.1 s of expected_s (a cut-short file from a crash is rebuilt)."""
+    out = Path(out)
+    try:
+        if not out.is_file() or _sig_path(out).read_text(encoding="utf-8").strip() != sig:
+            return False
+        return abs(_audio_duration(ff, out) - expected_s) <= 0.1
+    except (OSError, FFmpegError):
+        return False
+
+
+def write_bed_signature(out: Path, sig: str) -> None:
+    _sig_path(out).write_text(sig, encoding="utf-8")
 
 
 def _filter_graph(plan: MusicPlan, out_len: float, fade_end: float | None = None) -> str:

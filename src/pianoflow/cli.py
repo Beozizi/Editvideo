@@ -358,8 +358,14 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
         t0 = time.perf_counter()
         audio = work / "nhac.m4a"
         work.mkdir(parents=True, exist_ok=True)
-        say("Đang dựng nhạc nền ...")
-        music.build_audio(ff, mp, audio_len, audio, cancel=cancel, fade_end_s=video_end)
+        bed_sig = music.bed_signature(mp, audio_len, video_end)
+        if music.reusable_bed(ff, audio, bed_sig, min(audio_len, mp.total_s)):
+            say("Dùng lại nhạc nền đã dựng ở lần chạy trước.")
+        else:
+            say("Đang dựng nhạc nền ...")
+            (work / "nhac.m4a.sig").unlink(missing_ok=True)
+            music.build_audio(ff, mp, audio_len, audio, cancel=cancel, fade_end_s=video_end)
+            music.write_bed_signature(audio, bed_sig)
         timings["Dựng nhạc"] = time.perf_counter() - t0
         t0 = time.perf_counter()
         say(f"Đang dựng video {_fmt_hms(plan.total_s)} ({len(plan.items)} clip) ...")
