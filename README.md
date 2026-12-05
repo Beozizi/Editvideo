@@ -42,6 +42,23 @@ từ thư mục chứa file cấu hình.
 
 Mọi lệnh đều nhận `--config ĐƯỜNG_DẪN` (mặc định `config.toml` ở thư mục hiện tại).
 
+## Quy trình giai đoạn 1
+
+Có hai loại máy:
+
+- **Máy clone** (một máy duy nhất, giữ danh mục `cache_db`): chạy `scan` → `clone` →
+  `score` → `plan`. Chỉ máy này đọc thư viện gốc trên NAS và chỉ máy này có danh mục clip.
+- **Máy render**: chỉ chạy `render`. Máy render **không** chạy `scan`/`clone`/`score` và
+  **không** đọc thư viện gốc trên NAS. Máy render chỉ cần:
+  - file kế hoạch `plan.json` (do máy clone lập, chép sang hoặc để ở thư mục chung);
+  - quyền đọc `clone_root` (thư mục clone trên máy clone, qua mạng);
+  - quyền đọc thư mục nhạc và file LUT;
+  - `shared_dir` để ghi lịch sử dùng clip sau khi dựng xong.
+
+Lưu ý: `plan.json` lưu **đường dẫn tuyệt đối** tới các bài nhạc và file LUT (theo cách máy
+clone nhìn thấy chúng). Hãy để nhạc và LUT ở cùng một đường dẫn mạng / ổ ánh xạ trên mọi máy
+(ví dụ `Y:\Nhac\Piano`), nếu không máy render sẽ báo không tìm thấy file.
+
 ## Năm lệnh
 
 ### 1. `scan` — quét thư viện
@@ -62,7 +79,12 @@ pianoflow clone --config config.toml --night-only --limit 200
 
 Mã hóa mỗi clip mới sang HEVC Main10 4K (GPU), kiểm tra chất lượng (PSNR), giữ tốc độ đọc
 NAS dưới giới hạn. `--night-only` chỉ chạy trong khung giờ đêm (22h–7h), `--limit N` dừng
-sau N clip. Clip lỗi được ghi lại và bỏ qua, không làm dừng cả lô.
+sau N clip. Lệnh in giới hạn đọc NAS đang dùng (ví dụ `Giới hạn đọc NAS: 20 MB/s`).
+
+Clip lỗi riêng lẻ được đánh dấu và bỏ qua ở các lần sau; `--retry-failed` xóa mọi đánh dấu
+lỗi để thử lại. Cả lô **dừng ngay, không đánh dấu clip nào** khi: không truy cập được NAS hoặc
+thư mục clone, ổ đĩa đầy, ổ chứa clone còn dưới 2 GB, hoặc 5 clip liên tiếp bị lỗi (lỗi chung
+chứ không phải do file). Sửa sự cố rồi chạy lại lệnh.
 
 ### 3. `score` — chấm điểm kỹ thuật
 
@@ -70,8 +92,9 @@ sau N clip. Clip lỗi được ghi lại và bỏ qua, không làm dừng cả 
 pianoflow score --config config.toml
 ```
 
-Chấm độ nét, nhiễu, phơi sáng, rung trên bản clone. Clip dưới `min_tech_score` không được
-chọn vào video.
+Chấm độ nét, nhiễu, phơi sáng, rung trên bản clone (chạy trên máy clone). Clip chưa có bản
+clone được bỏ qua và báo số lượng; `--from-source` chấm cả các clip đó bằng file gốc trên NAS
+(chậm). Clip dưới `min_tech_score` không được chọn vào video.
 
 ### 4. `plan` — lập kế hoạch một video
 

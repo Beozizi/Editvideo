@@ -83,8 +83,13 @@ def test_score_catalog_paths_and_failure(tmp_path, monkeypatch):
     monkeypatch.setattr(techscore, "sample_frames", fake)
     logs = []
     n = techscore.score_catalog(None, cat, root, logs.append, clone_root=croot)
-    assert n == 2
-    assert croot / "a.mov" in seen and root / "t/b.mp4" in seen
+    assert n == 1  # I5: clips without a clone are skipped unless from_source
+    assert seen == [croot / "a.mov"]
+    seen.clear()
+    n = techscore.score_catalog(None, cat, root, logs.append, clone_root=croot,
+                                from_source=True)
+    assert n == 1
+    assert root / "t/b.mp4" in seen
     assert root / "t/a.mp4" not in seen
     assert len(logs) == 1 and logs[0].startswith("Không chấm được: t/bad.mp4")
     assert cat.get(_rec("t/bad.mp4").clip_id).tech_score is None
@@ -92,5 +97,5 @@ def test_score_catalog_paths_and_failure(tmp_path, monkeypatch):
 
     seen.clear()
     cat.upsert(_rec("t/c.mp4", clone="c.mov"))
-    techscore.score_catalog(None, cat, root, logs.append)  # no clone_root -> source
+    techscore.score_catalog(None, cat, root, logs.append, from_source=True)  # no clone_root
     assert root / "t/c.mp4" in seen

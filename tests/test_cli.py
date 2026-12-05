@@ -412,3 +412,27 @@ def test_render_usage_write_failure_is_not_fatal(fake_render, tmp_path, monkeypa
     out = capsys.readouterr().out
     assert "Cảnh báo" in out and "lịch sử dùng clip" in out
     assert not (tmp_path / "output" / "Phim" / "_work").exists()
+
+
+def test_score_skips_unclone_clips_unless_from_source(tmp_path, monkeypatch, capsys):
+    from dataclasses import replace
+
+    from pianoflow import cli, techscore
+
+    cfg = _cfg(tmp_path)
+    _fake_catalog(tmp_path, n=3)
+    cat = Catalog(tmp_path / "cache" / "pf.db")
+    recs = cat.all()
+    for r in recs:
+        cat.upsert(replace(r, tech_score=None, clone_rel=None if r.clip_id != "c0" else r.clone_rel))
+    cat.close()
+    seen = []
+    monkeypatch.setattr(techscore, "sample_frames", lambda ff, path, d, *a, **k: seen.append(path)
+                        or (_ for _ in ()).throw(RuntimeError("stop")))
+    assert cli.main(["score", "--config", cfg]) == 0
+    out = capsys.readouterr().out
+    assert "Bỏ qua 2 clip chưa có bản clone" in out
+    assert len(seen) == 1
+    seen.clear()
+    assert cli.main(["score", "--config", cfg, "--from-source"]) == 0
+    assert len(seen) == 3

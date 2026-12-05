@@ -135,9 +135,15 @@ def cmd_score(args) -> int:
     settings, ff = _load(args)
     cat = Catalog(settings.cache_db)
     try:
-        todo = len(cat.needs_score())
+        pending = cat.needs_score()
+        no_clone = 0 if args.from_source else sum(1 for r in pending if not r.clone_rel)
+        todo = len(pending) - no_clone
+        if no_clone:
+            say(f"Bỏ qua {no_clone} clip chưa có bản clone (chạy clone trước, hoặc thêm "
+                "--from-source để chấm trực tiếp trên file gốc ở NAS).")
         say(f"Cần chấm điểm {todo} clip ...")
-        n = score_catalog(ff, cat, settings.library_root, say, clone_root=settings.clone_root)
+        n = score_catalog(ff, cat, settings.library_root, say, clone_root=settings.clone_root,
+                          from_source=args.from_source)
         say(f"Xong chấm điểm: {n}/{todo} clip.")
     finally:
         cat.close()
@@ -432,6 +438,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_clone)
 
     s = sub.add_parser("score", parents=[common], help="chấm điểm kỹ thuật các clip")
+    s.add_argument("--from-source", action="store_true",
+                   help="chấm cả clip chưa có clone bằng cách đọc file gốc trên NAS (chậm)")
     s.set_defaults(func=cmd_score)
 
     s = sub.add_parser("plan", parents=[common], help="lập kế hoạch một video")
