@@ -16,6 +16,7 @@
     <button class="btn primary block" id="new-video"><i data-ic="plus"></i> Dựng video mới</button>
     <div class="nav">
       <button data-view="make" data-title="Dựng video" class="active"><i data-ic="film"></i> Dựng video</button>
+      <button data-view="review" data-title="Duyệt timeline"><i data-ic="grid"></i> Duyệt timeline</button>
       <button data-view="videos" data-title="Video đã dựng"><i data-ic="list"></i> Video đã dựng</button>
     </div>
     <div class="sidebar-spacer"></div>
@@ -64,6 +65,7 @@
             <div class="note" id="job-message" style="display:none;margin-top:12px"></div>
             <div class="job-actions">
               <button class="btn danger" id="job-stop"><i data-ic="stop"></i> Dừng</button>
+              <button class="btn primary" id="job-review" style="display:none"><i data-ic="grid"></i> Mở màn hình duyệt</button>
               <button class="btn" id="job-open" style="display:none"><i data-ic="folder"></i> Mở thư mục video</button>
               <button class="btn" id="job-report" style="display:none"><i data-ic="file"></i> Xem báo cáo</button>
               <button class="btn ghost" id="job-log-toggle">Xem nhật ký</button>
@@ -74,7 +76,7 @@
 
         <div class="cols">
           <div class="card">
-            <div class="card-head"><h2>Thông tin video</h2><p>Điền xong bấm Dựng video ở cuối.</p></div>
+            <div class="card-head"><h2>Thông tin video</h2><p>Điền xong bấm Lập timeline. Bạn sẽ duyệt thứ tự clip và nhạc trước khi dựng.</p></div>
             <div class="card-body">
               <div class="field"><label for="f-name">Tên video</label>
                 <input class="input" id="f-name" placeholder="Ví dụ: Thụy Sĩ mùa đông" autocomplete="off">
@@ -96,7 +98,7 @@
               <div class="field"><label for="f-lut">LUT màu (không bắt buộc)</label>
                 <div class="with-btn"><input class="input" id="f-lut" placeholder="File .cube" autocomplete="off">
                   <button class="btn" id="pick-lut">Chọn…</button></div></div>
-              <button class="btn primary lg block" id="start"><i data-ic="play"></i> Dựng video</button>
+              <button class="btn primary lg block" id="start"><i data-ic="grid"></i> Lập timeline</button>
             </div>
           </div>
 
@@ -114,6 +116,68 @@
                 </table>
                 <div class="empty" id="topic-empty" style="display:none"></div>
               </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ Duyệt timeline ============ -->
+      <section class="view" id="view-review">
+        <div class="card" id="rv-empty"><div class="card-body">
+          <div class="empty">Chưa mở timeline nào. Điền form ở “Dựng video” rồi bấm Lập timeline, hoặc vào “Video đã dựng” và bấm Duyệt.</div>
+        </div></div>
+        <div id="rv-body" style="display:none">
+          <div class="card">
+            <div class="card-head row-between">
+              <div><h2 id="rv-name"></h2><p id="rv-sub"></p></div>
+              <div class="row-gap">
+                <button class="btn" id="rv-back">Quay lại form</button>
+                <button class="btn" id="rv-undo"><i data-ic="undo"></i> Hoàn tác</button>
+                <button class="btn primary" id="rv-render"><i data-ic="play"></i> <span id="rv-render-text">Dựng video</span></button>
+              </div>
+            </div>
+            <div class="card-body">
+              <div class="facts" id="rv-facts"></div>
+              <div class="notes" id="rv-notes"></div>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h2>Thứ tự hình</h2>
+              <p>Bấm để chọn clip (giữ Ctrl để chọn thêm, Shift để chọn cả dãy), rồi kéo thả tới chỗ mới. Bấm đúp để xem clip.</p></div>
+            <div class="tools" id="rv-tools">
+              <b id="rv-selinfo">Chưa chọn clip nào</b>
+              <span class="tool-group">Chuyển tới vị trí
+                <input class="input mini" id="rv-pos" type="number" min="1" step="1" placeholder="số">
+                <button class="btn sm" id="rv-move" data-need="some">Chuyển</button></span>
+              <button class="btn sm" id="rv-first" data-need="some">Lên đầu</button>
+              <button class="btn sm" id="rv-last" data-need="some">Xuống cuối</button>
+              <button class="btn sm" id="rv-shuffle">Xáo lại</button>
+              <button class="btn sm" id="rv-swap" data-need="one">Đổi clip khác</button>
+              <button class="btn sm" id="rv-open" data-need="one">Xem clip</button>
+              <button class="btn sm ghost" id="rv-clear" data-need="some">Bỏ chọn</button>
+            </div>
+            <div class="card-body"><div class="tile-grid" id="rv-grid"></div></div>
+          </div>
+
+          <div class="card">
+            <div class="card-head"><h2>Nhạc</h2><p id="rv-music-sum"></p></div>
+            <div class="card-body">
+              <div class="player" id="rv-player" style="display:none">
+                <span>Nghe thử chỗ nối: <b id="rv-playing"></b></span>
+                <audio id="rv-audio" controls></audio>
+              </div>
+              <div class="table-wrap">
+                <table>
+                  <thead><tr><th class="num">#</th><th>Bài nhạc (kéo để đổi thứ tự)</th><th class="num">Bắt đầu lúc</th><th class="num">Phát</th><th></th></tr></thead>
+                  <tbody id="rv-tracks"></tbody>
+                </table>
+              </div>
+              <div class="with-btn" id="rv-pool-row" style="margin-top:12px">
+                <select class="input" id="rv-pool"></select>
+                <button class="btn" id="rv-add"><i data-ic="plus"></i> Thêm bài vào cuối</button>
+              </div>
+              <p class="muted" id="rv-pool-empty" style="margin:12px 0 0">Thư mục nhạc không còn bài nào khác để thêm.</p>
             </div>
           </div>
         </div>
@@ -169,10 +233,11 @@
               <li>Chọn <b>thời lượng</b>. Lần đầu nên thử 20 phút.</li>
               <li>Chọn <b>thư mục nhạc</b> trên máy mình và <b>LUT màu</b> nếu cần.</li>
               <li>Tích các <b>chủ đề</b> muốn dùng. Dòng tóm tắt cho biết footage đã chọn có đủ thời lượng không.</li>
-              <li>Bấm <b>Dựng video</b>. Trong một video, không clip nào bị lặp lại.</li>
-              <li>Khi xong, kết quả hiện <b>ĐẠT</b> hoặc báo lỗi. Bấm “Mở thư mục video” để lấy file.</li>
+              <li>Bấm <b>Lập timeline</b>. Tool xếp clip (không clip nào lặp lại trong một video) và xếp nhạc.</li>
+              <li>Ở màn hình <b>Duyệt timeline</b>: kéo thả để đổi thứ tự clip; đổi thứ tự bài nhạc; ở mỗi chỗ nối hai bài, chỉnh số giây <b>cắt đuôi</b> và <b>hòa tiếng</b> rồi bấm <b>Nghe thử</b>.</li>
+              <li>Ưng rồi bấm <b>Dựng video</b>. Khi xong, kết quả hiện <b>ĐẠT</b> hoặc báo lỗi. Bấm “Mở thư mục video” để lấy file.</li>
             </ol>
-            <p class="muted" style="margin:14px 0 0">Muốn dừng giữa chừng cứ bấm Dừng; lần sau bấm Dựng video với cùng tên là làm tiếp từ chỗ đã xong. Nếu báo thiếu footage, hãy chọn thêm chủ đề hoặc giảm thời lượng.</p>
+            <p class="muted" style="margin:14px 0 0">Nhãn “Trùng cặp” nghĩa là hai clip liền nhau này cũng đi liền nhau trong một video đã làm; “Đã dùng” cho biết clip từng xuất hiện ở video nào (rê chuột để xem tên). Muốn dừng giữa chừng cứ bấm Dừng; mở lại màn hình duyệt và bấm Dựng video là làm tiếp từ chỗ đã xong. Mọi chỉnh sửa được lưu ngay, đóng app mở lại vẫn còn.</p>
           </div>
         </div>
       </section>
@@ -184,10 +249,16 @@
   <h3 id="modal-title"></h3><p id="modal-text"></p>
   <div class="actions"><button class="btn" id="modal-cancel">Hủy</button><button class="btn primary" id="modal-ok">Đồng ý</button></div>
 </div></div>
+<div class="modal-back" id="cand"><div class="modal wide">
+  <h3 id="cand-title"></h3><p id="cand-text"></p>
+  <div class="tile-grid cand" id="cand-grid"></div>
+  <div class="actions"><button class="btn" id="cand-close">Đóng</button></div>
+</div></div>
 <div class="toast" id="toast"></div>
 <div class="offline" id="offline"><div><b>Ứng dụng đã đóng.</b><br>Hãy mở lại PianoFlow từ thư mục cài đặt.</div></div>
 
 <script src="/static/common.js"></script>
+<script src="/static/review.js"></script>
 <script>
 "use strict";
 let topics = [];
@@ -195,7 +266,7 @@ let topicsKey = "";
 const selected = new Set();
 let formLoaded = false;
 let settingsLoaded = false;
-let confirmShownFor = 0;
+let reviewShownFor = 0;
 let lastState = null;
 
 function formData() {
@@ -234,12 +305,14 @@ function renderSummary() {
 }
 
 function renderVideos(videos) {
-  const label = { ok: ["ok", "ĐẠT"], fail: ["fail", "KHÔNG ĐẠT"], partial: ["warn", "Đang dở"] };
+  const label = { ok: ["ok", "ĐẠT"], fail: ["fail", "KHÔNG ĐẠT"], partial: ["warn", "Đang dở"],
+                  draft: ["run", "Chờ duyệt"] };
   $("#video-rows").innerHTML = videos.map((v) => {
     const b = label[v.status] || ["", ""];
     return `<tr><td>${esc(v.name)}</td><td><span class="badge ${b[0]}">${b[1]}</span></td>
       <td>${esc(v.when_text)}</td><td class="num">${v.size_gb ? v.size_gb + " GB" : "–"}</td>
-      <td class="num"><button class="btn sm" data-open="${esc(v.name)}">Mở thư mục</button>
+      <td class="num">${v.has_plan ? `<button class="btn sm" data-review="${esc(v.name)}">Duyệt</button>` : ""}
+      ${v.status === "draft" ? "" : `<button class="btn sm" data-open="${esc(v.name)}">Mở thư mục</button>`}
       ${v.has_report ? `<button class="btn sm ghost" data-report="${esc(v.name)}">Báo cáo</button>` : ""}</td></tr>`;
   }).join("");
   $("#video-empty").style.display = videos.length ? "none" : "";
@@ -291,15 +364,30 @@ function render(s) {
   const done = !job.running && !!s.last_name && ["ok", "fail"].includes(job.result);
   $("#job-open").style.display = done ? "" : "none";
   $("#job-report").style.display = done ? "" : "none";
+  const toReview = !job.running && job.result === "review" && !!s.last_name;
+  $("#job-review").style.display = toReview ? "" : "none";
+  reviewOnState(job.running);
 
-  if (!job.running && job.result === "confirm" && job.finished !== confirmShownFor) {
-    confirmShownFor = job.finished;
-    askConfirm("Footage không đủ thời lượng", job.message +
-      "\n\nBạn có thể quay lại chọn thêm chủ đề, hoặc vẫn dựng một bản ngắn hơn (không lặp clip).",
-      "Vẫn dựng bản ngắn hơn", "Quay lại chọn thêm").then((yes) => {
-        if (yes) act(() => api("start", { ...formData(), allow_short: true }));
-      });
+  // a timeline has just been laid out: go straight to the review screen (once)
+  if (toReview && job.finished !== reviewShownFor) {
+    reviewShownFor = job.finished;
+    openReview(s.last_name);
   }
+}
+
+async function startPlan(replan) {
+  const r = await act(() => api("start", { ...formData(), replan: !!replan }));
+  if (!r) return;
+  if (r.exists) {
+    const name = $("#f-name").value.trim();
+    const keep = await askConfirm("Đã có timeline tên này", `Video “${name}” đã có timeline, có thể đã ` +
+      "được chỉnh. Mở lại để duyệt tiếp, hay lập lại từ đầu (mất các chỉnh sửa)?",
+      "Mở timeline đã có", "Lập lại từ đầu");
+    if (keep) openReview(name); else startPlan(true);
+    return;
+  }
+  showView("make");
+  $(".content").scrollTop = 0;
 }
 
 function wire() {
@@ -320,9 +408,9 @@ function wire() {
   $("#pick-lut").onclick = () => pickInto($("#f-lut"), "file");
   $("#pick-server").onclick = () => pickInto($("#s-server"), "folder");
   $("#pick-output").onclick = () => pickInto($("#s-output"), "folder");
-  $("#start").onclick = async () => {
-    if (await act(() => api("start", formData()))) { showView("make"); $(".content").scrollTop = 0; }
-  };
+  $("#start").onclick = () => startPlan(false);
+  $("#job-review").onclick = () => openReview(lastState.last_name);
+  wireReview();
   $("#new-video").onclick = () => {
     showView("make");
     $("#f-name").value = "";
@@ -344,6 +432,7 @@ function wire() {
   $("#video-rows").onclick = (e) => {
     const b = e.target.closest("button");
     if (!b) return;
+    if (b.dataset.review) openReview(b.dataset.review);
     if (b.dataset.open) act(() => api("open", { what: "video", name: b.dataset.open }));
     if (b.dataset.report) act(() => api("open", { what: "report", name: b.dataset.report }));
   };

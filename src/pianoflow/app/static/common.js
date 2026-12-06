@@ -33,6 +33,8 @@ const ICONS = {
   home: '<path d="M3 11l9-8 9 8M5 10v10h14V10"/>',
   file: '<path d="M14 3H7a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2V8zM14 3v5h5"/>',
   moon: '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/>',
+  grid: '<rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/>',
+  undo: '<path d="M9 14L4 9l5-5"/><path d="M4 9h10a6 6 0 0 1 0 12h-3"/>',
 };
 const icon = (name) => `<svg class="ic" viewBox="0 0 24 24">${ICONS[name] || ""}</svg>`;
 
@@ -104,18 +106,20 @@ function renderJob(job, opts = {}) {
   const states = {
     run: ["run", "Đang chạy"], ok: ["ok", opts.okLabel || "Hoàn tất"], fail: ["fail", "Có lỗi"],
     cancelled: ["warn", "Đã dừng"], confirm: ["warn", "Cần xác nhận"],
+    review: ["ok", "Chờ duyệt"],
   };
   const st = states[job.running ? "run" : job.result] || ["", ""];
   badge.className = "badge " + st[0];
   badge.textContent = st[1];
   const bar = $("#job-bar");
   bar.classList.toggle("busy", job.running && job.pct === null);
-  bar.classList.toggle("done", !job.running && job.result === "ok");
-  bar.firstElementChild.style.width = (job.pct ?? 0) + "%";
-  $("#job-stage").textContent = job.running ? job.stage : (job.result === "ok" ? "Xong" : "");
+  const finished = !job.running && (job.result === "ok" || job.result === "review");
+  bar.classList.toggle("done", finished);
+  bar.firstElementChild.style.width = (finished ? 100 : job.pct ?? 0) + "%";
+  $("#job-stage").textContent = job.running ? job.stage : (finished ? "Xong" : "");
   $("#job-meta").textContent = (job.running && job.pct !== null ? job.pct + "% · " : "") + "đã chạy " + hms(job.elapsed);
   const msg = $("#job-message");
-  const kind = { ok: "ok", fail: "fail", cancelled: "warn", confirm: "warn" }[job.result] || "";
+  const kind = { ok: "ok", fail: "fail", cancelled: "warn", confirm: "warn", review: "ok" }[job.result] || "";
   msg.style.display = !job.running && job.message ? "" : "none";
   msg.className = "note " + kind;
   msg.textContent = job.message || "";

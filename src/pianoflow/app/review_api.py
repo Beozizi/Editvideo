@@ -1,0 +1,342 @@
+"""Review screen backend of the render app: load a plan, apply the editor's changes to the
+clip order and the music, serve thumbnails and join previews, start the render."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import subprocess
+import threading
+import time
+from pathlib import Path
+
+from .. import music, review
+from ..catalog import Catalog
+from ..config import Settings, load_settings
+from ..ffmpeg import FFmpeg, FFmpegError
+from ..names import validate_video_name
+from ..planner import Plan, _usable, eligible_clips
+from ..shared import SharedStore
+from .core import UserError, config_path, error_text, home, run_cli
+
+_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+UNDO_KEEP = 30
+CANDIDATES_MAX = 80
+HISTORY_TTL_S = 20.0
+THUMB_WIDTH = 320
+_THUMB_RE = re.compile(r"/thumb/([A-Za-z0-9_-]{1,80})\.jpg")
+_JOIN_RE = re.compile(r"/media/join/([0-9a-f]{16})\.m4a")
+
+
+def plan_file(settings: Settings, name: str) -> Path:
+    return Path(settings.output_root) / "_kehoach" / f"{name}.json"
+
+
+def _name(data: dict) -> str:
+    try:
+        return validate_video_name(str(data.get("name", "")).strip())
+    except ValueError as e:
+        raise UserError(str(e)) from e
+
+
+def _report_passed(path: Path) -> bool:
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.readline().strip() == "KẾT QUẢ: ĐẠT"
+    except OSError:
+        return False
+
+
+class ReviewMixin:
+    """Mixed into RenderApp (uses its ``job`` and ``last_name``)."""
+
+    def _review_init(self) -> None:
+        self._undo: dict[str, list[str]] = {}
+        self._hist: tuple[float, list] = (0.0, [])
+        self._previews: dict[str, float] = {}
+        self._thumb_gate = threading.Semaphore(3)
+        self._edit_lock = threading.Lock()
+
+    # ---------------------------------------------------------------- plan file
+
+    def _read_plan(self, name: str) -> tuple[Settings, Plan, music.MusicPlan, str]:
+        settings = load_settings(config_path())
+        path = plan_file(settings, name)
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            raise UserError(f"Chưa có timeline cho video “{name}”. Hãy bấm Lập timeline.") from None
+        try:
+            plan = Plan.from_json(text)
+            mp = music.plan_from_dict(json.loads(text)["music"])
+        except (ValueError, KeyError, TypeError) as e:
+            raise UserError(f"File timeline của “{name}” bị hỏng ({e}). Hãy lập lại.") from e
+        return settings, plan, mp, text
+
+    @staticmethod
+    def _write_plan(path: Path, plan: Plan, mp: music.MusicPlan) -> None:
+        doc = json.loads(plan.to_json())
+        doc["music"] = music.plan_to_dict(mp)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(doc, ensure_ascii=False, indent=2), encoding="utf-8")
+        os.replace(tmp, path)
+
+    def _history(self, settings: Settings, name: str) -> list:
+        """Finished videos of the team, without this video itself."""
+        if time.time() - self._hist[0] > HISTORY_TTL_S:
+            try:
+                rows = SharedStore(settings.shared_dir, settings.machine_name).usages()
+            except OSError:
+                rows = []
+            self._hist = (time.time(), rows)
+        return [u for u in self._hist[1] if u[0] != name]
+
+    def _view(self, settings: Settings, name: str, plan: Plan, mp: music.MusicPlan) -> dict:
+        out = review.view(plan, mp, self._history(settings, name))
+        out["can_undo"] = bool(self._undo.get(name))
+        folder = Path(settings.output_root) / name
+        out["done"] = (folder / f"{name}.mp4").is_file() and _report_passed(
+            folder / f"{name}_baocao.txt")
+        return out
+
+    # ---------------------------------------------------------------- actions
+
+    def review_post(self, action: str, data: dict) -> dict | None:
+        """Handle a review action; None when the action is not a review action."""
+        if action == "plan_view":
+            name = _name(data)
+            settings, plan, mp, _ = self._read_plan(name)
+            return {"view": self._view(settings, name, plan, mp)}
+        if action == "plan_edit":
+            return self._edit(data)
+        if action == "plan_candidates":
+            return self._candidates(data)
+        if action == "plan_join_preview":
+            return self._join_preview(data)
+        if action == "plan_open_clip":
+            return self._open_clip(data)
+        if action == "plan_render":
+            return self._render_start(data)
+        return None
+
+    def _edit(self, data: dict) -> dict:
+        name = _name(data)
+        if self.job.running:
+            raise UserError("Đang có việc chạy, chưa sửa timeline được. Hãy chờ xong hoặc bấm Dừng.")
+        op = str(data.get("op", ""))
+        with self._edit_lock:
+            settings, plan, mp, text = self._read_plan(name)
+            path = plan_file(settings, name)
+            stack = self._undo.setdefault(name, [])
+            selected: list[int] = []
+            if op == "undo":
+                if not stack:
+                    raise UserError("Không còn thao tác nào để hoàn tác.")
+                path.write_text(stack.pop(), encoding="utf-8")
+                settings, plan, mp, _ = self._read_plan(name)
+                return {"view": self._view(settings, name, plan, mp), "selected": []}
+            try:
+                plan, mp, selected = self._apply(op, data, settings, name, plan, mp)
+            except review.EditError as e:
+                raise UserError(str(e)) from e
+            stack.append(text)
+            del stack[:-UNDO_KEEP]
+            self._write_plan(path, plan, mp)
+        return {"view": self._view(settings, name, plan, mp), "selected": selected}
+
+    def _apply(self, op: str, data: dict, settings: Settings, name: str, plan: Plan,
+               mp: music.MusicPlan) -> tuple[Plan, music.MusicPlan, list[int]]:
+        selected: list[int] = []
+        indices = data.get("indices") or []
+        if op == "move":
+            to = int(data.get("to", -1))
+            plan = review.move_items(plan, indices, to)
+            chosen = sorted({int(i) for i in indices})
+            first = sum(1 for i in range(to) if i not in set(chosen))
+            selected = list(range(first, first + len(chosen)))
+        elif op == "shuffle":
+            pairs = review.past_pairs(self._history(settings, name))
+            plan = review.shuffle_items(plan, indices, int(time.time() * 1000) % 2**31, pairs)
+            selected = sorted({int(i) for i in indices})
+        elif op == "replace":
+            index = int(data.get("index", -1))
+            plan = self._replace(settings, plan, index, str(data.get("clip", "")))
+            selected = [index]
+        elif op == "m_move":
+            mp = review.move_track(mp, data.get("i"), int(data.get("to", -1)), 0.0)
+        elif op == "m_remove":
+            mp = review.remove_track(mp, data.get("i"), 0.0)
+        elif op == "m_add":
+            mp = review.add_track(mp, data.get("pool"), 0.0)
+        elif op == "m_join":
+            mp = review.set_join(mp, data.get("i"), 0.0, cut_tail=data.get("cut_tail"),
+                                 xfade=data.get("xfade"), cut_head=data.get("cut_head"))
+        else:
+            raise UserError(f"Không có thao tác sửa: {op}")
+        # the video length may have changed (a shorter replacement clip)
+        return plan, music.recount(mp, review.music_need(plan)), selected
+
+    def _eligible_unused(self, settings: Settings, plan: Plan) -> list:
+        cat = Catalog(settings.cache_db)
+        try:
+            clips = cat.by_topics(plan.request.topics)
+        finally:
+            cat.close()
+        try:
+            ratings = SharedStore(settings.shared_dir, settings.machine_name).ratings()
+        except OSError:
+            ratings = {}
+        have = {it.clip_id for it in plan.items}
+        return [r for r in eligible_clips(plan.request.topics, clips, ratings, settings.weights)
+                if r.clip_id not in have]
+
+    def _candidates(self, data: dict) -> dict:
+        name = _name(data)
+        settings, plan, _mp, _ = self._read_plan(name)
+        used = review.used_in(self._history(settings, name))
+        rows = self._eligible_unused(settings, plan)
+        rows.sort(key=lambda r: (len(used.get(r.clip_id, [])), -(r.tech_score or 0.0), r.clip_id))
+        return {"total": len(rows), "clips": [
+            {"id": r.clip_id, "file": Path(r.rel_path.replace("\\", "/")).name, "topic": r.topic,
+             "usable": _usable(r), "used": used.get(r.clip_id, [])}
+            for r in rows[:CANDIDATES_MAX]]}
+
+    def _replace(self, settings: Settings, plan: Plan, index: int, clip_id: str) -> Plan:
+        rec = next((r for r in self._eligible_unused(settings, plan) if r.clip_id == clip_id), None)
+        if rec is None:
+            raise UserError("Clip thay thế không dùng được (đã có trong video hoặc không còn "
+                            "trong danh sách clip).")
+        cat = Catalog(settings.cache_db)
+        try:
+            recs = {it.clip_id: cat.get(it.clip_id) for it in plan.items}
+        finally:
+            cat.close()
+        recs = {k: v for k, v in recs.items() if v is not None}
+        return review.replace_item(plan, index, rec, (rec.tech_score or 0.0) / 100.0, recs)
+
+    def _join_preview(self, data: dict) -> dict:
+        name = _name(data)
+        settings, _plan, mp, _ = self._read_plan(name)
+        try:
+            i = int(data.get("i", -1))
+        except (TypeError, ValueError):
+            i = -1
+        if not 0 <= i < len(mp.tracks) - 1:
+            raise UserError("Không có chỗ nối này.")
+        a, b = mp.tracks[i], mp.tracks[i + 1]
+        key = hashlib.sha1(json.dumps([music.track_to_dict(a), music.track_to_dict(b)],
+                                      ensure_ascii=False).encode("utf-8")).hexdigest()[:16]
+        out = home() / "cache" / "preview" / f"{key}.m4a"
+        if key not in self._previews or not out.is_file():
+            try:
+                self._previews[key] = music.build_join_preview(FFmpeg(settings.ffmpeg_dir), a, b, out)
+            except FFmpegError as e:
+                raise UserError(f"Không tạo được đoạn nghe thử: {e}. Kiểm tra hai file nhạc "
+                                f"còn ở chỗ cũ không: {a.path.name}, {b.path.name}") from e
+        return {"url": f"/media/join/{key}.m4a", "at": self._previews[key],
+                "from": a.path.name, "to": b.path.name}
+
+    def _open_clip(self, data: dict) -> dict:
+        name = _name(data)
+        settings, plan, _mp, _ = self._read_plan(name)
+        try:
+            item = plan.items[int(data.get("index", -1))]
+        except (IndexError, TypeError, ValueError):
+            raise UserError("Clip không còn trong timeline.") from None
+        clone = Path(settings.clone_root) / item.clone_rel
+        if not clone.is_file():
+            raise UserError(f"Không đọc được file clone: {clone}")
+        os.startfile(str(clone))  # noqa: S606 - a clone file of this tool, opened in the player
+        return {}
+
+    def _render_start(self, data: dict) -> dict:
+        name = _name(data)
+        settings, plan, mp, _ = self._read_plan(name)
+        if not plan.items:
+            raise UserError("Timeline không có clip nào.")
+        need = review.music_need(plan)
+        if mp.total_s + 1e-6 < need:
+            raise UserError(f"Nhạc còn thiếu {need - mp.total_s:.0f} giây so với video. Hãy thêm "
+                            "bài nhạc ở phần Nhạc rồi dựng lại.")
+        folder = Path(settings.output_root) / name
+        done = (folder / f"{name}.mp4").is_file() and _report_passed(folder / f"{name}_baocao.txt")
+        if done and not data.get("overwrite"):
+            return {"exists": True}
+        if not self.job.begin(f"Dựng video “{name}”"):
+            raise UserError("Đang có một việc chạy. Hãy chờ xong hoặc bấm Dừng.")
+        self.last_name = name
+        args = ["render", str(plan_file(settings, name))]
+        if plan.shortfall_s > 0:
+            args.append("--allow-short")
+        if done:
+            args.append("--overwrite")
+        threading.Thread(target=self._run_render, args=(args,), daemon=True).start()
+        return {}
+
+    def _run_render(self, args: list[str]) -> None:
+        job = self.job
+        try:
+            job.set_stage("Đang chuẩn bị dựng ...")
+            rc, lines = run_cli(job, args, config_path())
+            self._videos = (0.0, [])
+            if rc == 0:
+                job.finish("ok", "Video đã dựng xong và ĐẠT kiểm tra.")
+            elif rc == -1:
+                job.finish("cancelled", "Đã dừng. Mở lại màn hình Duyệt và bấm “Dựng video” "
+                                        "để làm tiếp từ chỗ đã xong.")
+            else:
+                job.finish("fail", error_text(lines, "Dựng video không thành công."))
+        except Exception as e:  # noqa: BLE001 - the page must always get a result
+            job.finish("fail", f"Lỗi không mong muốn: {type(e).__name__}: {e}")
+
+    # ---------------------------------------------------------------- files for the page
+
+    def get(self, path: str) -> tuple[bytes, str, str] | None:
+        """Extra GET routes: (body, content type, Cache-Control) or None for 404."""
+        m = _THUMB_RE.fullmatch(path)
+        if m:
+            body = self._thumb(m.group(1))
+            return (body, "image/jpeg", "max-age=86400") if body else None
+        m = _JOIN_RE.fullmatch(path)
+        if m:
+            try:
+                return ((home() / "cache" / "preview" / f"{m.group(1)}.m4a").read_bytes(),
+                        "audio/mp4", "no-store")
+            except OSError:
+                return None
+        return None
+
+    def _thumb(self, clip_id: str) -> bytes | None:
+        """Small still of a clip, taken from its clone once and kept in the app folder."""
+        f = home() / "cache" / "thumbs" / f"{clip_id}.jpg"
+        try:
+            return f.read_bytes()
+        except OSError:
+            pass
+        try:
+            settings = load_settings(config_path())
+            cat = Catalog(settings.cache_db)
+            try:
+                rec = cat.get(clip_id)
+            finally:
+                cat.close()
+            if rec is None or not rec.clone_rel:
+                return None
+            clone = Path(settings.clone_root) / rec.clone_rel
+            f.parent.mkdir(parents=True, exist_ok=True)
+            tmp = f.with_name(f"{clip_id}.{threading.get_ident()}.tmp.jpg")
+            at = max(0.0, min(rec.duration / 2, rec.duration - 1.0))
+            with self._thumb_gate:
+                r = subprocess.run(
+                    [str(FFmpeg(settings.ffmpeg_dir).ffmpeg), "-hide_banner", "-loglevel", "error",
+                     "-nostdin", "-y", "-ss", f"{at:.3f}", "-i", str(clone), "-frames:v", "1",
+                     "-vf", f"scale={THUMB_WIDTH}:-2", "-q:v", "5", str(tmp)],
+                    capture_output=True, creationflags=_NO_WINDOW, timeout=90)
+            if r.returncode != 0 or not tmp.is_file():
+                tmp.unlink(missing_ok=True)
+                return None
+            os.replace(tmp, f)
+            return f.read_bytes()
+        except (OSError, ValueError, KeyError, subprocess.TimeoutExpired):
+            return None

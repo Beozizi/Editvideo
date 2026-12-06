@@ -179,15 +179,8 @@ def cmd_sync(args) -> int:
 
 # ------------------------------------------------------------------ plan
 
-def _music_to_dict(mp: music.MusicPlan) -> dict:
-    return {"tracks": [{"path": str(t.path), "duration": t.duration, "lufs": t.lufs}
-                       for t in mp.tracks],
-            "total_s": mp.total_s, "shortfall_s": mp.shortfall_s}
-
-
-def _music_from_dict(d: dict) -> music.MusicPlan:
-    return music.MusicPlan([music.Track(Path(t["path"]), float(t["duration"]), float(t["lufs"]))
-                            for t in d["tracks"]], float(d["total_s"]), float(d["shortfall_s"]))
+_music_to_dict = music.plan_to_dict
+_music_from_dict = music.plan_from_dict
 
 
 def _shortfall_lines(plan: Plan, mp: music.MusicPlan) -> list[str]:

@@ -1,0 +1,348 @@
+// Review screen of the render app: clip order, track order and the joins between tracks.
+"use strict";
+
+let rv = null;          // the timeline as the server last sent it
+let rvName = "";
+let rvBusy = false;
+let rvJobRunning = false;
+const sel = new Set();  // selected clip positions
+let anchor = -1;        // last clicked clip (for Shift ranges)
+let dragKind = "";      // "clips" | "track"
+let dragTrack = -1;
+let candIndex = -1;
+
+const mmss = (s) => {
+  s = Math.max(0, Math.round(s || 0));
+  return `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`;
+};
+const clock = (s) => (s >= 3600 ? hms(s) : mmss(s));
+const secs = (x) => String(Math.round((x || 0) * 10) / 10);
+
+async function openReview(name) {
+  const r = await act(() => api("plan_view", { name }));
+  if (!r) return false;
+  rvName = name;
+  anchor = -1;
+  applyView(r.view, []);
+  showView("review");
+  return true;
+}
+
+function applyView(view, selected) {
+  rv = view;
+  sel.clear();
+  (selected || []).forEach((i) => sel.add(i));
+  renderReview();
+}
+
+async function edit(op, extra) {
+  if (rvBusy || !rv) return null;
+  rvBusy = true;
+  const r = await act(() => api("plan_edit", { name: rvName, op, ...(extra || {}) }));
+  rvBusy = false;
+  if (r) applyView(r.view, r.selected);
+  return r;
+}
+
+// ---------------------------------------------------------------- drawing
+
+function renderReview() {
+  $("#rv-empty").style.display = rv ? "none" : "";
+  $("#rv-body").style.display = rv ? "" : "none";
+  if (!rv) return;
+  const m = rv.music;
+  $("#rv-name").textContent = rv.name;
+  $("#rv-sub").textContent = rv.done ? "Video này đã dựng xong và ĐẠT. Dựng lại sẽ ghi đè bản cũ."
+    : "Sửa xong bấm Dựng video. Mọi thay đổi được lưu ngay.";
+  $("#rv-facts").innerHTML = [
+    ["Clip", num(rv.items.length)],
+    ["Độ dài video", clock(rv.total_s)],
+    ["Tốc độ khung hình", rv.fps + " fps"],
+    ["Nhạc", `${num(m.tracks.filter((t) => t.needed).length)} bài · ${clock(m.total_s)}`],
+    ["Cặp clip trùng video cũ", num(rv.repeats)],
+  ].map(([k, v]) => `<div class="fact"><span>${k}</span><b>${esc(v)}</b></div>`).join("");
+
+  const notes = [];
+  if (rv.shortfall_s > 0.5) {
+    notes.push(["warn", `Footage không đủ ${clock(rv.want_s)}: video sẽ dài ${clock(rv.total_s)} ` +
+      `(thiếu ${clock(rv.shortfall_s)}). Muốn đủ thì quay lại chọn thêm chủ đề rồi lập lại timeline.`]);
+  }
+  if (m.short_s > 0.05) {
+    notes.push(["fail", `Nhạc thiếu ${clock(Math.ceil(m.short_s))} so với video. Hãy thêm bài ở phần Nhạc ` +
+      "bên dưới, hoặc giảm số giây cắt đuôi / hòa tiếng. Chưa đủ nhạc thì chưa dựng được."]);
+  }
+  if (rv.repeats > 0) {
+    notes.push(["", `Có ${num(rv.repeats)} cặp clip liền nhau giống một video đã làm (ô có nhãn ` +
+      "“Trùng cặp”). Kéo một trong hai clip đi chỗ khác, hoặc chọn các clip đó rồi bấm Xáo lại."]);
+  }
+  $("#rv-notes").innerHTML = notes.map(([k, t]) => `<div class="note ${k}">${esc(t)}</div>`).join("");
+
+  renderTiles();
+  renderMusic();
+  renderToolbar();
+}
+
+function tileHtml(it) {
+  const tags = [];
+  if (it.repeat) tags.push(`<span class="tag warn" title="Sau clip này cũng là clip kế tiếp y như trong video “${esc(it.repeat)}”">Trùng cặp</span>`);
+  if (it.used.length) tags.push(`<span class="tag" title="Đã dùng trong: ${esc(it.used.join(", "))}">Đã dùng ${it.used.length}</span>`);
+  return `<div class="tile${sel.has(it.i) ? " sel" : ""}" draggable="true" data-i="${it.i}" title="${esc(it.file)}&#10;${esc(it.topic)} · ${it.fps} fps">
+    <div class="thumb"><img loading="lazy" src="/thumb/${esc(it.id)}.jpg" alt="" onerror="this.style.visibility='hidden'">
+      <span class="no">${it.i + 1}</span><span class="len">${mmss(it.len)}</span></div>
+    <div class="cap"><b>${clock(it.start)}</b><span>${esc(it.file)}</span></div>
+    <div class="tags">${tags.join("")}</div></div>`;
+}
+
+function renderTiles() {
+  const parts = [];
+  let marked = rv.total_s <= rv.opening_s;
+  rv.items.forEach((it) => {
+    if (!marked && it.start >= rv.opening_s) {
+      marked = true;
+      parts.push(`<div class="grid-mark">Hết ${Math.round(rv.opening_s / 60)} phút mở đầu</div>`);
+    }
+    parts.push(tileHtml(it));
+  });
+  $("#rv-grid").innerHTML = parts.join("");
+}
+
+function renderToolbar() {
+  const n = sel.size;
+  $("#rv-selinfo").textContent = n ? `Đã chọn ${n} clip` : "Chưa chọn clip nào";
+  $$("#rv-tools [data-need]").forEach((b) => {
+    const need = b.dataset.need;
+    b.disabled = rvJobRunning || (need === "one" ? n !== 1 : need === "some" ? n < 1 : false);
+  });
+  $("#rv-shuffle").textContent = n >= 2 ? "Xáo các clip đã chọn" : "Xáo lại";
+  $("#rv-shuffle").disabled = rvJobRunning;
+  $("#rv-undo").disabled = rvJobRunning || !rv.can_undo;
+  $("#rv-render").disabled = rvJobRunning || rv.music.short_s > 0.05;
+  $("#rv-render-text").textContent = rv.done ? "Dựng lại video" : "Dựng video";
+  $$("#rv-grid .tile").forEach((t) => t.classList.toggle("sel", sel.has(Number(t.dataset.i))));
+}
+
+function renderMusic() {
+  const m = rv.music;
+  const rows = [];
+  m.tracks.forEach((t, k) => {
+    const last = k === m.tracks.length - 1;
+    rows.push(`<tr class="track${t.needed ? "" : " dim"}" draggable="true" data-t="${k}">
+      <td class="num">${k + 1}</td>
+      <td><span class="grip">⋮⋮</span> ${esc(t.name)}${t.needed ? "" : ' <span class="tag">Không dùng tới</span>'}</td>
+      <td class="num">${clock(t.start)}</td>
+      <td class="num" title="File dài ${mmss(t.duration)}; cắt đầu ${secs(t.cut_head)} s, cắt đuôi ${secs(t.cut_tail)} s">${mmss(t.played)}</td>
+      <td class="num nowrap"><button class="btn sm ghost" data-up="${k}" ${k === 0 ? "disabled" : ""} title="Lên một bậc">↑</button>
+        <button class="btn sm ghost" data-down="${k}" ${last ? "disabled" : ""} title="Xuống một bậc">↓</button>
+        <button class="btn sm ghost" data-drop="${k}" title="Bỏ bài này khỏi video">Bỏ</button></td></tr>`);
+    if (!last) {
+      const clipped = t.xfade_used + 0.05 < t.xfade
+        ? ` <span class="muted">(dùng ${secs(t.xfade_used)} s vì bài ngắn)</span>` : "";
+      rows.push(`<tr class="join${t.needed ? "" : " dim"}" data-j="${k}"><td></td><td colspan="4">
+        <span class="join-line">Nối sang bài ${k + 2}:
+        <label>cắt đuôi <input class="input mini" type="number" min="0" step="0.5" value="${secs(t.cut_tail)}" data-f="cut_tail"> giây</label>
+        <label>hòa tiếng <input class="input mini" type="number" min="0" max="30" step="0.5" value="${secs(t.xfade)}" data-f="xfade"> giây</label>${clipped}
+        <button class="btn sm" data-listen="${k}">${icon("play")} Nghe thử</button></span></td></tr>`);
+    }
+  });
+  $("#rv-tracks").innerHTML = rows.join("");
+  $("#rv-music-sum").textContent = `${num(m.tracks.length)} bài · tổng ${clock(m.total_s)} · video cần ${clock(m.need_s)}`;
+  const pool = $("#rv-pool");
+  pool.innerHTML = m.pool.map((p) => `<option value="${p.i}">${esc(p.name)} (${mmss(p.duration)})</option>`).join("");
+  $("#rv-pool-row").style.display = m.pool.length ? "" : "none";
+  $("#rv-pool-empty").style.display = m.pool.length ? "none" : "";
+}
+
+// ---------------------------------------------------------------- clip actions
+
+function moveTarget(position) {
+  // "the block starts at this place (1-based) of the new order" -> index in the current order
+  const others = rv.items.map((it) => it.i).filter((i) => !sel.has(i));
+  const k = Math.max(0, Math.min(others.length, position - 1));
+  return k >= others.length ? rv.items.length : others[k];
+}
+
+function pickTile(i, e) {
+  if (e.shiftKey && anchor >= 0) {
+    const [a, b] = anchor < i ? [anchor, i] : [i, anchor];
+    if (!e.ctrlKey) sel.clear();
+    for (let k = a; k <= b; k++) sel.add(k);
+  } else if (e.ctrlKey || e.metaKey) {
+    sel.has(i) ? sel.delete(i) : sel.add(i);
+    anchor = i;
+  } else {
+    const only = sel.size === 1 && sel.has(i);
+    sel.clear();
+    if (!only) sel.add(i);
+    anchor = i;
+  }
+  renderToolbar();
+}
+
+function clearDropMarks() {
+  $$("#rv-grid .drop-before, #rv-grid .drop-after").forEach((t) => t.classList.remove("drop-before", "drop-after"));
+  $$("#rv-tracks .drop-row").forEach((t) => t.classList.remove("drop-row"));
+}
+
+async function openCandidates() {
+  if (sel.size !== 1) return;
+  candIndex = [...sel][0];
+  const r = await act(() => api("plan_candidates", { name: rvName, index: candIndex }));
+  if (!r) return;
+  const cur = rv.items[candIndex];
+  $("#cand-title").textContent = `Đổi clip số ${candIndex + 1}`;
+  $("#cand-text").textContent = r.clips.length
+    ? `Chọn một clip chưa có trong video này để thay cho “${cur.file}” (đang hiện ${mmss(cur.len)}). ` +
+      `Có ${num(r.total)} clip thay được` + (r.total > r.clips.length ? `, hiển thị ${r.clips.length} clip ít dùng nhất.` : ".")
+    : "Không còn clip nào khác trong các chủ đề đã chọn: mọi clip dùng được đều đã có trong video.";
+  $("#cand-grid").innerHTML = r.clips.map((c) => {
+    const short = c.usable + 0.05 < cur.len;
+    return `<div class="tile" data-clip="${esc(c.id)}" title="${esc(c.file)}&#10;${esc(c.topic)}">
+      <div class="thumb"><img loading="lazy" src="/thumb/${esc(c.id)}.jpg" alt="" onerror="this.style.visibility='hidden'">
+        <span class="len">${mmss(c.usable)}</span></div>
+      <div class="cap"><span>${esc(c.file)}</span></div>
+      <div class="tags">${short ? `<span class="tag warn" title="Clip này ngắn hơn chỗ cần thay: video sẽ ngắn đi ${secs(cur.len - c.usable)} giây">Ngắn hơn</span>` : ""}
+        ${c.used.length ? `<span class="tag" title="Đã dùng trong: ${esc(c.used.join(", "))}">Đã dùng ${c.used.length}</span>` : ""}</div></div>`;
+  }).join("");
+  $("#cand").classList.add("show");
+}
+
+async function startRender(overwrite) {
+  const r = await act(() => api("plan_render", { name: rvName, overwrite: !!overwrite }));
+  if (!r) return;
+  if (r.exists) {
+    const yes = await askConfirm("Video này đã dựng xong", `“${rvName}” đã dựng xong và ĐẠT kiểm tra. ` +
+      "Dựng lại sẽ ghi đè file cũ.", "Dựng lại, ghi đè", "Giữ bản cũ");
+    if (yes) startRender(true);
+    return;
+  }
+  showView("make");
+}
+
+// ---------------------------------------------------------------- wiring
+
+function wireReview() {
+  const grid = $("#rv-grid");
+  grid.onclick = (e) => {
+    const t = e.target.closest(".tile");
+    if (t) pickTile(Number(t.dataset.i), e);
+  };
+  grid.ondblclick = (e) => {
+    const t = e.target.closest(".tile");
+    if (t) act(() => api("plan_open_clip", { name: rvName, index: Number(t.dataset.i) }));
+  };
+  grid.ondragstart = (e) => {
+    const t = e.target.closest(".tile");
+    if (!t || rvJobRunning) { e.preventDefault(); return; }
+    const i = Number(t.dataset.i);
+    if (!sel.has(i)) { sel.clear(); sel.add(i); anchor = i; renderToolbar(); }
+    dragKind = "clips";
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", "clips");
+  };
+  grid.ondragover = (e) => {
+    const t = e.target.closest(".tile");
+    if (dragKind !== "clips" || !t) return;
+    e.preventDefault();
+    const box = t.getBoundingClientRect();
+    const after = e.clientX > box.left + box.width / 2;
+    clearDropMarks();
+    t.classList.add(after ? "drop-after" : "drop-before");
+  };
+  grid.ondrop = (e) => {
+    const t = e.target.closest(".tile");
+    if (dragKind !== "clips" || !t) return;
+    e.preventDefault();
+    const box = t.getBoundingClientRect();
+    const to = Number(t.dataset.i) + (e.clientX > box.left + box.width / 2 ? 1 : 0);
+    clearDropMarks();
+    edit("move", { indices: [...sel], to });
+  };
+  grid.ondragend = () => { dragKind = ""; clearDropMarks(); };
+
+  $("#rv-move").onclick = () => {
+    const pos = Number($("#rv-pos").value);
+    if (!Number.isInteger(pos) || pos < 1) { toast("Hãy gõ vị trí là một số từ 1 trở lên.", "fail"); return; }
+    edit("move", { indices: [...sel], to: moveTarget(pos) });
+  };
+  $("#rv-pos").onkeydown = (e) => { if (e.key === "Enter") $("#rv-move").click(); };
+  $("#rv-first").onclick = () => edit("move", { indices: [...sel], to: 0 });
+  $("#rv-last").onclick = () => edit("move", { indices: [...sel], to: rv.items.length });
+  $("#rv-clear").onclick = () => { sel.clear(); renderToolbar(); };
+  $("#rv-open").onclick = () => act(() => api("plan_open_clip", { name: rvName, index: [...sel][0] }));
+  $("#rv-swap").onclick = openCandidates;
+  $("#rv-shuffle").onclick = async () => {
+    if (sel.size >= 2) { edit("shuffle", { indices: [...sel] }); return; }
+    const yes = await askConfirm("Xáo lại thứ tự", "Xáo lại toàn bộ các clip sau phần mở đầu? " +
+      "Phần mở đầu giữ nguyên. Bấm Hoàn tác nếu không ưng.", "Xáo lại");
+    if (yes) edit("shuffle", { indices: [] });
+  };
+  $("#rv-undo").onclick = () => edit("undo");
+  $("#rv-render").onclick = () => startRender(false);
+  $("#rv-back").onclick = () => showView("make");
+
+  $("#cand-close").onclick = () => $("#cand").classList.remove("show");
+  $("#cand-grid").onclick = async (e) => {
+    const t = e.target.closest(".tile[data-clip]");
+    if (!t) return;
+    $("#cand").classList.remove("show");
+    await edit("replace", { index: candIndex, clip: t.dataset.clip });
+  };
+
+  const tracks = $("#rv-tracks");
+  tracks.onclick = async (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    if (b.dataset.up) edit("m_move", { i: Number(b.dataset.up), to: Number(b.dataset.up) - 1 });
+    else if (b.dataset.down) edit("m_move", { i: Number(b.dataset.down), to: Number(b.dataset.down) + 2 });
+    else if (b.dataset.drop) edit("m_remove", { i: Number(b.dataset.drop) });
+    else if (b.dataset.listen) {
+      b.disabled = true;
+      const r = await act(() => api("plan_join_preview", { name: rvName, i: Number(b.dataset.listen) }));
+      b.disabled = false;
+      if (!r) return;
+      const audio = $("#rv-audio");
+      $("#rv-player").style.display = "";
+      $("#rv-playing").textContent = `${r.from}  →  ${r.to} (bài sau vào ở giây ${secs(r.at)})`;
+      audio.src = r.url + "?t=" + Date.now();
+      audio.play().catch(() => {});
+    }
+  };
+  tracks.onchange = (e) => {
+    const input = e.target.closest("input[data-f]");
+    if (!input) return;
+    const row = input.closest("tr[data-j]");
+    edit("m_join", { i: Number(row.dataset.j), [input.dataset.f]: input.value });
+  };
+  tracks.ondragstart = (e) => {
+    const tr = e.target.closest("tr.track");
+    if (!tr || rvJobRunning || e.target.closest("input")) { e.preventDefault(); return; }
+    dragKind = "track";
+    dragTrack = Number(tr.dataset.t);
+    e.dataTransfer.effectAllowed = "move";
+    e.dataTransfer.setData("text/plain", "track");
+  };
+  tracks.ondragover = (e) => {
+    const tr = e.target.closest("tr.track");
+    if (dragKind !== "track" || !tr) return;
+    e.preventDefault();
+    clearDropMarks();
+    tr.classList.add("drop-row");
+  };
+  tracks.ondrop = (e) => {
+    const tr = e.target.closest("tr.track");
+    if (dragKind !== "track" || !tr) return;
+    e.preventDefault();
+    clearDropMarks();
+    const to = Number(tr.dataset.t);
+    if (to !== dragTrack) edit("m_move", { i: dragTrack, to: to > dragTrack ? to + 1 : to });
+  };
+  tracks.ondragend = () => { dragKind = ""; clearDropMarks(); };
+  $("#rv-add").onclick = () => edit("m_add", { pool: Number($("#rv-pool").value) });
+}
+
+// called by the page on every state poll
+function reviewOnState(jobRunning) {
+  if (jobRunning === rvJobRunning) return;
+  rvJobRunning = jobRunning;
+  if (rv) renderToolbar();
+}

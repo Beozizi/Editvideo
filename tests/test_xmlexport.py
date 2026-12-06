@@ -153,3 +153,55 @@ def test_music_shortfall_ends_at_natural_end(tmp_path):
     assert int(last.find("out").text) <= int(last.find("duration").text)
     for c in _all_clips(root):
         assert int(c.find("start").text) < int(c.find("end").text)
+
+
+def test_mixed_frame_rates_are_timed_in_the_sequence_rate(tmp_path):
+    """A 60 fps and a 24 fps clip in a 25 fps sequence: clipitems use the sequence rate,
+    out - in == end - start (no speed change); only <file> keeps the media rate."""
+    plan = _plan(n=3, fps=Fraction(25))
+    plan.items[0].src_fps = Fraction(60)
+    plan.items[1].src_fps = Fraction(24000, 1001)
+    plan.items[2].src_fps = Fraction(25)
+    _, _, root = _export(tmp_path, plan)
+    clips = root.find("sequence/media/video/track").findall("clipitem")
+    for c in clips:
+        assert c.find("rate/timebase").text == "25" and c.find("rate/ntsc").text == "FALSE"
+        assert (int(c.find("out").text) - int(c.find("in").text)
+                == int(c.find("end").text) - int(c.find("start").text))
+        assert int(c.find("out").text) <= int(c.find("duration").text)
+    assert [c.find("file/rate/timebase").text for c in clips] == ["60", "24", "25"]
+    assert clips[0].find("in").text == str(round(0.5 * 25))            # 0.5 s head, 25 fps
+    assert clips[1].find("in").text == str(round((0.5 + 0.5) * 25))    # + half a dissolve
+    assert int(clips[0].find("file/duration").text) == round(21.0 * 60)
+
+
+def test_music_is_a_linked_stereo_pair_and_follows_cuts(tmp_path):
+    plan = _plan()
+    tr = [Track(Path(r"D:\Music\a.mp3"), 70.0, -14.0, cut_head=2.0, cut_tail=8.0, xfade=6.0),
+          Track(Path(r"D:\Music\b.mp3"), 70.0, -14.0, cut_head=1.0)]
+    out = tmp_path / "m.xml"
+    export_xmeml(plan, MusicPlan(tr, 0.0, 0.0), LIB, out)
+    root = ET.parse(out).getroot()
+    audio = root.find("sequence/media/audio")
+    left, right = audio.findall("track")
+    assert [t.find("outputchannelindex").text for t in (left, right)] == ["1", "2"]
+    lc, rc = left.findall("clipitem"), right.findall("clipitem")
+    assert len(lc) == len(rc) == 2
+    assert lc[0].find("file/media/audio/channelcount").text == "2"
+    assert len(rc[0].find("file")) == 0 and rc[0].find("file").get("id") == lc[0].find("file").get("id")
+    assert [c.find("sourcetrack/trackindex").text for c in (lc[0], rc[0])] == ["1", "2"]
+    assert {ln.find("linkclipref").text for ln in lc[0].findall("link")} == \
+           {lc[0].get("id"), rc[0].get("id")}
+    for a, b in zip(lc, rc):  # both channels sit at the same place
+        assert [a.find(k).text for k in ("start", "end", "in", "out")] == \
+               [b.find(k).text for k in ("start", "end", "in", "out")]
+    # track a plays 2..62 s of its file, 6 s shared with b: the cut is at 60 - 3 = 57 s
+    assert lc[0].find("in").text == str(round(2.0 * NTSC))
+    assert lc[0].find("end").text == lc[1].find("start").text == str(round(57.0 * NTSC))
+    assert lc[1].find("in").text == str(round((1.0 + 3.0) * NTSC))
+    trans = left.find("transitionitem")
+    assert int(trans.find("end").text) - int(trans.find("start").text) == round(6.0 * NTSC)
+    # a butt join writes no transition
+    tr[0] = Track(tr[0].path, 70.0, -14.0, cut_head=2.0, cut_tail=8.0, xfade=0.0)
+    export_xmeml(plan, MusicPlan(tr, 0.0, 0.0), LIB, out)
+    assert ET.parse(out).getroot().find("sequence/media/audio/track/transitionitem") is None

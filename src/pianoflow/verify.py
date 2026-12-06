@@ -360,9 +360,16 @@ def _reference_window(plan: Plan, start_s: float, seconds: float) -> tuple[float
         if lo_f <= hi_f:
             f = int(min(max(round(want_f), lo_f), hi_f))
             # same join rule as the real render (phase-exact start for mixed-fps clips)
-            f = align_cut(f, lo_f, hi_f, round(t0 * fps), phase_step(it.src_fps, fps))
+            step = phase_step(it.src_fps, fps)
+            shown = round(t0 * fps)
+            f = align_cut(f, lo_f, hi_f, shown, step)
             late = max(0.0, f / float(fps) - (total - float(seconds)))  # prefer fitting
-            pen = abs(f - want_f) + 1e6 * late
+            # A frame-mixed clip (e.g. 23.976 in a 25 fps video) entered at a frame where
+            # the two frame grids do not coincide is blended with other weights than in the
+            # real render: the excerpt would score ~80 against a perfect output (measured).
+            # Start the excerpt on a clip that needs no mixing, or on an exact instant.
+            off_phase = (f - shown) % step != 0
+            pen = abs(f - want_f) + 1e6 * late + (1e5 if off_phase else 0.0)
             if best is None or pen < best[0]:
                 best = (pen, f, i, t0)
         t0 += length - DISSOLVE_S

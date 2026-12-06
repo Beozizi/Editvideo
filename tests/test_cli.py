@@ -72,6 +72,10 @@ def test_cli_full_flow(ff, make_clip, make_tone, tmp_path, capsys, monkeypatch):
                  "--theme", "núi tuyết", "--duration", "0:01:00", "--music", str(music),
                  "-o", str(plan1)]) == 0
     capsys.readouterr()
+    # the plan file carries the join controls and the measured-but-unused tracks
+    saved = json.loads(plan1.read_text(encoding="utf-8"))["music"]
+    assert all({"cut_head", "cut_tail", "xfade"} <= set(t) for t in saved["tracks"])
+    assert len(saved["tracks"]) + len(saved["pool"]) == 3
     assert main(["render", str(plan1), "--config", cfg]) == 0
     out_dir = tmp_path / "output" / "Video Một"
     assert (out_dir / "Video Một.mp4").is_file()

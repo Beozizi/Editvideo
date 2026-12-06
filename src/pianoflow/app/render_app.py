@@ -1,7 +1,9 @@
 """PianoFlow - Dựng video: the app editors use on a render machine.
 
-Fill in one form, press one button: fetch the clip list from the clone server, plan the
-video, render it, check it. Start with ``python -m pianoflow.app.render_app``.
+Fill in one form and press "Lập timeline": the app fetches the clip list from the clone
+server and lays out clips and music. The editor reviews that timeline (order of the clips,
+order of the tracks, every join between two tracks), then presses "Dựng video" to render
+and check it. Start with ``python -m pianoflow.app.render_app``.
 """
 from __future__ import annotations
 
@@ -18,6 +20,7 @@ from ..names import validate_video_name
 from .core import (Job, StateFile, UserError, config_path, error_text, fmt_time, home,
                    norm_path, open_in_explorer, pick_path, read_raw_config, run_app, run_cli,
                    write_config)
+from .review_api import ReviewMixin, plan_file
 
 PORT = 47821
 IDLE_EXIT_S = 120.0          # no page open and nothing running -> the app closes itself
@@ -25,7 +28,7 @@ VIDEO_LIST_MAX = 50
 _REQUIRED = ("clone_root", "shared_dir", "output_root")
 
 
-class RenderApp:
+class RenderApp(ReviewMixin):
     app_id = "pianoflow-render"
     page = "render.html"
 
@@ -37,6 +40,7 @@ class RenderApp:
         self.last_name = ""
         self._topics: tuple[float, list[dict]] = (-1.0, [])
         self._videos: tuple[float, list[dict]] = (0.0, [])
+        self._review_init()
 
     # ---------------------------------------------------------------- settings
 
@@ -112,6 +116,11 @@ class RenderApp:
             dirs = [d for d in output_root.iterdir() if d.is_dir() and not d.name.startswith("_")]
         except OSError:
             dirs = []
+        try:
+            plans = {p.stem: p for p in (output_root / "_kehoach").glob("*.json")}
+        except OSError:
+            plans = {}
+        seen = set()
         for d in dirs:
             mp4, report = d / f"{d.name}.mp4", d / f"{d.name}_baocao.txt"
             status = ""
@@ -129,9 +138,20 @@ class RenderApp:
                 size = mp4.stat().st_size if mp4.is_file() else 0
             except OSError:
                 when, size = 0.0, 0
+            seen.add(d.name)
             rows.append({"name": d.name, "status": status, "when": when,
                          "when_text": fmt_time(when), "size_gb": round(size / 1e9, 1),
-                         "has_report": report.is_file()})
+                         "has_report": report.is_file(), "has_plan": d.name in plans})
+        for name, p in plans.items():  # timelines waiting for review, nothing rendered yet
+            if name in seen:
+                continue
+            try:
+                when = p.stat().st_mtime
+            except OSError:
+                continue
+            rows.append({"name": name, "status": "draft", "when": when,
+                         "when_text": fmt_time(when), "size_gb": 0, "has_report": False,
+                         "has_plan": True})
         rows.sort(key=lambda r: r["when"], reverse=True)
         self._videos = (time.time(), rows[:VIDEO_LIST_MAX])
         return self._videos[1]
@@ -172,6 +192,10 @@ class RenderApp:
             return {"changed": self._sync()}
         if action == "start":
             return self._start(data)
+        handled = self.review_post(action, data)
+        if handled is not None:
+            self._videos = (0.0, [])
+            return handled
         if action == "open":
             return self._open(data)
         raise UserError(f"Không có thao tác: {action}")
@@ -213,16 +237,19 @@ class RenderApp:
         form = {"name": name, "theme": str(data.get("theme", "")).strip(), "duration": duration,
                 "music": music, "lut": lut, "topics": topics}
         self.memory.set("form", form)
-        if not self.job.begin(f"Dựng video “{name}”"):
-            raise UserError("Đang có một video được dựng. Hãy chờ xong hoặc bấm Dừng.")
+        # a timeline of this name may already carry the editor's changes: ask before redoing it
+        if plan_file(load_settings(config_path()), name).is_file() and not data.get("replan"):
+            return {"exists": True}
+        if not self.job.begin(f"Lập timeline “{name}”"):
+            raise UserError("Đang có một việc chạy. Hãy chờ xong hoặc bấm Dừng.")
         self.last_name = name
-        threading.Thread(target=self._run, args=(form, bool(data.get("allow_short"))),
-                         daemon=True).start()
+        self._undo.pop(name, None)
+        threading.Thread(target=self._run, args=(form,), daemon=True).start()
         return {}
 
-    def _run(self, form: dict, allow_short: bool) -> None:
+    def _run(self, form: dict) -> None:
+        """Fetch the clip list and lay out the timeline; the editor then reviews it."""
         job, cfg = self.job, config_path()
-        stopped = "Đã dừng. Bấm “Dựng video” lần nữa để làm tiếp từ chỗ đã xong."
         try:
             settings = load_settings(cfg)
             job.set_stage("Đang lấy danh sách clip từ máy chủ ...")
@@ -233,40 +260,23 @@ class RenderApp:
                     job.finish("fail", str(e))
                     return
                 job.log(f"Cảnh báo: {e} Tạm dùng danh sách clip đã lưu trên máy này.")
-            plan_path = Path(settings.output_root) / "_kehoach" / f"{form['name']}.json"
+            plan_path = plan_file(settings, form["name"])
             args = ["plan", "--name", form["name"], "--topics", ",".join(form["topics"]),
                     "--theme", form["theme"], "--duration", form["duration"],
                     "--music", form["music"], "-o", str(plan_path)]
             if form["lut"]:
                 args += ["--lut", form["lut"]]
-            job.set_stage("Đang lập kế hoạch video ...")
+            job.set_stage("Đang xếp clip và đo nhạc ...")
             rc, lines = run_cli(job, args, cfg)
-            if rc == -1:
-                job.finish("cancelled", stopped)
-                return
-            short = False
-            if rc == 2:
-                warns = [ln.strip() for ln in lines if ln.strip().startswith("CẢNH BÁO")]
-                if any("nhạc thiếu" in w for w in warns):
-                    job.finish("fail", "\n".join(warns))
-                    return
-                if not allow_short:
-                    job.finish("confirm", "\n".join(warns))
-                    return
-                short = True
-            elif rc != 0:
-                job.finish("fail", error_text(lines, "Không lập được kế hoạch video."))
-                return
-            job.set_stage("Đang chuẩn bị dựng ...")
-            rc, lines = run_cli(job, ["render", str(plan_path)]
-                                + (["--allow-short"] if short else []), cfg)
             self._videos = (0.0, [])
-            if rc == 0:
-                job.finish("ok", "Video đã dựng xong và ĐẠT kiểm tra.")
-            elif rc == -1:
-                job.finish("cancelled", stopped)
+            if rc == -1:
+                job.finish("cancelled", "Đã dừng. Bấm “Lập timeline” để làm lại.")
+            elif rc in (0, 2):  # 2: footage or music is short; the review screen shows it
+                warns = [ln.strip() for ln in lines if ln.strip().startswith("CẢNH BÁO")]
+                done = "Đã lập timeline. Hãy duyệt thứ tự clip và nhạc rồi bấm Dựng video."
+                job.finish("review", "\n".join([done, *warns]))
             else:
-                job.finish("fail", error_text(lines, "Dựng video không thành công."))
+                job.finish("fail", error_text(lines, "Không lập được timeline."))
         except Exception as e:  # noqa: BLE001 - the page must always get a result
             job.finish("fail", f"Lỗi không mong muốn: {type(e).__name__}: {e}")
 

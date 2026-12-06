@@ -15,7 +15,18 @@ clipitem / transitionitem; this is also what Premiere writes on export):
     sides of clipitems are trimmed by D/2 (in += D/2, out -= D/2): the dissolve then
     reveals exactly the D/2 handles the render blends. First clip's in and last clip's
     out are unchanged. The last clipitem's end == round(total_s * fps).
+  * Every clipitem is timed in the SEQUENCE frame rate (its <rate>, <in>, <out> and
+    <duration>), whatever the frame rate of its media; only <file> carries the media's own
+    rate. out - in always equals end - start, so no clip reads as a speed change.
+  * Music: one stereo clip per track, written the way Premiere does it, as a linked pair
+    of clipitems on two audio tracks (left / right). Each join has its own crossfade
+    length; the cuts at both ends of a track become the clip's in / out.
+
 The import into Premiere itself is a manual check (no Premiere available in CI).
+First real import (2026-12-06, 25 fps sequence, clips of 24/25/30/60 fps): pictures linked,
+but the timeline came out longer than the plan and the music did not appear. That export
+timed clipitems in each media's own frame rate and wrote the music as one bare audio
+track without channel information; both are changed above and need a new manual import.
 """
 from __future__ import annotations
 
@@ -24,11 +35,13 @@ from fractions import Fraction
 from pathlib import Path, PureWindowsPath
 from urllib.parse import quote
 
+from . import music as music_mod
 from .music import MusicPlan
 from .planner import Plan
-from .spec import DISSOLVE_S, MUSIC_XFADE_S, OUT_HEIGHT, OUT_WIDTH, TRIM_TAIL_S
+from .spec import DISSOLVE_S, OUT_HEIGHT, OUT_WIDTH, TRIM_TAIL_S
 
 _AUDIO_RATE = 48000
+_MIN_XFADE_S = 0.05
 
 
 def _q(seg: str) -> str:
@@ -85,58 +98,65 @@ def _transition(cut: int, dur_s: float, fps: Fraction, audio: bool) -> ET.Elemen
     return ti
 
 
-def _layout(lengths: list[float], overlap: float, end_s: float, fps: Fraction):
+def _layout(lengths: list[float], overlaps: list[float], end_s: float, fps: Fraction):
     """Per item (start_f, end_f, lead_s, tail_s): butted cuts at overlap midpoints.
 
-    The last item ends at end_s (programme end, or its natural end if shorter).
-    Raises ValueError if any item would have start >= end (callers drop such items first).
+    overlaps[k] is the overlap between item k and item k + 1. The last item ends at end_s
+    (programme end, or its natural end if shorter). Raises ValueError if any item would
+    have start >= end (callers drop such items first).
     """
     starts, acc = [], 0.0
-    for ln in lengths:
+    for k, ln in enumerate(lengths):
         starts.append(acc)
-        acc += ln - overlap
+        if k < len(overlaps):
+            acc += ln - overlaps[k]
     n = len(lengths)
     out = []
     for k in range(n):
         first, last = k == 0, k == n - 1
-        s = 0 if first else _frames(starts[k] + overlap / 2, fps)
-        e = _frames(end_s, fps) if last else _frames(starts[k + 1] + overlap / 2, fps)
+        lead = 0.0 if first else overlaps[k - 1] / 2
+        tail = 0.0 if last else overlaps[k] / 2
+        s = 0 if first else _frames(starts[k] + lead, fps)
+        e = _frames(end_s, fps) if last else _frames(starts[k + 1] + tail, fps)
         if s >= e:
             raise ValueError(f"zero/negative-length clipitem {k}: start={s} end={e}")
-        out.append((s, e, 0.0 if first else overlap / 2, 0.0 if last else overlap / 2))
+        out.append((s, e, lead, tail))
     return out
 
 
 def _fill_track(track: ET.Element, clips: list[ET.Element], cuts: list[int],
-                dur_s: float, fps: Fraction, audio: bool) -> None:
+                durs: list[float], fps: Fraction, audio: bool) -> None:
+    """durs[k]: length of the transition into clip k (0 = a plain cut)."""
     for k, ci in enumerate(clips):
-        if k:
-            track.append(_transition(cuts[k], dur_s, fps, audio))
+        if k and durs[k] >= _MIN_XFADE_S and _frames(durs[k], fps) >= 2:
+            track.append(_transition(cuts[k], durs[k], fps, audio))
         track.append(ci)
+    _t(track, "enabled", "TRUE")
+    _t(track, "locked", "FALSE")
 
 
 def _video_track(parent: ET.Element, plan: Plan, library_root: Path) -> None:
     fps = plan.fps
     track = ET.SubElement(parent, "track")
-    lay = _layout([it.src_out - it.src_in for it in plan.items], DISSOLVE_S, plan.total_s, fps)
+    n = len(plan.items)
+    lay = _layout([it.src_out - it.src_in for it in plan.items], [DISSOLVE_S] * (n - 1),
+                  plan.total_s, fps)
     seen: dict[str, str] = {}
     clips: list[ET.Element] = []
-    for k, (it, (s, e, lead, tail)) in enumerate(zip(plan.items, lay)):
+    for k, (it, (s, e, lead, _tail)) in enumerate(zip(plan.items, lay)):
         sf = it.src_fps
         rel = Path(it.rel_path.replace("\\", "/"))
-        full = round(it.src_out * sf) + round(TRIM_TAIL_S * sf)
+        media_s = it.src_out + TRIM_TAIL_S  # the source file is at least this long
         ci = ET.Element("clipitem", id=f"clipitem-v{k + 1}")
         _t(ci, "name", rel.name)
         _t(ci, "enabled", "TRUE")
-        _t(ci, "duration", full)
-        _rate_el(ci, sf)
+        _t(ci, "duration", _frames(media_s, fps))
+        _rate_el(ci, fps)
         _t(ci, "start", s)
         _t(ci, "end", e)
-        in_f = round((it.src_in + lead) * sf)
-        # same rate: source length must equal timeline length (else FCP7 reads a speed change)
-        out_f = in_f + (e - s) if sf == fps else round((it.src_out - tail) * sf)
+        in_f = _frames(it.src_in + lead, fps)
         _t(ci, "in", in_f)
-        _t(ci, "out", out_f)
+        _t(ci, "out", in_f + (e - s))
         fid = seen.get(it.rel_path)
         if fid:
             ET.SubElement(ci, "file", id=fid)
@@ -146,55 +166,83 @@ def _video_track(parent: ET.Element, plan: Plan, library_root: Path) -> None:
             _t(f, "name", rel.name)
             _t(f, "pathurl", pathurl_for(library_root / rel))
             _rate_el(f, sf)
-            _t(f, "duration", full)
+            _t(f, "duration", _frames(media_s, sf))
             sc = ET.SubElement(ET.SubElement(ET.SubElement(f, "media"), "video"),
                                "samplecharacteristics")
+            _rate_el(sc, sf)
             _t(sc, "width", OUT_WIDTH)
             _t(sc, "height", OUT_HEIGHT)
         clips.append(ci)
-    _fill_track(track, clips, [x[0] for x in lay], DISSOLVE_S, fps, audio=False)
+    _fill_track(track, clips, [x[0] for x in lay], [DISSOLVE_S] * n, fps, audio=False)
 
 
-def _audio_track(parent: ET.Element, plan: Plan, music: MusicPlan) -> None:
-    fps = plan.fps
-    track = ET.SubElement(parent, "track")
-    keep, acc = [], 0.0  # drop tracks that would start after the programme ends
-    for t in music.tracks:
-        if keep and acc + MUSIC_XFADE_S / 2 >= plan.total_s:
+def _music_layout(plan: Plan, music: MusicPlan):
+    """Tracks that are heard, their layout and the crossfade into each."""
+    tracks = music.tracks
+    starts = music_mod.track_starts(tracks)
+    keep = [t for t, st in zip(tracks, starts) if st < plan.total_s - 1e-6][: len(tracks)]
+    if not keep:
+        keep = tracks[:1]
+    while len(keep) > 1:  # a last track that would only start inside its own crossfade
+        x = music_mod.join_xfade(keep[-2], keep[-1])
+        if music_mod.track_starts(keep)[-1] + x / 2 < plan.total_s - 1e-6:
             break
-        keep.append(t)
-        acc += t.duration - MUSIC_XFADE_S
-    natural_end = sum(t.duration - MUSIC_XFADE_S for t in keep[:-1]) + keep[-1].duration
-    lay = _layout([t.duration for t in keep], MUSIC_XFADE_S,
-                  min(plan.total_s, natural_end), fps)  # shortfall: music ends early
-    clips: list[ET.Element] = []
-    for k, (t, (s, e, lead, tail)) in enumerate(zip(keep, lay)):
-        full = _frames(t.duration, fps)
-        in_f = _frames(lead, fps)
-        ci = ET.Element("clipitem", id=f"clipitem-a{k + 1}")
-        _t(ci, "name", t.path.name)
-        _t(ci, "enabled", "TRUE")
-        _t(ci, "duration", full)
-        _rate_el(ci, fps)
-        _t(ci, "start", s)
-        _t(ci, "end", e)
-        _t(ci, "in", in_f)
-        # file rate == sequence rate: no speed change; never past the media end
-        _t(ci, "out", min(full, in_f + (e - s)))
-        f = ET.SubElement(ci, "file", id=f"file-a{k + 1}")
-        _t(f, "name", t.path.name)
-        _t(f, "pathurl", pathurl_for(t.path))
-        _rate_el(f, fps)
-        _t(f, "duration", full)
-        sc = ET.SubElement(ET.SubElement(ET.SubElement(f, "media"), "audio"),
-                           "samplecharacteristics")
-        _t(sc, "depth", 16)
-        _t(sc, "samplerate", _AUDIO_RATE)
-        st = ET.SubElement(ci, "sourcetrack")
-        _t(st, "mediatype", "audio")
-        _t(st, "trackindex", 1)
-        clips.append(ci)
-    _fill_track(track, clips, [x[0] for x in lay], MUSIC_XFADE_S, fps, audio=True)
+        keep = keep[:-1]
+    overlaps = [music_mod.join_xfade(a, b) for a, b in zip(keep, keep[1:])]
+    end = min(plan.total_s, music_mod.bed_length(keep))  # shortfall: music ends early
+    lay = _layout([music_mod.effective(t) for t in keep], overlaps, end, plan.fps)
+    return keep, lay, [0.0, *overlaps]
+
+
+def _audio_tracks(parent: ET.Element, plan: Plan, music: MusicPlan) -> None:
+    fps = plan.fps
+    keep, lay, durs = _music_layout(plan, music)
+    for ch in (1, 2):  # a stereo clip is a linked pair of clipitems on two tracks
+        track = ET.SubElement(parent, "track", {
+            "currentExplodedTrackIndex": str(ch - 1), "totalExplodedTrackCount": "2",
+            "premiereTrackType": "Stereo"})
+        clips: list[ET.Element] = []
+        for k, (t, (s, e, lead, _tail)) in enumerate(zip(keep, lay)):
+            full = _frames(t.duration, fps)
+            in_f = _frames(t.cut_head + lead, fps)
+            ci = ET.Element("clipitem", {"id": f"clipitem-a{k + 1}-{ch}",
+                                         "premiereChannelType": "stereo"})
+            _t(ci, "name", t.path.name)
+            _t(ci, "enabled", "TRUE")
+            _t(ci, "duration", full)
+            _rate_el(ci, fps)
+            _t(ci, "start", s)
+            _t(ci, "end", e)
+            _t(ci, "in", in_f)
+            # file rate == sequence rate: no speed change; never past the media end
+            _t(ci, "out", min(full, in_f + (e - s)))
+            fid = f"file-a{k + 1}"
+            if ch == 2:
+                ET.SubElement(ci, "file", id=fid)
+            else:
+                f = ET.SubElement(ci, "file", id=fid)
+                _t(f, "name", t.path.name)
+                _t(f, "pathurl", pathurl_for(t.path))
+                _rate_el(f, fps)
+                _t(f, "duration", full)
+                au = ET.SubElement(ET.SubElement(f, "media"), "audio")
+                sc = ET.SubElement(au, "samplecharacteristics")
+                _t(sc, "depth", 16)
+                _t(sc, "samplerate", _AUDIO_RATE)
+                _t(au, "channelcount", 2)
+            st = ET.SubElement(ci, "sourcetrack")
+            _t(st, "mediatype", "audio")
+            _t(st, "trackindex", ch)
+            for other in (1, 2):
+                ln = ET.SubElement(ci, "link")
+                _t(ln, "linkclipref", f"clipitem-a{k + 1}-{other}")
+                _t(ln, "mediatype", "audio")
+                _t(ln, "trackindex", other)
+                _t(ln, "clipindex", k + 1)
+                _t(ln, "groupindex", 1)
+            clips.append(ci)
+        _fill_track(track, clips, [x[0] for x in lay], durs, fps, audio=True)
+        _t(track, "outputchannelindex", ch)
 
 
 def export_xmeml(plan: Plan, music: MusicPlan, library_root: Path, out: Path) -> None:
@@ -216,11 +264,12 @@ def export_xmeml(plan: Plan, music: MusicPlan, library_root: Path, out: Path) ->
     if plan.items:
         _video_track(video, plan, library_root)
     audio = ET.SubElement(media, "audio")
+    _t(audio, "numOutputChannels", 2)
     sc = ET.SubElement(ET.SubElement(audio, "format"), "samplecharacteristics")
     _t(sc, "depth", 16)
     _t(sc, "samplerate", _AUDIO_RATE)
     if music.tracks:
-        _audio_track(audio, plan, music)
+        _audio_tracks(audio, plan, music)
     ET.indent(root)
     body = ET.tostring(root, encoding="unicode")
     out = Path(out)

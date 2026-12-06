@@ -303,3 +303,134 @@ def test_new_install_replaces_an_idle_old_instance(served, tmp_path, monkeypatch
     assert core._same_install(info) is False
     assert core._ask_to_quit(port, "fake", wait_s=10) is True
     assert ("quit", {}) in app.calls and core.running_instance(port, "fake") is None
+
+
+# ------------------------------------------------------------------ review screen
+
+def _review_setup(app, tmp_path, n=8):
+    """A render app with a published catalog of n clips and a saved timeline 'V1'."""
+    from datetime import timezone
+    from pathlib import Path
+
+    from pianoflow import music, review
+    from pianoflow.config import Weights
+    from pianoflow.planner import PlanRequest, build_plan
+
+    server = tmp_path / "server"
+    cat = Catalog(server / "cache" / "pianoflow.db")
+    recs = []
+    for i in range(n):
+        rel = f"Alps/c{i}.mov"
+        recs.append(ClipRecord(clip_id=f"id{i}", rel_path=rel, topic="Alps", size=1, mtime=1.0,
+                               duration=20.0, fps=Fraction(25), width=3840, height=2160,
+                               transfer=None, primaries=None, keywords=[f"k{i}"],
+                               tech_score=90.0 - i, clone_rel=rel + ".mp4"))
+        cat.upsert(recs[-1])
+    publish_catalog(server / "cache" / "pianoflow.db", server / "shared")
+    cat.close()
+    out = tmp_path / "out"
+    app.post("settings", {"server_dir": str(server), "output_root": str(out)})
+    req = PlanRequest(name="V1", topics=["Alps"], theme_text="", duration_s=90.0)
+    plan = build_plan(req, recs[:6], {}, {}, Weights(),
+                      datetime(2026, 12, 6, tzinfo=timezone.utc))
+    tracks = [music.Track(Path(f"t{i}.mp3"), 60.0, -20.0) for i in range(3)]
+    mp = music.recount(music.MusicPlan(tracks[:2], 0.0, 0.0, tracks[2:]), review.music_need(plan))
+    (out / "_kehoach").mkdir(parents=True)
+    app._write_plan(out / "_kehoach" / "V1.json", plan, mp)
+    return out, plan
+
+
+def test_review_view_edit_undo_and_persistence(render_app, tmp_path):
+    app, _home = render_app
+    out, plan = _review_setup(app, tmp_path)
+    view = app.post("plan_view", {"name": "V1"})["view"]
+    order = [it["id"] for it in view["items"]]
+    assert order == [it.clip_id for it in plan.items] and view["can_undo"] is False
+    assert view["music"]["short_s"] == 0 and [p["name"] for p in view["music"]["pool"]] == ["t2.mp3"]
+
+    r = app.post("plan_edit", {"name": "V1", "op": "move", "indices": [4, 2], "to": 0})
+    moved = [it["id"] for it in r["view"]["items"]]
+    assert moved[:2] == [order[2], order[4]] and r["selected"] == [0, 1]
+    assert r["view"]["can_undo"] is True
+    # saved at once: a fresh app instance sees the same order
+    again = RenderApp().post("plan_view", {"name": "V1"})["view"]
+    assert [it["id"] for it in again["items"]] == moved
+
+    r = app.post("plan_edit", {"name": "V1", "op": "m_join", "i": 0, "cut_tail": 2.5, "xfade": 0})
+    t0 = r["view"]["music"]["tracks"][0]
+    assert t0["cut_tail"] == 2.5 and t0["xfade_used"] == 0 and t0["played"] == 57.5
+    r = app.post("plan_edit", {"name": "V1", "op": "m_add", "pool": 0})
+    assert [t["name"] for t in r["view"]["music"]["tracks"]] == ["t0.mp3", "t1.mp3", "t2.mp3"]
+    assert r["view"]["music"]["tracks"][2]["needed"] is False
+
+    for _ in range(3):
+        r = app.post("plan_edit", {"name": "V1", "op": "undo"})
+    assert [it["id"] for it in r["view"]["items"]] == order and r["view"]["can_undo"] is False
+    with pytest.raises(UserError, match="Không còn thao tác"):
+        app.post("plan_edit", {"name": "V1", "op": "undo"})
+    with pytest.raises(UserError, match="Vị trí"):
+        app.post("plan_edit", {"name": "V1", "op": "move", "indices": [0], "to": 99})
+    with pytest.raises(UserError, match="Chưa có timeline"):
+        app.post("plan_view", {"name": "Không có"})
+
+
+def test_review_replace_uses_only_unused_clips(render_app, tmp_path):
+    app, _home = render_app
+    _out, plan = _review_setup(app, tmp_path)
+    cands = app.post("plan_candidates", {"name": "V1", "index": 1})
+    have = {it.clip_id for it in plan.items}
+    assert cands["total"] == 8 - len(have) and all(c["id"] not in have for c in cands["clips"])
+    pick = cands["clips"][0]["id"]
+    r = app.post("plan_edit", {"name": "V1", "op": "replace", "index": 1, "clip": pick})
+    assert r["view"]["items"][1]["id"] == pick and r["selected"] == [1]
+    with pytest.raises(UserError, match="không dùng được"):
+        app.post("plan_edit", {"name": "V1", "op": "replace", "index": 0, "clip": pick})
+
+
+def test_review_marks_history_and_lists_drafts(render_app, tmp_path):
+    from pianoflow.shared import SharedStore
+    app, _home = render_app
+    out, plan = _review_setup(app, tmp_path)
+    ids = [it.clip_id for it in plan.items]
+    SharedStore(tmp_path / "server" / "shared", "may-khac").add_usage("Video cũ", ids[:2] + ["zz"])
+    SharedStore(tmp_path / "server" / "shared", "may-khac").add_usage("V1", ids)  # itself: ignored
+    view = app.post("plan_view", {"name": "V1"})["view"]
+    assert view["repeats"] == 1 and view["items"][0]["repeat"] == "Video cũ"
+    assert view["items"][1]["used"] == ["Video cũ"] and view["items"][2]["used"] == []
+    rows = {v["name"]: v for v in app.state()["videos"]}
+    assert rows["V1"]["status"] == "draft" and rows["V1"]["has_plan"] is True
+
+
+def test_review_render_needs_enough_music_and_confirms_overwrite(render_app, tmp_path):
+    app, _home = render_app
+    out, _plan = _review_setup(app, tmp_path)
+    app.post("plan_edit", {"name": "V1", "op": "m_remove", "i": 1})
+    with pytest.raises(UserError, match="Nhạc còn thiếu"):
+        app.post("plan_render", {"name": "V1"})
+    app.post("plan_edit", {"name": "V1", "op": "undo"})
+    (out / "V1").mkdir()
+    (out / "V1" / "V1.mp4").write_bytes(b"x")
+    (out / "V1" / "V1_baocao.txt").write_text("KẾT QUẢ: ĐẠT\n", encoding="utf-8")
+    assert app.post("plan_render", {"name": "V1"}) == {"exists": True}
+    assert app.job.snapshot()["running"] is False
+
+
+def test_start_asks_before_replacing_an_existing_timeline(render_app, tmp_path):
+    app, _home = render_app
+    _review_setup(app, tmp_path)
+    music_dir = tmp_path / "music"
+    music_dir.mkdir()
+    form = {"name": "V1", "topics": ["Alps"], "duration": "0:01:30", "music": str(music_dir)}
+    assert app.post("start", form) == {"exists": True}
+    assert app.job.snapshot()["running"] is False
+
+
+def test_extra_get_routes(render_app, tmp_path):
+    app, home = render_app
+    _review_setup(app, tmp_path)
+    assert app.get("/thumb/../x.jpg") is None and app.get("/nothing") is None
+    assert app.get("/thumb/khong-co.jpg") is None          # unknown clip: no file, no crash
+    (home / "cache" / "thumbs").mkdir(parents=True)
+    (home / "cache" / "thumbs" / "id0.jpg").write_bytes(b"jpg")
+    assert app.get("/thumb/id0.jpg") == (b"jpg", "image/jpeg", "max-age=86400")
+    assert app.get("/media/join/0123456789abcdef.m4a") is None

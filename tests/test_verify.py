@@ -356,3 +356,18 @@ def test_verify_output_logs_black_and_vmaf_stages(tmp_path, monkeypatch):
     assert rep.ok
     assert logs == ["Đang dò đoạn đen ...", "Đang đo VMAF ..."]
     assert set(timings) == {"Dò đoạn đen", "VMAF"}
+
+
+def test_vmaf_reference_window_avoids_off_phase_start_in_frame_mixed_clip():
+    """25 fps video: the clip under the wanted start is 23.976 fps (frame-mixed), so the
+    excerpt starts on the nearest clip that needs no mixing instead."""
+    from pianoflow.verify import _reference_window
+    film = Fraction(24000, 1001)
+    items = [_item(0, "a.mov", 30.0, fps=Fraction(25)), _item(1, "b.mov", 30.0, fps=film),
+             _item(2, "c.mov", 30.0, fps=Fraction(25)), _item(3, "d.mov", 30.0, fps=Fraction(25))]
+    plan = _plan(items, fps=Fraction(25))
+    start, idx, _cut = _reference_window(plan, 40.0, 10.0)   # 40 s lies inside item 1
+    assert idx in (0, 2) and idx != 1
+    same = [_item(i, f"{i}.mov", 30.0, fps=Fraction(25)) for i in range(4)]
+    start, idx, _cut = _reference_window(_plan(same, fps=Fraction(25)), 40.0, 10.0)
+    assert idx == 1 and abs(start - 40.0) < 0.05             # unchanged when nothing is mixed

@@ -316,11 +316,12 @@ class _Handler(BaseHTTPRequestHandler):
     def log_message(self, *_args) -> None:
         pass
 
-    def _send(self, code: int, body: bytes, ctype: str) -> None:
+    def _send(self, code: int, body: bytes, ctype: str, cache: str = "no-store") -> None:
         self.send_response(code)
-        self.send_header("Content-Type", ctype + "; charset=utf-8")
+        text = ctype.startswith("text/") or ctype == "application/json"
+        self.send_header("Content-Type", ctype + "; charset=utf-8" if text else ctype)
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
+        self.send_header("Cache-Control", cache)
         self.end_headers()
         self.wfile.write(body)
 
@@ -347,7 +348,12 @@ class _Handler(BaseHTTPRequestHandler):
         elif path.startswith("/static/"):
             self._static(path[len("/static/"):])
         else:
-            self._send(404, b"not found", "text/plain")
+            extra = getattr(app, "get", None)  # app-specific files (thumbnails, previews)
+            found = extra(path) if extra else None
+            if found is None:
+                self._send(404, b"not found", "text/plain")
+            else:
+                self._send(200, found[0], found[1], cache=found[2])
 
     def _static(self, name: str) -> None:
         f = STATIC_DIR / name
