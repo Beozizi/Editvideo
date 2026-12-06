@@ -222,7 +222,7 @@ class RenderApp(ReviewMixin):
             raise UserError(str(e)) from e
         topics = [str(t) for t in data.get("topics", []) if str(t).strip()]
         if not topics:
-            raise UserError("Chưa chọn chủ đề nào.")
+            raise UserError("Chưa chọn thư mục footage nào.")
         duration = str(data.get("duration", "")).strip() or "3:00:00"
         try:
             parse_duration(duration)

@@ -1,5 +1,6 @@
 import os
 import shutil
+from pathlib import Path
 from fractions import Fraction
 
 from pianoflow.catalog import (Catalog, ClipRecord, clip_id_for, iter_library,
@@ -105,3 +106,35 @@ def test_scan_single_topic_folder_and_changed_library(ff, make_clip, tmp_path):
     (root / "castle.mp4").rename(tmp_path / "moved.mp4")
     stats = scan_library(ff, root, cat, [].append)
     assert stats.removed == 0 and len(cat.all()) == 2
+
+
+def test_scan_only_chosen_folders_and_drop_folders_that_left_the_library(ff, make_clip, tmp_path):
+    import shutil
+
+    from pianoflow.catalog import list_folders, scan_library
+    top = tmp_path / "4K Piano"
+    for rel in ("Iceland/a.mp4", "Iceland/Hallgrimskirkja/b.mp4", "Germany/c.mp4"):
+        (top / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(make_clip(Path(rel).stem, 1), top / rel)
+    assert list_folders(top) == (["Germany", "Iceland"], False)
+    cat = Catalog(tmp_path / "pf.db")
+    logs = []
+    st = scan_library(ff, top, cat, logs.append, only={"Iceland"})
+    assert st.added == 2 and {r.topic for r in cat.all()} == {"Iceland"}      # sub-folder too
+    assert sorted(r.rel_path for r in cat.all()) == ["Iceland/Hallgrimskirkja/b.mp4", "Iceland/a.mp4"]
+    st = scan_library(ff, top, cat, logs.append, only={"Germany"})
+    assert st.added == 1 and st.removed == 0 and st.orphaned == 0
+    assert cat.topic_counts() == {"Iceland": (2, 0), "Germany": (1, 0)}       # Iceland untouched
+
+    # The same files scanned again with the Iceland folder itself as the library: the rows
+    # of the earlier path are duplicates and go, also when they already have a clone; the
+    # Germany clip (not part of this folder, cloned) stays usable.
+    from dataclasses import replace
+    for r in cat.all():
+        cat.upsert(replace(r, clone_rel=r.rel_path + ".mp4"))
+    st = scan_library(ff, top / "Iceland", cat, logs.append)
+    assert st.added == 2 and st.orphaned == 2
+    assert sorted((r.rel_path, r.topic) for r in cat.all()) == [
+        ("Germany/c.mp4", "Germany"), ("Hallgrimskirkja/b.mp4", "Hallgrimskirkja"),
+        ("a.mp4", "Iceland")]
+    cat.close()

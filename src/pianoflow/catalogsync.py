@@ -28,6 +28,26 @@ def published_path(shared_dir: Path) -> Path:
     return Path(shared_dir) / PUBLISH_SUBDIR / PUBLISH_NAME
 
 
+LIBRARY_NOTE = "thu-vien.txt"
+
+
+def write_library_root(shared_dir: Path, library_root: Path) -> None:
+    """Clone server: tell the render machines which folder the clip paths are relative to."""
+    d = Path(shared_dir) / PUBLISH_SUBDIR
+    d.mkdir(parents=True, exist_ok=True)
+    (d / LIBRARY_NOTE).write_text(str(library_root), encoding="utf-8")
+
+
+def source_root(shared_dir: Path, fallback: Path) -> Path:
+    """Folder of the original clips as the clone server last published it; the render
+    machine's own setting when the server has not said (older server version)."""
+    try:
+        text = (Path(shared_dir) / PUBLISH_SUBDIR / LIBRARY_NOTE).read_text(encoding="utf-8").strip()
+    except OSError:
+        return Path(fallback)
+    return Path(text) if text else Path(fallback)
+
+
 def _replace(src: Path, dst: Path) -> None:
     """os.replace with retries: another machine may hold dst open for a moment."""
     for attempt in range(_REPLACE_TRIES):

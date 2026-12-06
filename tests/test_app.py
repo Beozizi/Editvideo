@@ -206,7 +206,7 @@ def test_render_app_start_validates_the_form(render_app, tmp_path):
     music.mkdir()
     good = {"name": "Thử 01", "topics": ["Alps"], "duration": "0:10:00", "music": str(music)}
     for patch, expect in [({"name": ""}, "Tên video"), ({"name": "a/b"}, "Tên video"),
-                          ({"topics": []}, "Chưa chọn chủ đề"),
+                          ({"topics": []}, "Chưa chọn thư mục footage"),
                           ({"duration": "abc"}, "Thời lượng không hợp lệ"),
                           ({"music": str(tmp_path / "nope")}, "thư mục nhạc"),
                           ({"lut": str(tmp_path / "x.cube")}, "Không tìm thấy file LUT")]:
@@ -280,6 +280,8 @@ def test_server_app_nightly_tick_runs_once_per_night(server_app, tmp_path, monke
     night, day = datetime(2026, 12, 6, 23, 0), datetime(2026, 12, 6, 15, 0)
     assert app.tick(night) is False                      # switch is off
     app.post("auto", {"enabled": True})
+    assert app.tick(night) is False and started == []    # no folder ticked: nothing to do
+    app.post("folders", {"names": ["Alps"]})
     assert app.tick(day) is False                        # outside the night window
     assert app.tick(night) is True and started == [{"night_only": True}]
     assert app.tick(datetime(2026, 12, 7, 2, 0)) is False    # same night: no second run
@@ -468,3 +470,30 @@ def test_review_export_xml_then_import_from_premiere(render_app, tmp_path, monke
         app.post("plan_import", {"name": "V1", "path": str(tmp_path / "bad.xml")})
     with pytest.raises(UserError, match="Chưa chọn file XML"):
         app.post("plan_import", {"name": "V1", "path": str(tmp_path / "nope.xml")})
+
+
+def test_server_app_lists_folders_and_runs_only_the_ticked_ones(server_app, tmp_path, monkeypatch):
+    from pianoflow.app import server_app as mod
+    app, _home = server_app
+    lib = tmp_path / "Iceland"
+    for rel in ("Hallgrimskirkja/a.mp4", "Waterfalls/b.mov", "loose.mp4"):
+        (lib / rel).parent.mkdir(parents=True, exist_ok=True)
+        (lib / rel).write_bytes(b"x")
+    app.post("settings", {"library_root": str(lib), "data_dir": str(tmp_path / "data")})
+    rows = app.state()["folders"]
+    assert [(r["name"], r["loose"], r["selected"]) for r in rows] == [
+        ("Iceland", True, False), ("Hallgrimskirkja", False, False), ("Waterfalls", False, False)]
+    with pytest.raises(UserError, match="Chưa chọn thư mục nào"):
+        app.post("start", {})
+    app.post("folders", {"names": ["Iceland", "Waterfalls"]})
+    assert [r["selected"] for r in app.state()["folders"]] == [True, False, True]
+    calls = []
+    monkeypatch.setattr(mod, "run_cli", lambda job, args, cfg: (calls.append(args), (0, []))[1])
+    app.post("start", {})
+    for _ in range(100):
+        if not app.job.snapshot()["running"]:
+            break
+        threading.Event().wait(0.05)
+    assert calls[0] == ["scan", "--only", "Iceland", "--only", "Waterfalls"]
+    assert calls[1] == ["clone", "--only", "Iceland", "--only", "Waterfalls"]
+    assert [c[0] for c in calls[2:]] == ["score", "publish"]

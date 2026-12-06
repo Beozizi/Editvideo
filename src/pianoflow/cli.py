@@ -20,7 +20,8 @@ from pathlib import Path
 
 from . import music, render, review, verify, xmlexport
 from .catalog import Catalog, scan_library
-from .catalogsync import CatalogSyncError, publish_catalog, sync_catalog
+from .catalogsync import (CatalogSyncError, publish_catalog, source_root, sync_catalog,
+                          write_library_root)
 from .clone import clone_all
 from .config import Settings, load_settings
 from .ffmpeg import Cancelled, FFmpeg, FFmpegError
@@ -99,12 +100,17 @@ def cmd_scan(args) -> int:
         raise CliError(f"Không truy cập được thư viện footage: {root}")
     cat = Catalog(settings.cache_db)
     try:
-        say(f"Đang quét thư viện {root} ...")
-        st = scan_library(ff, root, cat, say)
+        only = set(args.only) if args.only else None
+        say(f"Đang quét thư viện {root}"
+            + (f" (các thư mục: {', '.join(sorted(only))})" if only else "") + " ...")
+        st = scan_library(ff, root, cat, say, only)
         say(f"Xong quét: {st.added} clip mới, {st.updated} cập nhật, "
             f"{st.unchanged} không đổi, {st.skipped} bỏ qua.")
         if st.removed:
             say(f"Đã bỏ {st.removed} clip không còn trong thư viện (chưa có bản clone).")
+        if st.orphaned:
+            say(f"Đã bỏ {st.orphaned} dòng trùng: cùng file đó từng được quét theo một đường dẫn "
+                "khác (do đổi thư mục footage). Bản clone cũ của chúng còn trên đĩa, có thể xóa tay.")
         say(f"Tổng trong danh mục: {len(cat.all())} clip, chủ đề: {', '.join(cat.topics())}")
     finally:
         cat.close()
@@ -119,12 +125,13 @@ def cmd_clone(args) -> int:
         if args.retry_failed:
             n = cat.clear_clone_failed()
             say(f"Thử lại {n} clip từng clone lỗi.")
-        todo = len(cat.needs_clone())
+        only = set(args.only) if args.only else None
+        todo = sum(1 for r in cat.needs_clone() if only is None or r.topic in only)
         say(f"Giới hạn đọc NAS: {settings.nas_read_limit_mbps:g} MB/s")
         say(f"Cần clone {todo} clip" + (f" (giới hạn {args.limit})" if args.limit else "") + ".")
         try:
             st = clone_all(ff, settings, cat, night_only=args.night_only, limit=args.limit,
-                           log=say, cancel=cancel)
+                           log=say, cancel=cancel, topics=only)
         except KeyboardInterrupt:
             cancel.set()
             say("Đã dừng clone theo yêu cầu (Ctrl+C). Chạy lại lệnh clone để làm tiếp.")
@@ -164,6 +171,7 @@ def cmd_publish(args) -> int:
     """Clone server: put a snapshot of the catalog in the shared folder for render machines."""
     settings = _settings(args)
     dst = publish_catalog(settings.cache_db, settings.shared_dir)
+    write_library_root(settings.shared_dir, settings.library_root)
     say(f"Đã gửi danh mục clip cho các máy render: {dst}")
     return EXIT_OK
 
@@ -412,7 +420,8 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
     say("Đang xuất file XML cho Premiere ...")
     t0 = time.perf_counter()
     try:
-        xmlexport.export_xmeml(plan, mp, Path(settings.library_root), xml_path)
+        xmlexport.export_xmeml(plan, mp, source_root(settings.shared_dir, settings.library_root),
+                               xml_path)
     except Exception as e:  # noqa: BLE001 - the MP4 and report are still valid
         say(f"Cảnh báo: không xuất được file XML cho Premiere ({e}). Video và báo cáo vẫn dùng được.")
     timings["Xuất XML"] = time.perf_counter() - t0
@@ -490,9 +499,13 @@ def build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True, metavar="LỆNH")
 
     s = sub.add_parser("scan", parents=[common], help="quét thư viện footage vào danh mục")
+    s.add_argument("--only", action="append", metavar="THƯ_MỤC",
+                   help="chỉ quét thư mục này (lặp lại được); mặc định: tất cả")
     s.set_defaults(func=cmd_scan)
 
     s = sub.add_parser("clone", parents=[common], help="tạo bản clone HEVC nhẹ cho clip mới")
+    s.add_argument("--only", action="append", metavar="THƯ_MỤC",
+                   help="chỉ clone clip của thư mục này (lặp lại được); mặc định: tất cả")
     s.add_argument("--night-only", action="store_true", help="chỉ chạy trong khung giờ đêm")
     s.add_argument("--limit", type=int, default=None, help="tối đa N clip lần này")
     s.add_argument("--retry-failed", action="store_true",

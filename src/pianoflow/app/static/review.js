@@ -66,7 +66,7 @@ function renderReview() {
   const notes = [];
   if (rv.shortfall_s > 0.5) {
     notes.push(["warn", `Footage không đủ ${clock(rv.want_s)}: video sẽ dài ${clock(rv.total_s)} ` +
-      `(thiếu ${clock(rv.shortfall_s)}). Muốn đủ thì quay lại chọn thêm chủ đề rồi lập lại timeline.`]);
+      `(thiếu ${clock(rv.shortfall_s)}). Muốn đủ thì quay lại chọn thêm thư mục rồi lập lại timeline.`]);
   }
   if (m.short_s > 0.05) {
     notes.push(["fail", `Nhạc thiếu ${clock(Math.ceil(m.short_s))} so với video. Hãy thêm bài ở phần Nhạc ` +
@@ -195,7 +195,7 @@ async function openCandidates() {
   $("#cand-text").textContent = r.clips.length
     ? `Chọn một clip chưa có trong video này để thay cho “${cur.file}” (đang hiện ${mmss(cur.len)}). ` +
       `Có ${num(r.total)} clip thay được` + (r.total > r.clips.length ? `, hiển thị ${r.clips.length} clip ít dùng nhất.` : ".")
-    : "Không còn clip nào khác trong các chủ đề đã chọn: mọi clip dùng được đều đã có trong video.";
+    : "Không còn clip nào khác trong các thư mục đã chọn: mọi clip dùng được đều đã có trong video.";
   $("#cand-grid").innerHTML = r.clips.map((c) => {
     const short = c.usable + 0.05 < cur.len;
     return `<div class="tile" data-clip="${esc(c.id)}" title="${esc(c.file)}&#10;${esc(c.topic)}">

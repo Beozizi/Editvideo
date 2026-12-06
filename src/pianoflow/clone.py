@@ -242,8 +242,9 @@ def _low_space(settings: Settings) -> str | None:
 
 def clone_all(ff: FFmpeg, settings: Settings, catalog: Catalog, *, night_only: bool,
               limit: int | None, log: Callable[[str], None],
-              cancel: threading.Event | None = None) -> CloneStats:
-    """Clone every clip that still needs it.
+              cancel: threading.Event | None = None,
+              topics: set[str] | None = None) -> CloneStats:
+    """Clone every clip that still needs it (topics: only clips of these folders).
 
     A failure is only recorded on the clip (clone_failed, skipped by later runs) when it
     looks specific to that file. The batch is aborted and nothing is marked when the NAS
@@ -251,7 +252,8 @@ def clone_all(ff: FFmpeg, settings: Settings, catalog: Catalog, *, night_only: b
     MAX_CONSECUTIVE_FAILURES clips fail in a row (a systemic problem, not broken files).
     """
     stats = CloneStats()
-    todo = _topic_order(catalog.needs_clone())
+    todo = _topic_order([r for r in catalog.needs_clone()
+                         if topics is None or r.topic in topics])
     throttle = ReadThrottle(settings.nas_read_limit_mbps)
 
     def abort(reason: str) -> CloneStats:

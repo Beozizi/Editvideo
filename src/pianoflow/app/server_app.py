@@ -14,6 +14,7 @@ import time
 from datetime import datetime, timedelta
 from pathlib import Path
 
+from ..catalog import Catalog, list_folders, loose_topic
 from ..catalogsync import catalog_stats, published_path
 from ..clone import NIGHT_END_H, NIGHT_START_H, in_night_window
 from ..config import DEFAULT_NAS_READ_LIMIT_MB_S, load_settings
@@ -23,6 +24,7 @@ from .core import (Job, StateFile, UserError, config_path, error_text, fmt_time,
 
 PORT = 47822
 SCHEDULER_TICK_S = 30.0
+FOLDER_LIST_TTL_S = 60.0        # how often the folder list is read from the NAS
 _REQUIRED = ("library_root", "clone_root", "shared_dir", "cache_db")
 
 
@@ -38,6 +40,7 @@ class ServerApp:
     def __init__(self) -> None:
         self.job = Job()
         self.memory = StateFile(home() / "app_state.json")
+        self._folder_cache: tuple = (0.0, "", [], False, "")
         self.quit = False
 
     # ---------------------------------------------------------------- settings
@@ -121,7 +124,39 @@ class ServerApp:
             out["published"] = fmt_time(published_path(s.shared_dir).stat().st_mtime)
         except OSError:
             pass
+        out["folders"], out["folders_error"] = self._folders(s)
         return out
+
+    def _folders(self, s) -> tuple[list[dict], str]:
+        """First-level folders of the library (read from the NAS at most once a minute), each
+        with what the catalog knows about it and whether it is ticked for cloning."""
+        root = Path(s.library_root)
+        if time.time() - self._folder_cache[0] > FOLDER_LIST_TTL_S or self._folder_cache[1] != str(root):
+            try:
+                dirs, loose = list_folders(root)
+                names = ([loose_topic(root)] if loose else []) + dirs
+                self._folder_cache = (time.time(), str(root), names, loose, "")
+            except OSError as e:
+                self._folder_cache = (time.time(), str(root), [], False,
+                                      f"Không đọc được thư mục footage {root}: {e}")
+        _when, _root, names, loose, error = self._folder_cache
+        counts: dict[str, tuple[int, int]] = {}
+        if Path(s.cache_db).is_file():
+            try:
+                cat = Catalog(s.cache_db)
+                try:
+                    counts = cat.topic_counts()
+                finally:
+                    cat.close()
+            except Exception:  # noqa: BLE001 - the list is still useful without the counts
+                counts = {}
+        chosen = set(self.memory.get("folders", []))
+        rows = []
+        for k, name in enumerate(names):
+            total, cloned = counts.get(name, (0, 0))
+            rows.append({"name": name, "selected": name in chosen, "total": total,
+                         "cloned": cloned, "loose": bool(loose and k == 0)})
+        return rows, error
 
     # ---------------------------------------------------------------- actions
 
@@ -139,6 +174,14 @@ class ServerApp:
         if action == "auto":
             self.memory.set("auto_night", bool(data.get("enabled")))
             return {}
+        if action == "folders":
+            if self.job.running:
+                raise UserError("Đang chạy, chưa đổi danh sách thư mục được. Hãy bấm Dừng trước.")
+            self.memory.set("folders", sorted({str(n) for n in data.get("names", []) if str(n)}))
+            return {}
+        if action == "refresh_folders":
+            self._folder_cache = (0.0, "", [], False, "")
+            return {}
         if not self.configured():
             raise UserError("Chưa cài đặt. Hãy mở phần Cài đặt trước.")
         if action == "start":
@@ -151,17 +194,23 @@ class ServerApp:
 
     def start(self, *, night_only: bool, retry_failed: bool = False) -> None:
         title = "Chạy tự động ban đêm" if night_only else "Chuẩn bị footage"
+        folders = list(self.memory.get("folders", []))
+        if not folders:
+            raise UserError("Chưa chọn thư mục nào để clone. Hãy tích các thư mục cần làm ở "
+                            "trang Tổng quan.")
         if not self.job.begin(title):
             raise UserError("Máy chủ đang chạy rồi.")
-        threading.Thread(target=self._run, args=(night_only, retry_failed), daemon=True).start()
+        threading.Thread(target=self._run, args=(night_only, retry_failed, folders),
+                         daemon=True).start()
 
-    def _run(self, night_only: bool, retry_failed: bool) -> None:
+    def _run(self, night_only: bool, retry_failed: bool, folders: list[str]) -> None:
         job, cfg = self.job, config_path()
         stopped = "Đã dừng. Lần chạy sau sẽ làm tiếp từ chỗ đã xong."
         problems: list[str] = []
         try:
             job.set_stage("Đang quét thư viện footage ...")
-            rc, lines = run_cli(job, ["scan"], cfg)
+            only = [x for name in folders for x in ("--only", name)]
+            rc, lines = run_cli(job, ["scan", *only], cfg)
             if rc == -1:
                 self._done("cancelled", stopped)
                 return
@@ -169,7 +218,7 @@ class ServerApp:
                 self._done("fail", error_text(lines, "Không quét được thư viện footage."))
                 return
             job.set_stage("Đang tạo bản clone ...")
-            args = ["clone"] + (["--night-only"] if night_only else []) \
+            args = ["clone", *only] + (["--night-only"] if night_only else []) \
                 + (["--retry-failed"] if retry_failed else [])
             rc, lines = run_cli(job, args, cfg)
             if rc == -1:
@@ -219,6 +268,8 @@ class ServerApp:
             return False
         if not in_night_window(now) or not self.configured():
             return False
+        if not self.memory.get("folders", []):
+            return False  # nothing ticked: there is nothing to do tonight
         key = night_key(now)
         if self.memory.get("last_night") == key:
             return False

@@ -20,7 +20,8 @@ _STAMP = re.compile(r"\d{4}(-\d{2}){5}")
 _DROP = {"4k", "utc", "hd", "uhd", "fps"}
 
 
-def iter_source_files(root: Path) -> Iterator[Path]:
+def iter_source_files(root: Path, only: set[str] | None = None) -> Iterator[Path]:
+    """only: names of the first-level folders to walk (None = all of them)."""
     root = Path(root)
 
     def walk(d: Path, depth: int) -> Iterator[Path]:
@@ -56,9 +57,9 @@ def iter_source_files(root: Path) -> Iterator[Path]:
     for t in tops:
         if t.name.startswith(".") or t.name in JUNK_DIR_NAMES:
             continue
-        if t.is_dir():
+        if t.is_dir() and (only is None or t.name in only):
             yield from walk(t, 0)
-        # files directly under root have no topic folder: ignored
+        # files directly under root: see iter_library
 
 
 def topic_of(path: Path, root: Path) -> str:
@@ -109,6 +110,7 @@ class ScanStats:
     unchanged: int = 0
     skipped: int = 0
     removed: int = 0     # catalog rows dropped: no longer in the library and never cloned
+    orphaned: int = 0    # rows dropped: the same file scanned earlier under another path
 
 
 _COLS = ("clip_id", "rel_path", "topic", "size", "mtime", "duration", "fps_num", "fps_den",
@@ -201,16 +203,36 @@ class Catalog:
     def needs_score(self) -> list[ClipRecord]:
         return self._query("WHERE tech_score IS NULL")
 
-    def remove_missing(self, seen: set[str]) -> int:
-        """Drop rows not in ``seen`` that have no clone (left over from an older library
-        folder or deleted files); rows with a clone stay usable for rendering."""
+    def remove_missing(self, seen: set[str], topics: set[str] | None = None) -> int:
+        """Drop rows not in ``seen`` that have no clone (deleted files); rows with a clone
+        stay usable for rendering. topics: only rows of these topics are considered."""
         with self._lock:
-            ids = [r[0] for r in self._db.execute(
-                "SELECT clip_id FROM clips WHERE clone_rel IS NULL").fetchall()]
-            gone = [(i,) for i in ids if i not in seen]
+            rows = self._db.execute(
+                "SELECT clip_id, topic FROM clips WHERE clone_rel IS NULL").fetchall()
+            gone = [(r[0],) for r in rows
+                    if r[0] not in seen and (topics is None or r[1] in topics)]
             self._db.executemany("DELETE FROM clips WHERE clip_id = ?", gone)
             self._db.commit()
         return len(gone)
+
+    def remove_duplicates_of(self, seen: set[str]) -> int:
+        """Drop rows outside ``seen`` that are the same file (name and size) as a row in
+        ``seen``. Rows of other folders that are simply not part of this scan stay."""
+        with self._lock:
+            rows = self._db.execute("SELECT clip_id, rel_path, size FROM clips").fetchall()
+            key = lambda r: (r[1].replace("\\", "/").rsplit("/", 1)[-1].lower(), r[2])  # noqa: E731
+            fresh = {key(r) for r in rows if r[0] in seen}
+            gone = [(r[0],) for r in rows if r[0] not in seen and key(r) in fresh]
+            self._db.executemany("DELETE FROM clips WHERE clip_id = ?", gone)
+            self._db.commit()
+        return len(gone)
+
+    def topic_counts(self) -> dict[str, tuple[int, int]]:
+        """topic -> (clips known, clips with a clone)."""
+        with self._lock:
+            rows = self._db.execute(
+                "SELECT topic, COUNT(*), SUM(clone_rel IS NOT NULL) FROM clips GROUP BY topic")
+            return {r[0]: (int(r[1]), int(r[2] or 0)) for r in rows}
 
     def close(self) -> None:
         with self._lock:
@@ -218,11 +240,12 @@ class Catalog:
 
 
 def scan_library(ff: FFmpeg, root: Path, catalog: Catalog,
-                 log: Callable[[str], None]) -> ScanStats:
+                 log: Callable[[str], None], only: set[str] | None = None) -> ScanStats:
+    """only: topics (first-level folders) to scan; the rest of the catalog is left alone."""
     root = Path(root)
     stats = ScanStats()
     seen: set[str] = set()
-    for path, topic in iter_library(root):
+    for path, topic in iter_library(root, only):
         rel = path.relative_to(root).as_posix()
         cid = clip_id_for(rel)
         seen.add(cid)
@@ -256,35 +279,61 @@ def scan_library(ff: FFmpeg, root: Path, catalog: Catalog,
     # only after a complete walk (a stopped scan must not look like "files are gone"), and
     # never when nothing at all was found: that is a network problem, not an empty library
     if seen:
-        stats.removed = catalog.remove_missing(seen)
+        stats.removed = catalog.remove_missing(seen, only)
+        # The same file may already be in the catalog under another path: it was scanned
+        # earlier with a different library folder (e.g. the folder "Iceland" itself, now its
+        # parent). Keeping both would put the same footage twice into one video.
+        stats.orphaned = catalog.remove_duplicates_of(seen)
     return stats
 
 
-def iter_library(root: Path) -> Iterator[tuple[Path, str]]:
+def _is_clip_file(p: Path) -> bool:
+    if p.name.startswith(".") or not p.is_file():
+        return False
+    suffix = p.suffix.lower()
+    if suffix in JUNK_SUFFIXES or suffix not in VIDEO_EXT:
+        return False
+    try:
+        return p.stat().st_size > 0
+    except OSError:
+        return False
+
+
+def loose_topic(root: Path) -> str:
+    """Topic of the clips lying directly in the library folder: the folder's own name."""
+    return Path(root).name or "Thư viện"
+
+
+def list_folders(root: Path) -> tuple[list[str], bool]:
+    """(first-level folders, whether clips lie directly in root). Raises OSError when the
+    folder cannot be read."""
+    entries = sorted(Path(root).iterdir(), key=lambda p: p.name.lower())
+    dirs = [p.name for p in entries
+            if p.is_dir() and not p.name.startswith(".") and p.name not in JUNK_DIR_NAMES]
+    loose = any(p.suffix.lower() in VIDEO_EXT and not p.name.startswith(".")
+                for p in entries if not p.is_dir())
+    return dirs, loose
+
+
+def iter_library(root: Path, only: set[str] | None = None) -> Iterator[tuple[Path, str]]:
     """(clip path, topic) for every clip of the library.
 
-    Each first-level folder is a topic. Clips lying directly in the chosen folder form one
-    more topic, named after that folder: a topic folder such as "Iceland" often holds most
-    of its clips loose plus a few sub-folders (real case: 295 loose clips and one sub-folder
-    of 11), and pointing the tool at it must not drop the loose ones.
+    Each first-level folder is a topic (with everything below it). Clips lying directly in
+    the chosen folder form one more topic, named after that folder: a folder such as
+    "Iceland" often holds most of its clips loose plus a few sub-folders (real case: 295
+    loose clips and one sub-folder of 11).
+    only: topics to walk (None = all); the loose clips count as topic ``loose_topic(root)``.
     """
     root = Path(root)
-    for path in iter_source_files(root):
+    for path in iter_source_files(root, only):
         yield path, topic_of(path, root)
+    topic = loose_topic(root)
+    if only is not None and topic not in only:
+        return
     try:
         entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
     except OSError:
         return
-    topic = root.name or "Thư viện"
     for p in entries:
-        if p.name.startswith(".") or not p.is_file():
-            continue
-        suffix = p.suffix.lower()
-        if suffix in JUNK_SUFFIXES or suffix not in VIDEO_EXT:
-            continue
-        try:
-            if p.stat().st_size == 0:
-                continue
-        except OSError:
-            continue
-        yield p, topic
+        if _is_clip_file(p):
+            yield p, topic

@@ -13,6 +13,7 @@ from pathlib import Path
 
 from .. import music, premiere, review, xmlexport
 from ..catalog import Catalog
+from ..catalogsync import source_root
 from ..config import Settings, load_settings
 from ..ffmpeg import FFmpeg, FFmpegError
 from ..names import validate_video_name
@@ -132,7 +133,7 @@ class ReviewMixin:
         settings, plan, mp, _ = self._read_plan(name)
         out = Path(settings.output_root) / name / f"{name}.xml"
         try:
-            xmlexport.export_xmeml(plan, mp, Path(settings.library_root), out)
+            xmlexport.export_xmeml(plan, mp, source_root(settings.shared_dir, settings.library_root), out)
         except (OSError, ValueError) as e:
             raise UserError(f"Không xuất được file XML: {e}") from e
         subprocess.Popen(["explorer", "/select,", str(out)], creationflags=_NO_WINDOW)
@@ -158,7 +159,7 @@ class ReviewMixin:
             known = {str(t.path).replace("\\", "/").lower(): t for t in have}
             try:
                 tl = premiere.read_timeline(xml)
-                new_plan, notes = premiere.build_plan(tl, clips, Path(settings.library_root),
+                new_plan, notes = premiere.build_plan(tl, clips, source_root(settings.shared_dir, settings.library_root),
                                                       plan.request)
                 frames = round(new_plan.total_s * new_plan.fps)
                 new_mp, more = premiere.build_music(

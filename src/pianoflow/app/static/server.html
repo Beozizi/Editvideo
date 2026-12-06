@@ -75,6 +75,28 @@
           </div>
         </div>
 
+        <div class="card">
+          <div class="card-head row-between">
+            <div><h2>Thư mục cần clone</h2><p id="folder-sum">Tích các thư mục muốn máy chủ làm. Mỗi lần chạy chỉ đọc các thư mục đã tích.</p></div>
+            <div class="row-gap">
+              <button class="btn sm ghost" id="folders-all">Chọn hết</button>
+              <button class="btn sm ghost" id="folders-none">Bỏ chọn hết</button>
+              <button class="btn sm" id="folders-refresh"><i data-ic="refresh"></i> Đọc lại từ NAS</button>
+            </div>
+          </div>
+          <div class="card-body">
+            <div class="note fail" id="folder-error" style="display:none;margin-bottom:12px"></div>
+            <div class="field"><input class="input" id="folder-search" placeholder="Tìm thư mục…" autocomplete="off"></div>
+            <div class="table-wrap scroll">
+              <table>
+                <thead><tr><th class="check"></th><th>Thư mục</th><th class="num">Đã clone</th><th class="num">Đã biết</th><th>Tình trạng</th></tr></thead>
+                <tbody id="folder-rows"></tbody>
+              </table>
+              <div class="empty" id="folder-empty" style="display:none">Chưa thấy thư mục nào. Kiểm tra “Thư mục footage gốc trên NAS” ở phần Cài đặt.</div>
+            </div>
+          </div>
+        </div>
+
         <div class="cols">
           <div class="card">
             <div class="card-head row-between">
@@ -104,7 +126,7 @@
             <div class="field"><label for="s-library">Thư mục footage gốc trên NAS</label>
               <div class="with-btn"><input class="input" id="s-library" placeholder="Y:\4K Piano" autocomplete="off">
                 <button class="btn" id="pick-library">Chọn…</button></div>
-              <span class="hint">Mỗi thư mục con cấp 1 là một chủ đề. Chỉ máy chủ đọc thư mục này.</span></div>
+              <span class="hint">Nên chọn thư mục gốc chứa tất cả, ví dụ Y:\4K Piano, rồi tích từng thư mục con cần clone ở trang Tổng quan. Chỉ máy chủ đọc thư mục này.</span></div>
             <div class="field"><label for="s-data">Thư mục dữ liệu của máy chủ</label>
               <div class="with-btn"><input class="input" id="s-data" placeholder="E:\PianoFlow" autocomplete="off">
                 <button class="btn" id="pick-data">Chọn…</button></div>
@@ -199,10 +221,43 @@ function render(s) {
     lm.textContent = last.message || "";
   }
 
+  renderFolders(s);
   renderJob(s.job);
   const lastLine = s.job.log.length ? s.job.log[s.job.log.length - 1] : "";
   $("#job-last").textContent = s.job.running ? lastLine : "";
   $("#run-now").disabled = s.job.running;
+}
+
+let foldersKey = "";
+function renderFolders(s) {
+  const rows = s.folders || [];
+  const err = $("#folder-error");
+  err.style.display = s.folders_error ? "" : "none";
+  err.textContent = s.folders_error || "";
+  const q = $("#folder-search").value.trim().toLowerCase();
+  const key = JSON.stringify([rows, q, s.job.running]);
+  if (key === foldersKey) return;
+  foldersKey = key;
+  const shown = rows.filter((r) => !q || r.name.toLowerCase().includes(q));
+  $("#folder-rows").innerHTML = shown.map((r) => {
+    let state = '<span class="muted">Chưa quét</span>';
+    if (r.total && r.cloned >= r.total) state = '<span class="badge ok">Xong</span>';
+    else if (r.total) state = `<span class="badge warn">Còn ${num(r.total - r.cloned)} clip</span>`;
+    return `<tr class="pick" data-folder="${esc(r.name)}">
+      <td class="check"><input type="checkbox" ${r.selected ? "checked" : ""} ${s.job.running ? "disabled" : ""} tabindex="-1"></td>
+      <td>${esc(r.name)}${r.loose ? ' <span class="muted">(các clip nằm ngay trong thư mục này)</span>' : ""}</td>
+      <td class="num">${r.total ? num(r.cloned) : "–"}</td><td class="num">${r.total ? num(r.total) : "–"}</td>
+      <td>${state}</td></tr>`;
+  }).join("");
+  $("#folder-empty").style.display = rows.length || s.folders_error ? "none" : "";
+  const picked = rows.filter((r) => r.selected);
+  $("#folder-sum").textContent = picked.length
+    ? `Đã tích ${picked.length}/${rows.length} thư mục. Mỗi lần chạy chỉ đọc các thư mục đã tích.`
+    : "Chưa tích thư mục nào. Tích các thư mục muốn máy chủ làm rồi bấm Chạy ngay.";
+}
+
+async function setFolders(names) {
+  await act(() => api("folders", { names }));
 }
 
 async function runNow(retryFailed) {
@@ -223,6 +278,19 @@ function wire() {
   $("#retry-failed").onclick = () => runNow(true);
   $("#auto-night").onchange = (e) => act(() => api("auto", { enabled: e.target.checked }));
   $("#open-data").onclick = () => act(() => api("open"));
+  $("#folder-search").oninput = () => { if (lastState) renderFolders(lastState); };
+  $("#folder-rows").onclick = (e) => {
+    const tr = e.target.closest("tr[data-folder]");
+    if (!tr || !lastState || lastState.job.running) return;
+    const names = new Set(lastState.folders.filter((r) => r.selected).map((r) => r.name));
+    names.has(tr.dataset.folder) ? names.delete(tr.dataset.folder) : names.add(tr.dataset.folder);
+    lastState.folders.forEach((r) => { r.selected = names.has(r.name); });
+    renderFolders(lastState);
+    setFolders([...names]);
+  };
+  $("#folders-all").onclick = () => lastState && setFolders(lastState.folders.map((r) => r.name));
+  $("#folders-none").onclick = () => setFolders([]);
+  $("#folders-refresh").onclick = async () => { await act(() => api("refresh_folders")); toast("Đang đọc lại danh sách thư mục từ NAS."); };
   $("#pick-library").onclick = () => pickInto($("#s-library"), "folder");
   $("#pick-data").onclick = () => pickInto($("#s-data"), "folder");
   $("#save-settings").onclick = async () => {

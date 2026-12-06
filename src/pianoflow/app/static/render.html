@@ -44,10 +44,10 @@
       <section class="view active" id="view-make">
         <div class="note warn" id="setup-note" style="display:none">Lần đầu dùng: hãy mở <b>Cài đặt</b> và khai thư mục của máy chủ và thư mục xuất video.</div>
         <div class="stats">
-          <div class="stat"><div class="label">Chủ đề sẵn sàng</div><div class="value" id="st-topics">–</div>
+          <div class="stat"><div class="label">Thư mục sẵn sàng</div><div class="value" id="st-topics">–</div>
             <div class="foot">Đã có bản clone</div><div class="sub">Chọn ở bảng bên dưới</div></div>
           <div class="stat"><div class="label">Clip sẵn sàng</div><div class="value" id="st-clips">–</div>
-            <div class="foot">Dùng được để dựng</div><div class="sub">Tất cả chủ đề</div></div>
+            <div class="foot">Dùng được để dựng</div><div class="sub">Tất cả thư mục</div></div>
           <div class="stat"><div class="label">Tổng footage</div><div class="value" id="st-footage">–</div>
             <div class="foot">Giờ : phút : giây</div><div class="sub">Không lặp clip trong một video</div></div>
           <div class="stat"><div class="label">Danh sách clip</div><div class="value" id="st-catalog" style="font-size:18px">–</div>
@@ -104,14 +104,14 @@
 
           <div class="card">
             <div class="card-head row-between">
-              <div><h2>Chọn chủ đề</h2><p id="sel-summary">Chưa chọn chủ đề nào.</p></div>
+              <div><h2>Chọn thư mục footage</h2><p id="sel-summary">Chưa chọn thư mục nào.</p></div>
               <button class="btn sm ghost" id="clear-topics">Bỏ chọn hết</button>
             </div>
             <div class="card-body">
-              <div class="field"><input class="input" id="topic-search" placeholder="Tìm chủ đề…" autocomplete="off"></div>
+              <div class="field"><input class="input" id="topic-search" placeholder="Tìm thư mục…" autocomplete="off"></div>
               <div class="table-wrap scroll">
                 <table>
-                  <thead><tr><th class="check"></th><th>Chủ đề</th><th class="num">Số clip</th><th class="num">Thời lượng</th></tr></thead>
+                  <thead><tr><th class="check"></th><th>Thư mục</th><th class="num">Số clip</th><th class="num">Thời lượng</th></tr></thead>
                   <tbody id="topic-rows"></tbody>
                 </table>
                 <div class="empty" id="topic-empty" style="display:none"></div>
@@ -240,7 +240,7 @@
               <li>Đặt <b>tên video</b> và, nếu muốn, viết vài chữ mô tả chủ đề.</li>
               <li>Chọn <b>thời lượng</b>. Lần đầu nên thử 20 phút.</li>
               <li>Chọn <b>thư mục nhạc</b> trên máy mình và <b>LUT màu</b> nếu cần.</li>
-              <li>Tích các <b>chủ đề</b> muốn dùng. Dòng tóm tắt cho biết footage đã chọn có đủ thời lượng không.</li>
+              <li>Tích các <b>thư mục footage</b> muốn trộn vào video (chọn nhiều thư mục để đủ thời lượng). Dòng tóm tắt cho biết footage đã chọn có đủ thời lượng không.</li>
               <li>Bấm <b>Lập timeline</b>. Tool xếp clip (không clip nào lặp lại trong một video) và xếp nhạc.</li>
               <li>Ở màn hình <b>Duyệt timeline</b>: kéo thả để đổi thứ tự clip; đổi thứ tự bài nhạc; ở mỗi chỗ nối hai bài, chỉnh số giây <b>cắt đuôi</b> và <b>hòa tiếng</b> rồi bấm <b>Nghe thử</b>.</li>
               <li>Với video dài, chỉnh trong Premiere tiện hơn: bấm <b>1. Xuất XML cho Premiere</b>, mở file đó trong Premiere (File › Import), chỉnh xong chọn File › Export › Final Cut Pro XML, rồi bấm <b>2. Nhập file từ Premiere</b>. Tool dựng được thứ tự, cắt clip, xóa clip, nhạc và chỗ nối; đổi tốc độ, khoảng trống hay hiệu ứng thì không.</li>
@@ -294,21 +294,21 @@ function renderTopics() {
     </tr>`).join("");
   const empty = $("#topic-empty");
   empty.style.display = rows.length ? "none" : "";
-  empty.textContent = topics.length ? "Không có chủ đề nào khớp." :
-    "Chưa có chủ đề nào. Máy chủ cần chạy xong ít nhất một lượt, rồi bấm “Cập nhật danh sách clip”.";
+  empty.textContent = topics.length ? "Không có thư mục nào khớp." :
+    "Chưa có thư mục nào. Máy chủ cần clone xong ít nhất một thư mục, rồi bấm “Cập nhật danh sách clip”.";
   renderSummary();
 }
 
 function renderSummary() {
   const picked = topics.filter((t) => selected.has(t.topic));
   const el = $("#sel-summary");
-  if (!picked.length) { el.textContent = "Chưa chọn chủ đề nào."; el.className = ""; return; }
+  if (!picked.length) { el.textContent = "Chưa chọn thư mục nào."; el.className = ""; return; }
   const secs = picked.reduce((a, t) => a + t.seconds, 0);
   const clips = picked.reduce((a, t) => a + t.clips, 0);
   const want = parseHms($("#f-duration").value);
-  let text = `Đã chọn ${picked.length} chủ đề · ${num(clips)} clip · khoảng ${hms(secs)} footage`;
+  let text = `Đã chọn ${picked.length} thư mục · ${num(clips)} clip · khoảng ${hms(secs)} footage`;
   const short = Number.isFinite(want) && secs < want;
-  if (short) text += ` — ít hơn thời lượng ${hms(want)}, hãy chọn thêm chủ đề`;
+  if (short) text += ` — ít hơn thời lượng ${hms(want)}, hãy chọn thêm thư mục`;
   el.textContent = text;
   el.className = short ? "danger-text" : "";
 }
