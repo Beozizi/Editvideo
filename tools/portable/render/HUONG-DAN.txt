@@ -32,6 +32,19 @@ driver mới, và trình duyệt Edge hoặc Chrome (Windows có sẵn Edge).
        Ứng dụng đã tự cắt khoảng lặng ở đầu và cuối mỗi bài.
    Mọi thay đổi được lưu ngay. Ưng rồi bấm "Dựng video".
 
+   CHỈNH TRONG PREMIERE (nên dùng cho video dài):
+     a. Ở màn hình Duyệt timeline bấm "1. Xuất XML cho Premiere".
+     b. Trong Premiere: File > Import, chọn file .xml đó. Đổi thứ tự clip, cắt clip, xóa
+        clip, xếp lại nhạc, kéo chỗ nối và độ dài hòa tiếng giữa hai bài.
+     c. Trong Premiere: File > Export > Final Cut Pro XML, lưu thành một file .xml mới.
+     d. Quay lại ứng dụng, bấm "2. Nhập file từ Premiere…", chọn file vừa lưu.
+        Ứng dụng báo nó đọc được gì. Kiểm tra rồi bấm "Dựng video".
+   Tool dựng được: thứ tự, cắt ngắn/kéo dài clip, xóa clip, nhạc và chỗ nối nhạc.
+   Mọi điểm cắt giữa hai clip hình đều thành chuyển cảnh mờ 1 giây.
+   Tool KHÔNG dựng được và sẽ báo rõ từng chỗ: đổi tốc độ, khoảng trống giữa các clip,
+   clip trên track hình thứ hai, nhạc trên nhiều track, file không có trong thư viện.
+   Hiệu ứng, chữ, chỉnh màu làm trong Premiere không đi theo; màu dùng LUT chọn ở form.
+
 7. Khi xong, ứng dụng báo ĐẠT hoặc báo lỗi. Bấm "Mở thư mục video" để lấy file .mp4.
    Trong thư mục đó còn có file báo cáo và file .xml để mở timeline trong Premiere hoặc
    DaVinci Resolve (file .xml đang được hoàn thiện, chưa nên dựa vào).

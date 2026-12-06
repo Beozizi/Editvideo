@@ -10,6 +10,7 @@ let anchor = -1;        // last clicked clip (for Shift ranges)
 let dragKind = "";      // "clips" | "track"
 let dragTrack = -1;
 let candIndex = -1;
+let lastXmlPath = "";
 
 const mmss = (s) => {
   s = Math.max(0, Math.round(s || 0));
@@ -116,6 +117,7 @@ function renderToolbar() {
   $("#rv-shuffle").textContent = n >= 2 ? "Xáo các clip đã chọn" : "Xáo lại";
   $("#rv-shuffle").disabled = rvJobRunning;
   $("#rv-undo").disabled = rvJobRunning || !rv.can_undo;
+  $("#rv-import").disabled = rvJobRunning;
   $("#rv-render").disabled = rvJobRunning || rv.music.short_s > 0.05;
   $("#rv-render-text").textContent = rv.done ? "Dựng lại video" : "Dựng video";
   $$("#rv-grid .tile").forEach((t) => t.classList.toggle("sel", sel.has(Number(t.dataset.i))));
@@ -277,6 +279,27 @@ function wireReview() {
     if (yes) edit("shuffle", { indices: [] });
   };
   $("#rv-undo").onclick = () => edit("undo");
+  $("#rv-export").onclick = async () => {
+    const r = await act(() => api("plan_export_xml", { name: rvName }));
+    if (r) toast("Đã xuất file XML: " + r.path + "\nTrong Premiere: File › Import, chọn file này.");
+  };
+  $("#rv-import").onclick = async () => {
+    const pick = await act(() => api("pick", { kind: "xml", initial: lastXmlPath }));
+    if (!pick || !pick.path) return;
+    lastXmlPath = pick.path;
+    let r;
+    try {
+      r = await api("plan_import", { name: rvName, path: pick.path });
+    } catch (e) {
+      await askConfirm("Chưa dựng được từ file này", e.message, "Đã hiểu", "Đóng");
+      return;
+    }
+    applyView(r.view, []);
+    const notes = r.notes.length ? "\n\nLưu ý:\n" + r.notes.map((n) => "• " + n).join("\n") : "";
+    await askConfirm("Đã nhập timeline từ Premiere", `Tool đọc được ${r.summary}, video dài ` +
+      `${clock(r.view.total_s)}. Kiểm tra lại bên dưới rồi bấm Dựng video. Bấm Hoàn tác nếu ` +
+      "muốn quay về timeline trước đó." + notes, "Xem timeline", "Đóng");
+  };
   $("#rv-render").onclick = () => startRender(false);
   $("#rv-back").onclick = () => showView("make");
 

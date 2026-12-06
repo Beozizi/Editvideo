@@ -237,6 +237,13 @@ tr.join td { padding-top: 4px; padding-bottom: 10px; background: oklch(0.985 0.0
   margin-bottom: 12px; padding: 8px 14px; border: 1px solid var(--border); border-radius: 10px; background: var(--muted); }
 .player audio { height: 34px; width: min(420px, 100%); }
 .modal.wide { width: min(980px, calc(100vw - 32px)); }
+.modal p { max-height: 56vh; overflow: auto; }
+.premiere { display: flex; align-items: center; justify-content: space-between; gap: 12px 24px; flex-wrap: wrap;
+  margin-top: 14px; padding: 12px 14px; border: 1px solid var(--border); border-radius: 10px;
+  background: linear-gradient(to top, color-mix(in oklch, var(--primary) 5%, white), white 70%); }
+.premiere > div:first-child { flex: 1; min-width: 280px; }
+.premiere b { display: block; }
+.premiere span { color: var(--muted-fg); font-size: 13px; }
 
 @media (max-width: 980px) {
   .cols { grid-template-columns: 1fr; }

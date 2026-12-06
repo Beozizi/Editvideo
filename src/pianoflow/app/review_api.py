@@ -11,14 +11,14 @@ import threading
 import time
 from pathlib import Path
 
-from .. import music, review
+from .. import music, premiere, review, xmlexport
 from ..catalog import Catalog
 from ..config import Settings, load_settings
 from ..ffmpeg import FFmpeg, FFmpegError
 from ..names import validate_video_name
 from ..planner import Plan, _usable, eligible_clips
 from ..shared import SharedStore
-from .core import UserError, config_path, error_text, home, run_cli
+from .core import UserError, config_path, error_text, home, norm_path, run_cli
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 UNDO_KEEP = 30
@@ -118,7 +118,64 @@ class ReviewMixin:
             return self._open_clip(data)
         if action == "plan_render":
             return self._render_start(data)
+        if action == "plan_export_xml":
+            return self._export_xml(data)
+        if action == "plan_import":
+            return self._import_premiere(data)
         return None
+
+    # ---------------------------------------------------------------- Premiere round trip
+
+    def _export_xml(self, data: dict) -> dict:
+        """Write the timeline as it is now for Premiere (File > Import)."""
+        name = _name(data)
+        settings, plan, mp, _ = self._read_plan(name)
+        out = Path(settings.output_root) / name / f"{name}.xml"
+        try:
+            xmlexport.export_xmeml(plan, mp, Path(settings.library_root), out)
+        except (OSError, ValueError) as e:
+            raise UserError(f"Không xuất được file XML: {e}") from e
+        subprocess.Popen(["explorer", "/select,", str(out)], creationflags=_NO_WINDOW)
+        return {"path": str(out)}
+
+    def _import_premiere(self, data: dict) -> dict:
+        """Replace the timeline by the one the editor exported from Premiere."""
+        name = _name(data)
+        if self.job.running:
+            raise UserError("Đang có việc chạy, chưa nhập timeline được. Hãy chờ xong hoặc bấm Dừng.")
+        xml = Path(norm_path(data.get("path", "")))
+        if not xml.is_file():
+            raise UserError("Chưa chọn file XML, hoặc file không còn ở đó.")
+        with self._edit_lock:
+            settings, plan, mp, text = self._read_plan(name)
+            cat = Catalog(settings.cache_db)
+            try:
+                clips = cat.all()
+            finally:
+                cat.close()
+            ff = FFmpeg(settings.ffmpeg_dir)
+            have = [*mp.tracks, *mp.pool]
+            known = {str(t.path).replace("\\", "/").lower(): t for t in have}
+            try:
+                tl = premiere.read_timeline(xml)
+                new_plan, notes = premiere.build_plan(tl, clips, Path(settings.library_root),
+                                                      plan.request)
+                frames = round(new_plan.total_s * new_plan.fps)
+                new_mp, more = premiere.build_music(
+                    tl, known, lambda p: music.measure_track(ff, p), frames, have)
+            except premiere.ImportProblems as e:
+                raise UserError("Chưa dựng được từ file Premiere này. Hãy sửa trong Premiere "
+                                f"rồi xuất lại:\n{e}") from e
+            if not new_mp.tracks:
+                new_mp = mp
+            new_mp = music.recount(new_mp, review.music_need(new_plan))
+            stack = self._undo.setdefault(name, [])
+            stack.append(text)
+            del stack[:-UNDO_KEEP]
+            self._write_plan(plan_file(settings, name), new_plan, new_mp)
+        return {"view": self._view(settings, name, new_plan, new_mp),
+                "notes": [*tl.notes, *notes, *more],
+                "summary": f"{len(new_plan.items)} clip, {len(new_mp.tracks)} bài nhạc"}
 
     def _edit(self, data: dict) -> dict:
         name = _name(data)

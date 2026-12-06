@@ -434,3 +434,37 @@ def test_extra_get_routes(render_app, tmp_path):
     (home / "cache" / "thumbs" / "id0.jpg").write_bytes(b"jpg")
     assert app.get("/thumb/id0.jpg") == (b"jpg", "image/jpeg", "max-age=86400")
     assert app.get("/media/join/0123456789abcdef.m4a") is None
+
+
+def test_review_export_xml_then_import_from_premiere(render_app, tmp_path, monkeypatch):
+    import xml.etree.ElementTree as ET
+
+    from pianoflow.app import review_api
+    from tests.test_premiere import premierize
+
+    app, _home = render_app
+    out, plan = _review_setup(app, tmp_path)
+    opened = []
+    monkeypatch.setattr(review_api.subprocess, "Popen", lambda cmd, **kw: opened.append(cmd))
+    app.post("plan_edit", {"name": "V1", "op": "move", "indices": [3], "to": 0})
+    want = [it["id"] for it in app.post("plan_view", {"name": "V1"})["view"]["items"]]
+    xml = app.post("plan_export_xml", {"name": "V1"})["path"]
+    assert xml.endswith("V1.xml") and opened and opened[0][0] == "explorer"
+
+    tree = ET.parse(xml)
+    premierize(tree.getroot())
+    back = tmp_path / "tu-premiere.xml"
+    tree.write(back, encoding="utf-8", xml_declaration=True)
+    app.post("plan_edit", {"name": "V1", "op": "move", "indices": [0], "to": len(want)})   # now differs
+    r = app.post("plan_import", {"name": "V1", "path": str(back)})
+    assert [it["id"] for it in r["view"]["items"]] == want
+    assert r["summary"].startswith(f"{len(want)} clip") and r["view"]["can_undo"] is True
+    assert r["view"]["music"]["short_s"] == 0
+
+    (tmp_path / "bad.xml").write_text("<xmeml version='4'><sequence><rate><timebase>25</timebase>"
+                                      "</rate><media><video/></media></sequence></xmeml>",
+                                      encoding="utf-8")
+    with pytest.raises(UserError, match="Chưa dựng được"):
+        app.post("plan_import", {"name": "V1", "path": str(tmp_path / "bad.xml")})
+    with pytest.raises(UserError, match="Chưa chọn file XML"):
+        app.post("plan_import", {"name": "V1", "path": str(tmp_path / "nope.xml")})

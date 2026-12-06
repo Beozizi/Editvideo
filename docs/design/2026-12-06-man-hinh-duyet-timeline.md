@@ -82,3 +82,29 @@ nhưng chưa dùng. Kế hoạch cũ (không có các trường này) vẫn dự
 
 Test tự động cho phần lõi (thứ tự, nối nhạc, lịch sử, các thao tác sửa) và chạy thật trên máy anh
 Trung: lập timeline, đổi thứ tự clip và nhạc, nghe thử chỗ nối, dựng, đối chiếu thành phẩm.
+
+## Bổ sung cùng ngày: làm cách B (chỉnh trong Premiere)
+
+Anh Trung dùng thử bản 0.3.0 và thấy lưới ảnh không ổn cho video 3 giờ (khoảng 600 clip), yêu
+cầu làm cách B. Màn hình duyệt giữ lại làm chỗ xác nhận và cho video ngắn.
+
+Luồng: Lập timeline → "Xuất XML cho Premiere" → chỉnh trong Premiere → File > Export > Final Cut
+Pro XML → "Nhập file từ Premiere" → màn hình duyệt hiện lại đúng timeline đó → Dựng video.
+
+Cách Premiere ghi file (đọc từ file thật anh Trung xuất, `tu-premiere.xml`): clip nằm cạnh
+chuyển cảnh có start/end = -1, phạm vi thật kéo tới mép xa của chuyển cảnh, in/out phủ đúng
+phạm vi đó; mọi thời gian tính theo tốc độ khung của sequence; nhạc stereo là cặp clip liên kết
+trên hai track. File XML kiểu mới của tool import vào Premiere đúng: 37 clip, 36 chuyển cảnh,
+3 bài nhạc, đúng 15.000 khung hình.
+
+Quy tắc khi đọc lại (module `premiere.py`):
+- Một track hình, các clip nối tiếp không hở; mọi điểm cắt thành chuyển cảnh mờ 1 giây (lấy nửa
+  giây hình ở mỗi bên điểm cắt), kể cả chỗ người edit để cắt thẳng.
+- Một hàng nhạc nối tiếp; phần chồng nhau giữa hai bài là độ dài hòa tiếng, không chồng là nối
+  thẳng; điểm vào/ra của bài thành phần cắt đầu/đuôi.
+- Báo lỗi và không dựng: đổi tốc độ, khoảng trống, clip bị tắt, track hình thứ hai, nhạc trên
+  nhiều track, file lạ, clip ngắn hơn 2,5 giây, cùng một đoạn hình dùng hai lần.
+- Không dùng: âm lượng chỉnh trong Premiere, tiếng gốc của footage, hiệu ứng và chỉnh màu.
+
+Chưa làm: bản xem nhẹ (proxy 1080p) do máy chủ tạo để Premiere không phải đọc file gốc trên
+NAS. Hiện XML trỏ vào file gốc.

@@ -139,6 +139,14 @@
             <div class="card-body">
               <div class="facts" id="rv-facts"></div>
               <div class="notes" id="rv-notes"></div>
+              <div class="premiere">
+                <div><b>Chỉnh trong Premiere</b>
+                  <span>Xuất timeline này ra file XML, mở trong Premiere để đổi thứ tự clip, cắt clip, xếp nhạc và chỗ nối. Xong thì trong Premiere chọn File › Export › Final Cut Pro XML, rồi nhập file đó vào đây để dựng bằng GPU.</span></div>
+                <div class="row-gap">
+                  <button class="btn" id="rv-export"><i data-ic="file"></i> 1. Xuất XML cho Premiere</button>
+                  <button class="btn" id="rv-import"><i data-ic="folder"></i> 2. Nhập file từ Premiere…</button>
+                </div>
+              </div>
             </div>
           </div>
 
@@ -235,6 +243,7 @@
               <li>Tích các <b>chủ đề</b> muốn dùng. Dòng tóm tắt cho biết footage đã chọn có đủ thời lượng không.</li>
               <li>Bấm <b>Lập timeline</b>. Tool xếp clip (không clip nào lặp lại trong một video) và xếp nhạc.</li>
               <li>Ở màn hình <b>Duyệt timeline</b>: kéo thả để đổi thứ tự clip; đổi thứ tự bài nhạc; ở mỗi chỗ nối hai bài, chỉnh số giây <b>cắt đuôi</b> và <b>hòa tiếng</b> rồi bấm <b>Nghe thử</b>.</li>
+              <li>Với video dài, chỉnh trong Premiere tiện hơn: bấm <b>1. Xuất XML cho Premiere</b>, mở file đó trong Premiere (File › Import), chỉnh xong chọn File › Export › Final Cut Pro XML, rồi bấm <b>2. Nhập file từ Premiere</b>. Tool dựng được thứ tự, cắt clip, xóa clip, nhạc và chỗ nối; đổi tốc độ, khoảng trống hay hiệu ứng thì không.</li>
               <li>Ưng rồi bấm <b>Dựng video</b>. Khi xong, kết quả hiện <b>ĐẠT</b> hoặc báo lỗi. Bấm “Mở thư mục video” để lấy file.</li>
             </ol>
             <p class="muted" style="margin:14px 0 0">Nhãn “Trùng cặp” nghĩa là hai clip liền nhau này cũng đi liền nhau trong một video đã làm; “Đã dùng” cho biết clip từng xuất hiện ở video nào (rê chuột để xem tên). Muốn dừng giữa chừng cứ bấm Dừng; mở lại màn hình duyệt và bấm Dựng video là làm tiếp từ chỗ đã xong. Mọi chỉnh sửa được lưu ngay, đóng app mở lại vẫn còn.</p>

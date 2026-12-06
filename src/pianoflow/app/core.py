@@ -259,6 +259,9 @@ kind, initial = sys.argv[1], sys.argv[2]
 if kind == "file":
     p = filedialog.askopenfilename(parent=root, initialdir=initial or None,
         title="Chọn file LUT", filetypes=[("LUT (.cube)", "*.cube"), ("Tất cả", "*.*")])
+elif kind == "xml":
+    p = filedialog.askopenfilename(parent=root, initialdir=initial or None,
+        title="Chọn file XML xuất từ Premiere", filetypes=[("XML", "*.xml"), ("Tất cả", "*.*")])
 else:
     p = filedialog.askdirectory(parent=root, initialdir=initial or None, title="Chọn thư mục")
 sys.stdout.buffer.write((p or "").encode("utf-8"))
@@ -266,13 +269,13 @@ sys.stdout.buffer.write((p or "").encode("utf-8"))
 
 
 def pick_path(kind: str, initial: str = "") -> str:
-    """Native Windows chooser (folder or .cube file). '' when cancelled or unavailable."""
+    """Native Windows chooser (folder, .cube file or .xml file). '' when cancelled or unavailable."""
     start = initial if initial and Path(initial).exists() else ""
     if start and Path(start).is_file():
         start = str(Path(start).parent)
     try:
         r = subprocess.run([python_exe(), "-s", "-c", _PICK_SCRIPT,
-                            "file" if kind == "file" else "folder", start],
+                            kind if kind in ("file", "xml") else "folder", start],
                            capture_output=True, timeout=600, creationflags=_NO_WINDOW)
     except (OSError, subprocess.TimeoutExpired):
         return ""
