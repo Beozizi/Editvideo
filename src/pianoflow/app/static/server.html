@@ -25,7 +25,7 @@
     <button class="plain" id="quit"><i data-ic="power"></i> Thoát</button>
     <div class="who">
       <span class="who-avatar">SV</span>
-      <span><b id="machine">Máy này</b><span>Máy chủ clone</span></span>
+      <span><b id="machine">Máy này</b><span>Máy chủ clone · bản <span id="ver"></span></span></span>
     </div>
   </aside>
 
@@ -152,6 +152,7 @@ let lastState = null;
 function render(s) {
   lastState = s;
   $("#machine").textContent = s.machine;
+  $("#ver").textContent = s.version || "";
   $("#setup-note").style.display = s.configured ? "none" : "";
   if (!s.configured && !settingsLoaded) showView("settings");
   if (!settingsLoaded) {

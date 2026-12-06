@@ -93,14 +93,27 @@ def _excerpt_starts(duration: float) -> list[float]:
 
 
 def _measure_psnr(ff: FFmpeg, src: Path, clone: Path, duration: float,
-                  cancel: threading.Event | None) -> float:
+                  cancel: threading.Event | None, fps: float = 30.0) -> float:
+    """Worst luma PSNR over up to three one-second excerpts, frame-exactly aligned.
+
+    Both files keep their own timestamps (-copyts) and are trimmed in the filter graph to
+    the same window, whose edges sit half a frame away from any frame time. Seeking each
+    input on its own instead let one of them start or end a frame later: the pairs were
+    then off by a frame and good clones measured 18-36 dB instead of ~44 (15 of 48 real
+    clips were rejected that way).
+    """
+    fps = fps if fps and fps > 0 else 30.0
+    frames = max(1, round(_EXCERPT_S * fps))
     worst = float("inf")
     for start in _excerpt_starts(duration):
+        first = round(start * fps)
+        t0 = max(0.0, (first - 0.5) / fps)
+        t1 = (first + frames - 0.5) / fps
+        window = f"trim=start={t0:.6f}:end={t1:.6f},format=yuv420p10le"
+        seek = ["-ss", f"{max(0.0, t0 - 0.25):.4f}", "-t", f"{t1 - t0 + 0.75:.4f}"]
         stderr = ff.run(
-            ["-ss", f"{start:.3f}", "-t", f"{_EXCERPT_S}", "-i", str(src),
-             "-ss", f"{start:.3f}", "-t", f"{_EXCERPT_S}", "-i", str(clone),
-             "-filter_complex",
-             "[0:v]format=yuv420p10le[a];[1:v]format=yuv420p10le[b];[a][b]psnr",
+            ["-copyts", *seek, "-i", str(src), *seek, "-i", str(clone),
+             "-filter_complex", f"[0:v]{window}[a];[1:v]{window}[b];[a][b]psnr",
              "-f", "null", "-"],
             cancel=cancel)
         m = _PSNR_Y.search(stderr)
@@ -143,7 +156,8 @@ def build_clone(ff: FFmpeg, src: Path, dst: Path, info: ProbeInfo,
             _unlink(part)
             ff.run(clone_args(src, part, info, gpu_decode=False),
                    duration_s=info.duration, cancel=cancel)
-        psnr = _measure_psnr(ff, src, part, info.duration, cancel)
+        psnr = _measure_psnr(ff, src, part, info.duration, cancel,
+                             fps=float(info.fps) if info.fps else 30.0)
         if psnr < CLONE_MIN_PSNR:
             raise CloneQualityError(f"PSNR {psnr:.1f} dB < {CLONE_MIN_PSNR:.0f} dB")
         os.replace(part, dst)

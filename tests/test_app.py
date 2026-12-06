@@ -7,7 +7,7 @@ from fractions import Fraction
 
 import pytest
 
-from pianoflow.app import core
+from pianoflow.app import APP_VERSION, core
 from pianoflow.app.core import (AppServer, Job, UserError, error_text, norm_path,
                                 parse_progress, read_raw_config, write_config)
 from pianoflow.app.render_app import RenderApp
@@ -75,6 +75,8 @@ class _FakeApp:
 
     def __init__(self):
         self.calls = []
+        self.job = Job()
+        self.server = None
 
     def state(self):
         return {"hello": "xin chào"}
@@ -83,6 +85,9 @@ class _FakeApp:
         self.calls.append((action, data))
         if action == "boom":
             raise UserError("Lỗi cho người dùng")
+        if action == "quit":      # what the real apps do: stop serving shortly after
+            threading.Thread(target=lambda: (self.server.shutdown(), self.server.server_close()),
+                             daemon=True).start()
         return {"echo": data}
 
 
@@ -90,6 +95,7 @@ class _FakeApp:
 def served():
     app = _FakeApp()
     server = AppServer(0, app)
+    app.server = server
     threading.Thread(target=server.serve_forever, daemon=True).start()
     yield app, f"http://127.0.0.1:{server.server_address[1]}"
     server.shutdown()
@@ -113,8 +119,10 @@ def _post(url, body, headers=None):
 
 def test_http_state_page_and_static(served):
     _app, base = served
-    assert json.loads(_get(base + "/api/state")[1]) == {"hello": "xin chào"}
-    assert json.loads(_get(base + "/api/ping")[1]) == {"app": "fake"}
+    assert json.loads(_get(base + "/api/state")[1]) == {"hello": "xin chào",
+                                                        "version": APP_VERSION}
+    ping = json.loads(_get(base + "/api/ping")[1])
+    assert (ping["app"], ping["version"], ping["busy"]) == ("fake", APP_VERSION, False)
     assert "PianoFlow" in _get(base + "/")[1]
     assert "--primary" in _get(base + "/static/style.css")[1]
     for bad in ("/static/../core.py", "/static/nope.css", "/static/README.txt", "/other"):
@@ -281,3 +289,17 @@ def test_server_app_nightly_tick_runs_once_per_night(server_app, tmp_path, monke
 
 def test_already_running_is_false_for_a_free_port():
     assert core.already_running(9, "pianoflow-render") is False
+
+
+def test_new_install_replaces_an_idle_old_instance(served, tmp_path, monkeypatch):
+    app, base = served
+    port = int(base.rsplit(":", 1)[1])
+    info = core.running_instance(port, "fake")
+    assert info and core.running_instance(port, "other-app") is None
+    assert core._same_install(info) is True                # same version, same folder
+    assert core._same_install({**info, "version": "0.2.0"}) is False
+    assert core._same_install({"app": "fake"}) is False    # 0.2.0 / 0.2.1 answered like this
+    monkeypatch.setenv("PIANOFLOW_HOME", str(tmp_path))    # "unpacked to another folder"
+    assert core._same_install(info) is False
+    assert core._ask_to_quit(port, "fake", wait_s=10) is True
+    assert ("quit", {}) in app.calls and core.running_instance(port, "fake") is None

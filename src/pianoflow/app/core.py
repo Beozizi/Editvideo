@@ -23,9 +23,12 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
+from . import APP_VERSION
+
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 PROGRESS_RE = re.compile(r"^\s*\[\s*(\d{1,3})%\]\s*(.*)$")
+MAX_BODY = 1_000_000
 LOG_KEEP = 400
 LOG_SEND = 200
 _CONTENT_TYPES = {".html": "text/html", ".css": "text/css", ".js": "text/javascript",
@@ -335,9 +338,10 @@ class _Handler(BaseHTTPRequestHandler):
             return
         path = self.path.split("?", 1)[0]
         if path == "/api/ping":
-            self._json({"app": app.app_id})
+            self._json({"app": app.app_id, "version": APP_VERSION, "home": str(home()),
+                        "busy": bool(app.job.snapshot()["running"])})
         elif path == "/api/state":
-            self._json(app.state())
+            self._json({**app.state(), "version": APP_VERSION})
         elif path in ("/", "/index.html"):
             self._static(app.page)
         elif path.startswith("/static/"):
@@ -354,6 +358,13 @@ class _Handler(BaseHTTPRequestHandler):
 
     def do_POST(self) -> None:  # noqa: N802
         app = self.server.app
+        # always take the body off the socket first: answering before the client finished
+        # sending makes Windows reset the connection instead of delivering the answer
+        try:
+            size = min(int(self.headers.get("Content-Length") or 0), MAX_BODY)
+        except ValueError:
+            size = 0
+        raw = self.rfile.read(size) if size else b""
         # the custom header cannot be sent by another website without a CORS preflight,
         # which this server never grants
         if not self._host_ok() or self.headers.get("X-PianoFlow") != "1":
@@ -363,8 +374,7 @@ class _Handler(BaseHTTPRequestHandler):
             self._send(404, b"not found", "text/plain")
             return
         try:
-            size = int(self.headers.get("Content-Length") or 0)
-            data = json.loads(self.rfile.read(size) or b"{}") if size else {}
+            data = json.loads(raw or b"{}")
             if not isinstance(data, dict):
                 raise ValueError("body")
         except ValueError:
@@ -388,12 +398,42 @@ class AppServer(ThreadingHTTPServer):
         self.app = app
 
 
-def already_running(port: int, app_id: str) -> bool:
+def running_instance(port: int, app_id: str) -> dict | None:
+    """Ping answer of an instance of this app already listening on the port, else None."""
     try:
         with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/ping", timeout=2) as r:
-            return json.loads(r.read()).get("app") == app_id
+            info = json.loads(r.read())
     except (OSError, ValueError, urllib.error.URLError):
-        return False
+        return None
+    return info if isinstance(info, dict) and info.get("app") == app_id else None
+
+
+def already_running(port: int, app_id: str) -> bool:
+    return running_instance(port, app_id) is not None
+
+
+def _same_install(info: dict) -> bool:
+    try:
+        same_home = Path(info.get("home", "")).resolve() == home()
+    except OSError:
+        same_home = False
+    return info.get("version") == APP_VERSION and same_home
+
+
+def _ask_to_quit(port: int, app_id: str, wait_s: float = 15.0) -> bool:
+    """Tell another (older / other-folder) instance to exit; True once the port is free."""
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/api/quit", data=b"{}", method="POST",
+                                 headers={"Content-Type": "application/json", "X-PianoFlow": "1"})
+    try:
+        urllib.request.urlopen(req, timeout=5).read()
+    except (OSError, urllib.error.URLError):
+        pass
+    deadline = time.time() + wait_s
+    while time.time() < deadline:
+        if running_instance(port, app_id) is None:
+            return True
+        time.sleep(0.5)
+    return False
 
 
 APP_LOG_NAME = "pianoflow_app_loi.log"
@@ -419,10 +459,16 @@ def run_app(make_app, port: int, argv: list[str]) -> int:
 def serve(app, port: int, *, show: bool = True) -> int:
     """Run the app until it asks to exit. A second launch just shows the running one."""
     url = f"http://127.0.0.1:{port}/"
-    if already_running(port, app.app_id):
-        if show:
-            open_window(url)
-        return 0
+    other = running_instance(port, app.app_id)
+    if other is not None:
+        # same install, or another one that is in the middle of work: just show it.
+        # An idle instance of another version/folder is replaced by this one, otherwise a
+        # freshly unpacked update would silently keep showing the old program.
+        if _same_install(other) or other.get("busy") or not _ask_to_quit(port, app.app_id):
+            if show:
+                open_window(url)
+            return 0
+        time.sleep(1.0)     # let the old process release the port
     try:
         server = AppServer(port, app)
     except OSError as e:

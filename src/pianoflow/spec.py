@@ -5,7 +5,10 @@ CLONE_BITRATE = "60M"  # nominal average (documentation); encode is constant-qua
 CLONE_CQ = 20
 CLONE_MAXRATE = "80M"
 CLONE_BUFSIZE = "120M"
-CLONE_MIN_PSNR = 37.5  # gate catches broken encodes, not grain; see ruling R7
+# Gate for broken encodes only (wrong / shifted / corrupt frames measure 18-25 dB).
+# It was 37.5 (ruling R7) until real footage showed detailed scenes (foliage, grain)
+# giving 33-36 dB clones that score VMAF 97-100: those must not be rejected.
+CLONE_MIN_PSNR = 28.0
 
 # Output (3840x2160 HEVC Main10, p010le, VBR)
 OUT_BITRATE = "40M"
