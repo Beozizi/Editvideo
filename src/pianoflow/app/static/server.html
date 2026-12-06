@@ -1,0 +1,240 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PianoFlow · Máy chủ</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body data-quit-text="Thoát thì máy chủ ngừng chuẩn bị footage và không tự chạy ban đêm nữa. Nếu chỉ muốn đóng cửa sổ, hãy bấm dấu X của cửa sổ thay vì Thoát.">
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="brand-mark"><svg viewBox="0 0 24 24"><path d="M5 5v14M10 5v9M14 5v9M19 5v14M5 19h14"/></svg></span>
+      <span>PianoFlow<small>Máy chủ</small></span>
+    </div>
+    <button class="btn primary block" id="run-now"><i data-ic="play"></i> Chạy ngay</button>
+    <div class="nav">
+      <button data-view="home" data-title="Tổng quan" class="active"><i data-ic="home"></i> Tổng quan</button>
+    </div>
+    <div class="sidebar-spacer"></div>
+    <div class="nav">
+      <button data-view="settings" data-title="Cài đặt"><i data-ic="gear"></i> Cài đặt</button>
+      <button data-view="help" data-title="Hướng dẫn"><i data-ic="help"></i> Hướng dẫn</button>
+    </div>
+    <button class="plain" id="quit"><i data-ic="power"></i> Thoát</button>
+    <div class="who">
+      <span class="who-avatar">SV</span>
+      <span><b id="machine">Máy này</b><span>Máy chủ clone</span></span>
+    </div>
+  </aside>
+
+  <main class="inset">
+    <div class="topbar">
+      <h1 id="page-title">Tổng quan</h1>
+      <span class="grow"></span>
+      <span class="muted" id="published-note"></span>
+      <button class="btn sm" id="open-data"><i data-ic="folder"></i> Mở thư mục dữ liệu</button>
+    </div>
+    <div class="content">
+
+      <!-- ============ Tổng quan ============ -->
+      <section class="view active" id="view-home">
+        <div class="note warn" id="setup-note" style="display:none">Lần đầu dùng: hãy mở <b>Cài đặt</b> và khai thư mục footage trên NAS và thư mục dữ liệu của máy chủ.</div>
+        <div class="stats six">
+          <div class="stat"><div class="label">Clip trong thư viện</div><div class="value" id="st-total">–</div>
+            <div class="foot">Đã quét từ NAS</div><div class="sub">Quét lại ở mỗi lượt chạy</div></div>
+          <div class="stat"><div class="label">Đã có bản clone</div><div class="value" id="st-cloned">–</div>
+            <div class="progress thin" id="clone-bar"><i></i></div><div class="sub" id="st-cloned-sub" style="margin-top:8px">–</div></div>
+          <div class="stat"><div class="label">Chờ clone</div><div class="value" id="st-waiting">–</div>
+            <div class="foot">Sẽ làm ở các lượt tới</div><div class="sub">Clone toàn bộ mất nhiều đêm</div></div>
+          <div class="stat"><div class="label">Clone lỗi</div><div class="value" id="st-failed">–</div>
+            <div class="foot" id="st-failed-foot">Không có</div>
+            <div class="sub"><button class="btn sm" id="retry-failed" style="display:none">Thử lại các clip lỗi</button></div></div>
+          <div class="stat"><div class="label">Đã chấm điểm</div><div class="value" id="st-scored">–</div>
+            <div class="foot">Điểm kỹ thuật</div><div class="sub">Dùng để chọn clip đẹp</div></div>
+          <div class="stat"><div class="label">Ổ dữ liệu còn trống</div><div class="value" id="st-free">–</div>
+            <div class="foot" id="st-free-foot">Thư mục clone</div><div class="sub">Toàn bộ thư viện cần khoảng 1,2 TB</div></div>
+        </div>
+
+        <div class="card" id="job-card" style="display:none">
+          <div class="card-head row-between">
+            <div><h2 id="job-title"></h2><p>Quét → tạo bản clone → chấm điểm → gửi danh sách clip.</p></div>
+            <span class="badge" id="job-badge"></span>
+          </div>
+          <div class="card-body">
+            <div class="progress" id="job-bar"><i></i></div>
+            <div class="job-line"><span class="stage" id="job-stage"></span><span class="muted" id="job-meta"></span></div>
+            <div class="muted" id="job-last" style="margin-top:6px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"></div>
+            <div class="note" id="job-message" style="display:none;margin-top:12px"></div>
+            <div class="job-actions">
+              <button class="btn danger" id="job-stop"><i data-ic="stop"></i> Dừng</button>
+              <button class="btn ghost" id="job-log-toggle">Xem nhật ký</button>
+            </div>
+            <pre class="log" id="job-log"></pre>
+          </div>
+        </div>
+
+        <div class="cols">
+          <div class="card">
+            <div class="card-head row-between">
+              <div><h2>Tự động ban đêm</h2><p id="night-range">Mỗi đêm từ 22h đến 7h.</p></div>
+              <label class="switch"><input type="checkbox" id="auto-night"><span></span></label>
+            </div>
+            <div class="card-body">
+              <p style="margin:0 0 10px">Khi bật, mỗi đêm máy chủ tự quét thư viện, tạo bản clone, chấm điểm và gửi danh sách clip cho các máy render. Việc đọc NAS được giới hạn tốc độ để không làm chậm các nhóm khác.</p>
+              <div class="note" id="night-status"></div>
+            </div>
+          </div>
+          <div class="card">
+            <div class="card-head"><h2>Lượt chạy gần nhất</h2><p id="last-when">Chưa chạy lần nào.</p></div>
+            <div class="card-body">
+              <div class="note" id="last-message">Bấm “Chạy ngay” để bắt đầu lượt đầu tiên.</div>
+              <p class="muted" style="margin:12px 0 0" id="published-line"></p>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ Cài đặt ============ -->
+      <section class="view" id="view-settings">
+        <div class="card" style="max-width:720px">
+          <div class="card-head"><h2>Cài đặt máy chủ</h2><p>Chỉ cần khai một lần.</p></div>
+          <div class="card-body">
+            <div class="field"><label for="s-library">Thư mục footage gốc trên NAS</label>
+              <div class="with-btn"><input class="input" id="s-library" placeholder="Y:\4K Piano" autocomplete="off">
+                <button class="btn" id="pick-library">Chọn…</button></div>
+              <span class="hint">Mỗi thư mục con cấp 1 là một chủ đề. Chỉ máy chủ đọc thư mục này.</span></div>
+            <div class="field"><label for="s-data">Thư mục dữ liệu của máy chủ</label>
+              <div class="with-btn"><input class="input" id="s-data" placeholder="E:\PianoFlow" autocomplete="off">
+                <button class="btn" id="pick-data">Chọn…</button></div>
+              <span class="hint">Đặt trên ổ NVMe lớn (khoảng 1,2 TB cho toàn bộ thư viện) và <b>chia sẻ thư mục này qua mạng</b> cho các máy render.</span></div>
+            <div class="field"><label for="s-limit">Giới hạn tốc độ đọc NAS (MB/giây)</label>
+              <input class="input" id="s-limit" style="max-width:160px" inputmode="decimal" autocomplete="off">
+              <span class="hint">Mặc định 20. Tăng lên nếu NAS rảnh, giảm nếu các nhóm khác bị chậm.</span></div>
+            <button class="btn primary" id="save-settings">Lưu cài đặt</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ Hướng dẫn ============ -->
+      <section class="view" id="view-help">
+        <div class="card" style="max-width:720px">
+          <div class="card-head"><h2>Máy chủ làm gì</h2></div>
+          <div class="card-body">
+            <ol class="steps">
+              <li><b>Quét</b> thư viện footage trên NAS để biết có những clip nào.</li>
+              <li><b>Tạo bản clone</b> nhẹ của từng clip và lưu trên ổ của máy chủ. Các máy render chỉ đọc bản clone, không đọc NAS.</li>
+              <li><b>Chấm điểm</b> kỹ thuật từng clip (độ nét, nhiễu, phơi sáng, rung).</li>
+              <li><b>Gửi danh sách clip</b> cho các máy render để các bạn chọn chủ đề và dựng video.</li>
+            </ol>
+            <p class="muted" style="margin:14px 0 0">Bật “Tự động ban đêm” rồi để ứng dụng chạy. Có thể đóng cửa sổ bằng dấu X: máy chủ vẫn làm việc; mở lại ứng dụng để xem. Chỉ bấm Thoát khi muốn dừng hẳn. Máy tính phải bật qua đêm và không được ngủ (sleep).</p>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<div class="modal-back" id="modal"><div class="modal">
+  <h3 id="modal-title"></h3><p id="modal-text"></p>
+  <div class="actions"><button class="btn" id="modal-cancel">Hủy</button><button class="btn primary" id="modal-ok">Đồng ý</button></div>
+</div></div>
+<div class="toast" id="toast"></div>
+<div class="offline" id="offline"><div><b>Ứng dụng máy chủ đã thoát.</b><br>Hãy mở lại PianoFlow Máy chủ từ thư mục cài đặt.</div></div>
+
+<script src="/static/common.js"></script>
+<script>
+"use strict";
+let settingsLoaded = false;
+let lastState = null;
+
+function render(s) {
+  lastState = s;
+  $("#machine").textContent = s.machine;
+  $("#setup-note").style.display = s.configured ? "none" : "";
+  if (!s.configured && !settingsLoaded) showView("settings");
+  if (!settingsLoaded) {
+    settingsLoaded = true;
+    $("#s-library").value = s.settings.library_root.replaceAll("/", "\\");
+    $("#s-data").value = s.settings.data_dir.replaceAll("/", "\\");
+    $("#s-limit").value = s.settings.nas_limit;
+  }
+
+  const st = s.stats;
+  $("#st-total").textContent = st ? num(st.total) : "–";
+  $("#st-cloned").textContent = st ? num(st.cloned) : "–";
+  $("#st-waiting").textContent = st ? num(st.waiting) : "–";
+  $("#st-failed").textContent = st ? num(st.failed) : "–";
+  $("#st-scored").textContent = st ? num(st.scored) : "–";
+  const pct = st && st.total ? Math.round((st.cloned / st.total) * 100) : 0;
+  $("#clone-bar").firstElementChild.style.width = pct + "%";
+  $("#st-cloned-sub").textContent = st ? `${pct}% thư viện đã sẵn sàng` : "Chưa quét thư viện";
+  $("#st-failed-foot").textContent = st && st.failed ? "Bị bỏ qua ở các lượt sau" : "Không có";
+  $("#retry-failed").style.display = st && st.failed && !s.job.running ? "" : "none";
+  $("#st-free").textContent = s.free_gb === null ? "–" : num(s.free_gb) + " GB";
+  $("#st-free-foot").textContent = s.free_gb !== null && s.free_gb < 50 ? "Sắp đầy — cần dọn ổ" : "Thư mục clone";
+  $("#st-free-foot").className = "foot" + (s.free_gb !== null && s.free_gb < 50 ? " danger-text" : "");
+
+  $("#published-note").textContent = s.published ? "Đã gửi danh sách clip: " + s.published : "";
+  $("#published-line").textContent = s.published
+    ? "Danh sách clip gửi cho các máy render lần cuối lúc " + s.published + "."
+    : "Chưa gửi danh sách clip cho máy render lần nào.";
+
+  $("#auto-night").checked = s.auto_night;
+  $("#night-range").textContent = `Mỗi đêm từ ${s.night.start}h đến ${s.night.end}h.`;
+  const ns = $("#night-status");
+  if (!s.auto_night) { ns.className = "note"; ns.textContent = "Đang tắt. Máy chủ chỉ chạy khi bạn bấm “Chạy ngay”."; }
+  else if (s.job.running) { ns.className = "note ok"; ns.textContent = "Đang bật. Máy chủ đang chạy."; }
+  else if (s.night.now_in_window) { ns.className = "note ok"; ns.textContent = "Đang bật. Bây giờ đang trong khung giờ đêm; lượt đêm nay sẽ tự chạy (hoặc đã chạy xong)."; }
+  else { ns.className = "note ok"; ns.textContent = `Đang bật. Lượt tiếp theo tự bắt đầu lúc ${s.night.start}h tối nay. Hãy để ứng dụng chạy và máy không ngủ.`; }
+
+  const last = s.last_run || {};
+  if (last.when) {
+    const word = { ok: "Hoàn tất", fail: "Có lỗi", cancelled: "Đã dừng" }[last.result] || "";
+    $("#last-when").textContent = `${word} lúc ${last.when}`;
+    const lm = $("#last-message");
+    lm.className = "note " + ({ ok: "ok", fail: "fail", cancelled: "warn" }[last.result] || "");
+    lm.textContent = last.message || "";
+  }
+
+  renderJob(s.job);
+  const lastLine = s.job.log.length ? s.job.log[s.job.log.length - 1] : "";
+  $("#job-last").textContent = s.job.running ? lastLine : "";
+  $("#run-now").disabled = s.job.running;
+}
+
+async function runNow(retryFailed) {
+  const s = lastState;
+  if (!s) return;
+  if (!s.night.now_in_window) {
+    const ok = await askConfirm("Chạy ngay trong giờ làm việc?",
+      `Bây giờ ngoài khung giờ đêm (${s.night.start}h–${s.night.end}h). Chạy ngay sẽ đọc NAS trong giờ làm việc, ` +
+      `ở mức tối đa ${s.settings.nas_limit} MB/giây. Bạn có thể bấm Dừng bất cứ lúc nào.`, "Chạy ngay");
+    if (!ok) return;
+  }
+  if (await act(() => api("start", { retry_failed: !!retryFailed }))) showView("home");
+}
+
+function wire() {
+  wireCommon();
+  $("#run-now").onclick = () => runNow(false);
+  $("#retry-failed").onclick = () => runNow(true);
+  $("#auto-night").onchange = (e) => act(() => api("auto", { enabled: e.target.checked }));
+  $("#open-data").onclick = () => act(() => api("open"));
+  $("#pick-library").onclick = () => pickInto($("#s-library"), "folder");
+  $("#pick-data").onclick = () => pickInto($("#s-data"), "folder");
+  $("#save-settings").onclick = async () => {
+    const r = await act(() => api("settings", { library_root: $("#s-library").value,
+      data_dir: $("#s-data").value, nas_limit: $("#s-limit").value }));
+    if (!r) return;
+    if (r.warning) toast(r.warning, "fail");
+    else { toast("Đã lưu cài đặt."); showView("home"); }
+  };
+}
+
+wire();
+startPolling(render);
+</script>
+</body>
+</html>

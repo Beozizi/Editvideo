@@ -1,0 +1,39 @@
+PIANOFLOW - DỰNG VIDEO (bản cho máy của bạn edit)
+==================================================
+
+Không cần cài gì thêm. Máy cần: Windows 10/11 64-bit, card NVIDIA (RTX 3060 / 5060 ...) có
+driver mới, và trình duyệt Edge hoặc Chrome (Windows có sẵn Edge).
+
+1. Giải nén ra một thư mục có đường dẫn ngắn, ví dụ D:\PianoFlow.
+
+2. Bấm đúp  kiem-tra-may.bat  (làm một lần trên mỗi máy, mất khoảng 1 phút).
+   Dòng KẾT LUẬN cho biết card của máy có dựng được không.
+
+3. Bấm đúp  "PianoFlow Dung video.bat"  để mở ứng dụng.
+
+4. Lần đầu, ứng dụng mở phần Cài đặt. Khai hai thứ rồi bấm Lưu:
+     - Thư mục dữ liệu của máy chủ: thư mục mà máy chủ clone chia sẻ qua mạng,
+       ví dụ  \\MAY-CHU\PianoFlow
+     - Thư mục xuất video: nên nằm trên ổ SSD, còn trống ít nhất 130 GB cho video 3 giờ.
+
+5. Ở màn hình "Dựng video": đặt tên, chọn thời lượng, chọn thư mục nhạc trên máy mình,
+   chọn LUT nếu cần, tích các chủ đề, rồi bấm "Dựng video".
+   Lần đầu nên thử 20 phút.
+
+6. Khi xong, ứng dụng báo ĐẠT hoặc báo lỗi. Bấm "Mở thư mục video" để lấy file .mp4.
+   Trong thư mục đó còn có file báo cáo và file .xml để mở timeline trong Premiere hoặc
+   DaVinci Resolve (file .xml chưa được thử trong hai phần mềm này).
+
+Dừng giữa chừng: bấm Dừng. Lần sau bấm "Dựng video" với cùng tên là làm tiếp.
+Danh sách chủ đề trống: máy chủ chưa chạy xong lượt nào, hoặc địa chỉ máy chủ sai.
+
+LỖI ĐÃ BIẾT
+  - Video khoảng 3 giờ xuất ra ổ HDD có thể bị báo KHÔNG ĐẠT với dòng
+    "Sai số khung hình: có -1". Đây là báo sai, video vẫn đúng. Xuất ra SSD thì không gặp.
+  - Bước "Đang ghép các đoạn và âm thanh" rất chậm trên ổ HDD.
+
+Nếu bấm đúp mà không thấy cửa sổ nào hiện ra: xem file  pianoflow_app_loi.log  trong thư mục
+này và gửi cho người hỗ trợ.
+
+ffmpeg đi kèm là bản "full build" của gyan.dev (giấy phép GPL). Python đi kèm theo giấy phép
+PSF (xem python\LICENSE.txt).

@@ -1,0 +1,288 @@
+"""PianoFlow - Dựng video: the app editors use on a render machine.
+
+Fill in one form, press one button: fetch the clip list from the clone server, plan the
+video, render it, check it. Start with ``python -m pianoflow.app.render_app``.
+"""
+from __future__ import annotations
+
+import socket
+import sys
+import threading
+import time
+from pathlib import Path
+
+from ..catalogsync import CatalogSyncError, sync_catalog, topic_stats
+from ..cli import parse_duration
+from ..config import load_settings
+from ..names import validate_video_name
+from .core import (Job, StateFile, UserError, config_path, error_text, fmt_time, home,
+                   norm_path, open_in_explorer, pick_path, read_raw_config, run_app, run_cli,
+                   write_config)
+
+PORT = 47821
+IDLE_EXIT_S = 120.0          # no page open and nothing running -> the app closes itself
+VIDEO_LIST_MAX = 50
+_REQUIRED = ("clone_root", "shared_dir", "output_root")
+
+
+class RenderApp:
+    app_id = "pianoflow-render"
+    page = "render.html"
+
+    def __init__(self) -> None:
+        self.job = Job()
+        self.memory = StateFile(home() / "app_state.json")
+        self.last_seen = time.time()
+        self.quit = False
+        self.last_name = ""
+        self._topics: tuple[float, list[dict]] = (-1.0, [])
+        self._videos: tuple[float, list[dict]] = (0.0, [])
+
+    # ---------------------------------------------------------------- settings
+
+    def _raw(self) -> dict:
+        return read_raw_config(config_path())
+
+    def configured(self) -> bool:
+        raw = self._raw()
+        return all(raw.get(k) for k in _REQUIRED)
+
+    def _settings_view(self) -> dict:
+        raw = self._raw()
+        clone_root = norm_path(raw.get("clone_root", ""))
+        server_dir = clone_root.rsplit("/", 1)[0] if clone_root.endswith("/clones") else clone_root
+        return {"server_dir": server_dir if self.configured() else "",
+                "output_root": norm_path(raw.get("output_root", "")) if self.configured() else "",
+                "library_root": norm_path(raw.get("library_root", "")) or "Y:/4K Piano"}
+
+    def _save_settings(self, data: dict) -> dict:
+        server_dir = norm_path(data.get("server_dir", ""))
+        output_root = norm_path(data.get("output_root", ""))
+        library_root = norm_path(data.get("library_root", "")) or "Y:/4K Piano"
+        if not server_dir:
+            raise UserError("Chưa nhập thư mục dữ liệu của máy chủ.")
+        if not output_root:
+            raise UserError("Chưa chọn thư mục xuất video.")
+        if self.job.running:
+            raise UserError("Đang dựng video, chưa đổi cài đặt được. Hãy dừng trước.")
+        try:
+            Path(output_root).mkdir(parents=True, exist_ok=True)
+        except OSError as e:
+            raise UserError(f"Không tạo được thư mục xuất video {output_root}: {e}") from e
+        raw = self._raw()
+        write_config(config_path(), {
+            "ffmpeg_dir": norm_path(raw.get("ffmpeg_dir", "")) or "ffmpeg",
+            "library_root": library_root,
+            "clone_root": server_dir + "/clones",
+            "shared_dir": server_dir + "/shared",
+            "cache_db": norm_path(raw.get("cache_db", "")) or "cache/pianoflow.db",
+            "output_root": output_root,
+        }, nas_read_limit=raw.get("nas_read_limit_mbps"), machine_name=raw.get("machine_name"))
+        self._videos = (0.0, [])
+        try:
+            self._sync()
+        except UserError as e:
+            return {"warning": str(e)}
+        return {}
+
+    def _sync(self) -> bool:
+        s = load_settings(config_path())
+        try:
+            return sync_catalog(s.shared_dir, s.cache_db)
+        except CatalogSyncError as e:
+            raise UserError(str(e)) from e
+
+    # ---------------------------------------------------------------- state
+
+    def _topic_list(self, cache_db: Path) -> list[dict]:
+        try:
+            stamp = cache_db.stat().st_mtime
+        except OSError:
+            return []
+        if stamp != self._topics[0]:
+            self._topics = (stamp, [{"topic": t.topic, "clips": t.clips, "seconds": t.seconds}
+                                    for t in topic_stats(cache_db)])
+        return self._topics[1]
+
+    def _video_list(self, output_root: Path) -> list[dict]:
+        if time.time() - self._videos[0] < 5.0:
+            return self._videos[1]
+        rows = []
+        try:
+            dirs = [d for d in output_root.iterdir() if d.is_dir() and not d.name.startswith("_")]
+        except OSError:
+            dirs = []
+        for d in dirs:
+            mp4, report = d / f"{d.name}.mp4", d / f"{d.name}_baocao.txt"
+            status = ""
+            try:
+                first = report.read_text(encoding="utf-8").splitlines()[0]
+                status = "fail" if "KHÔNG ĐẠT" in first else ("ok" if "ĐẠT" in first else "")
+            except (OSError, IndexError):
+                pass
+            if not status:
+                if not (d / "_work").is_dir() and not mp4.is_file():
+                    continue
+                status = "partial"
+            try:
+                when = (mp4 if mp4.is_file() else d).stat().st_mtime
+                size = mp4.stat().st_size if mp4.is_file() else 0
+            except OSError:
+                when, size = 0.0, 0
+            rows.append({"name": d.name, "status": status, "when": when,
+                         "when_text": fmt_time(when), "size_gb": round(size / 1e9, 1),
+                         "has_report": report.is_file()})
+        rows.sort(key=lambda r: r["when"], reverse=True)
+        self._videos = (time.time(), rows[:VIDEO_LIST_MAX])
+        return self._videos[1]
+
+    def state(self) -> dict:
+        self.last_seen = time.time()
+        out = {"app": "render", "machine": socket.gethostname(), "configured": self.configured(),
+               "settings": self._settings_view(), "form": self.memory.get("form", {}),
+               "job": self.job.snapshot(), "last_name": self.last_name,
+               "topics": [], "catalog_time": "", "videos": []}
+        if out["configured"]:
+            try:
+                s = load_settings(config_path())
+            except (OSError, ValueError, KeyError):
+                return out
+            out["topics"] = self._topic_list(Path(s.cache_db))
+            out["catalog_time"] = fmt_time(self._topics[0]) if self._topics[0] > 0 else ""
+            out["videos"] = self._video_list(Path(s.output_root))
+        return out
+
+    # ---------------------------------------------------------------- actions
+
+    def post(self, action: str, data: dict) -> dict:
+        self.last_seen = time.time()
+        if action == "settings":
+            return self._save_settings(data)
+        if action == "pick":
+            return {"path": pick_path(str(data.get("kind", "folder")), str(data.get("initial", "")))}
+        if action == "quit":
+            self.quit = True
+            return {}
+        if action == "stop":
+            self.job.stop()
+            return {}
+        if not self.configured():
+            raise UserError("Chưa cài đặt. Hãy mở phần Cài đặt trước.")
+        if action == "refresh":
+            return {"changed": self._sync()}
+        if action == "start":
+            return self._start(data)
+        if action == "open":
+            return self._open(data)
+        raise UserError(f"Không có thao tác: {action}")
+
+    def _open(self, data: dict) -> dict:
+        root = Path(load_settings(config_path()).output_root)
+        what = data.get("what")
+        if what == "output":
+            open_in_explorer(root)
+            return {}
+        try:
+            name = validate_video_name(str(data.get("name", "")))
+        except ValueError as e:
+            raise UserError(str(e)) from e
+        folder = root / name
+        open_in_explorer(folder / f"{name}_baocao.txt" if what == "report" else folder)
+        return {}
+
+    def _start(self, data: dict) -> dict:
+        name = str(data.get("name", "")).strip()
+        try:
+            name = validate_video_name(name)
+        except ValueError as e:
+            raise UserError(str(e)) from e
+        topics = [str(t) for t in data.get("topics", []) if str(t).strip()]
+        if not topics:
+            raise UserError("Chưa chọn chủ đề nào.")
+        duration = str(data.get("duration", "")).strip() or "3:00:00"
+        try:
+            parse_duration(duration)
+        except ValueError as e:
+            raise UserError(str(e)) from e
+        music = norm_path(data.get("music", ""))
+        if not music or not Path(music).is_dir():
+            raise UserError("Chưa chọn thư mục nhạc, hoặc thư mục không tồn tại.")
+        lut = norm_path(data.get("lut", ""))
+        if lut and not Path(lut).is_file():
+            raise UserError(f"Không tìm thấy file LUT: {lut}")
+        form = {"name": name, "theme": str(data.get("theme", "")).strip(), "duration": duration,
+                "music": music, "lut": lut, "topics": topics}
+        self.memory.set("form", form)
+        if not self.job.begin(f"Dựng video “{name}”"):
+            raise UserError("Đang có một video được dựng. Hãy chờ xong hoặc bấm Dừng.")
+        self.last_name = name
+        threading.Thread(target=self._run, args=(form, bool(data.get("allow_short"))),
+                         daemon=True).start()
+        return {}
+
+    def _run(self, form: dict, allow_short: bool) -> None:
+        job, cfg = self.job, config_path()
+        stopped = "Đã dừng. Bấm “Dựng video” lần nữa để làm tiếp từ chỗ đã xong."
+        try:
+            settings = load_settings(cfg)
+            job.set_stage("Đang lấy danh sách clip từ máy chủ ...")
+            try:
+                sync_catalog(settings.shared_dir, settings.cache_db)
+            except CatalogSyncError as e:
+                if not Path(settings.cache_db).is_file():
+                    job.finish("fail", str(e))
+                    return
+                job.log(f"Cảnh báo: {e} Tạm dùng danh sách clip đã lưu trên máy này.")
+            plan_path = Path(settings.output_root) / "_kehoach" / f"{form['name']}.json"
+            args = ["plan", "--name", form["name"], "--topics", ",".join(form["topics"]),
+                    "--theme", form["theme"], "--duration", form["duration"],
+                    "--music", form["music"], "-o", str(plan_path)]
+            if form["lut"]:
+                args += ["--lut", form["lut"]]
+            job.set_stage("Đang lập kế hoạch video ...")
+            rc, lines = run_cli(job, args, cfg)
+            if rc == -1:
+                job.finish("cancelled", stopped)
+                return
+            short = False
+            if rc == 2:
+                warns = [ln.strip() for ln in lines if ln.strip().startswith("CẢNH BÁO")]
+                if any("nhạc thiếu" in w for w in warns):
+                    job.finish("fail", "\n".join(warns))
+                    return
+                if not allow_short:
+                    job.finish("confirm", "\n".join(warns))
+                    return
+                short = True
+            elif rc != 0:
+                job.finish("fail", error_text(lines, "Không lập được kế hoạch video."))
+                return
+            job.set_stage("Đang chuẩn bị dựng ...")
+            rc, lines = run_cli(job, ["render", str(plan_path)]
+                                + (["--allow-short"] if short else []), cfg)
+            self._videos = (0.0, [])
+            if rc == 0:
+                job.finish("ok", "Video đã dựng xong và ĐẠT kiểm tra.")
+            elif rc == -1:
+                job.finish("cancelled", stopped)
+            else:
+                job.finish("fail", error_text(lines, "Dựng video không thành công."))
+        except Exception as e:  # noqa: BLE001 - the page must always get a result
+            job.finish("fail", f"Lỗi không mong muốn: {type(e).__name__}: {e}")
+
+    # ---------------------------------------------------------------- lifetime
+
+    def on_started(self, _server) -> None:
+        pass
+
+    def should_exit(self) -> bool:
+        return self.quit or (not self.job.running and time.time() - self.last_seen > IDLE_EXIT_S)
+
+
+def main(argv: list[str] | None = None) -> int:
+    argv = sys.argv[1:] if argv is None else argv
+    return run_app(RenderApp, PORT, argv)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

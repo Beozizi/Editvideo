@@ -1,0 +1,357 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PianoFlow · Dựng video</title>
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body data-quit-text="Đóng ứng dụng dựng video? Nếu đang dựng dở, video sẽ dừng lại; lần sau bấm Dựng video để làm tiếp.">
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="brand-mark"><svg viewBox="0 0 24 24"><path d="M5 5v14M10 5v9M14 5v9M19 5v14M5 19h14"/></svg></span>
+      <span>PianoFlow<small>Dựng video</small></span>
+    </div>
+    <button class="btn primary block" id="new-video"><i data-ic="plus"></i> Dựng video mới</button>
+    <div class="nav">
+      <button data-view="make" data-title="Dựng video" class="active"><i data-ic="film"></i> Dựng video</button>
+      <button data-view="videos" data-title="Video đã dựng"><i data-ic="list"></i> Video đã dựng</button>
+    </div>
+    <div class="sidebar-spacer"></div>
+    <div class="nav">
+      <button data-view="settings" data-title="Cài đặt"><i data-ic="gear"></i> Cài đặt</button>
+      <button data-view="help" data-title="Hướng dẫn"><i data-ic="help"></i> Hướng dẫn</button>
+    </div>
+    <button class="plain" id="quit"><i data-ic="power"></i> Thoát</button>
+    <div class="who">
+      <span class="who-avatar">PC</span>
+      <span><b id="machine">Máy này</b><span>Máy render</span></span>
+    </div>
+  </aside>
+
+  <main class="inset">
+    <div class="topbar">
+      <h1 id="page-title">Dựng video</h1>
+      <span class="grow"></span>
+      <span class="muted" id="catalog-note"></span>
+      <button class="btn sm" id="refresh"><i data-ic="refresh"></i> Cập nhật danh sách clip</button>
+    </div>
+    <div class="content">
+
+      <!-- ============ Dựng video ============ -->
+      <section class="view active" id="view-make">
+        <div class="note warn" id="setup-note" style="display:none">Lần đầu dùng: hãy mở <b>Cài đặt</b> và khai thư mục của máy chủ và thư mục xuất video.</div>
+        <div class="stats">
+          <div class="stat"><div class="label">Chủ đề sẵn sàng</div><div class="value" id="st-topics">–</div>
+            <div class="foot">Đã có bản clone</div><div class="sub">Chọn ở bảng bên dưới</div></div>
+          <div class="stat"><div class="label">Clip sẵn sàng</div><div class="value" id="st-clips">–</div>
+            <div class="foot">Dùng được để dựng</div><div class="sub">Tất cả chủ đề</div></div>
+          <div class="stat"><div class="label">Tổng footage</div><div class="value" id="st-footage">–</div>
+            <div class="foot">Giờ : phút : giây</div><div class="sub">Không lặp clip trong một video</div></div>
+          <div class="stat"><div class="label">Danh sách clip</div><div class="value" id="st-catalog" style="font-size:18px">–</div>
+            <div class="foot">Lấy từ máy chủ</div><div class="sub">Tự cập nhật mỗi lần dựng</div></div>
+        </div>
+
+        <div class="card" id="job-card" style="display:none">
+          <div class="card-head row-between">
+            <div><h2 id="job-title"></h2><p>Dừng giữa chừng không mất phần đã dựng.</p></div>
+            <span class="badge" id="job-badge"></span>
+          </div>
+          <div class="card-body">
+            <div class="progress" id="job-bar"><i></i></div>
+            <div class="job-line"><span class="stage" id="job-stage"></span><span class="muted" id="job-meta"></span></div>
+            <div class="note" id="job-message" style="display:none;margin-top:12px"></div>
+            <div class="job-actions">
+              <button class="btn danger" id="job-stop"><i data-ic="stop"></i> Dừng</button>
+              <button class="btn" id="job-open" style="display:none"><i data-ic="folder"></i> Mở thư mục video</button>
+              <button class="btn" id="job-report" style="display:none"><i data-ic="file"></i> Xem báo cáo</button>
+              <button class="btn ghost" id="job-log-toggle">Xem nhật ký</button>
+            </div>
+            <pre class="log" id="job-log"></pre>
+          </div>
+        </div>
+
+        <div class="cols">
+          <div class="card">
+            <div class="card-head"><h2>Thông tin video</h2><p>Điền xong bấm Dựng video ở cuối.</p></div>
+            <div class="card-body">
+              <div class="field"><label for="f-name">Tên video</label>
+                <input class="input" id="f-name" placeholder="Ví dụ: Thụy Sĩ mùa đông" autocomplete="off">
+                <span class="hint">Cũng là tên thư mục và tên file xuất ra.</span></div>
+              <div class="field"><label for="f-theme">Mô tả chủ đề (không bắt buộc)</label>
+                <input class="input" id="f-theme" placeholder="Ví dụ: núi tuyết yên bình" autocomplete="off">
+                <span class="hint">Giúp chọn clip hợp nội dung cho 15 phút mở đầu.</span></div>
+              <div class="field"><label for="f-duration">Thời lượng</label>
+                <input class="input" id="f-duration" value="3:00:00" autocomplete="off">
+                <div class="chips">
+                  <button class="chip" data-dur="0:20:00">20 phút (thử)</button>
+                  <button class="chip" data-dur="1:00:00">1 giờ</button>
+                  <button class="chip" data-dur="2:00:00">2 giờ</button>
+                  <button class="chip" data-dur="3:00:00">3 giờ</button>
+                </div></div>
+              <div class="field"><label for="f-music">Thư mục nhạc</label>
+                <div class="with-btn"><input class="input" id="f-music" placeholder="D:\Nhac\Piano" autocomplete="off">
+                  <button class="btn" id="pick-music">Chọn…</button></div></div>
+              <div class="field"><label for="f-lut">LUT màu (không bắt buộc)</label>
+                <div class="with-btn"><input class="input" id="f-lut" placeholder="File .cube" autocomplete="off">
+                  <button class="btn" id="pick-lut">Chọn…</button></div></div>
+              <button class="btn primary lg block" id="start"><i data-ic="play"></i> Dựng video</button>
+            </div>
+          </div>
+
+          <div class="card">
+            <div class="card-head row-between">
+              <div><h2>Chọn chủ đề</h2><p id="sel-summary">Chưa chọn chủ đề nào.</p></div>
+              <button class="btn sm ghost" id="clear-topics">Bỏ chọn hết</button>
+            </div>
+            <div class="card-body">
+              <div class="field"><input class="input" id="topic-search" placeholder="Tìm chủ đề…" autocomplete="off"></div>
+              <div class="table-wrap scroll">
+                <table>
+                  <thead><tr><th class="check"></th><th>Chủ đề</th><th class="num">Số clip</th><th class="num">Thời lượng</th></tr></thead>
+                  <tbody id="topic-rows"></tbody>
+                </table>
+                <div class="empty" id="topic-empty" style="display:none"></div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ Video đã dựng ============ -->
+      <section class="view" id="view-videos">
+        <div class="card">
+          <div class="card-head row-between">
+            <div><h2>Video đã dựng trên máy này</h2><p>Mới nhất ở trên.</p></div>
+            <button class="btn sm" id="open-output"><i data-ic="folder"></i> Mở thư mục xuất</button>
+          </div>
+          <div class="card-body">
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th>Tên video</th><th>Kết quả</th><th>Thời điểm</th><th class="num">Dung lượng</th><th></th></tr></thead>
+                <tbody id="video-rows"></tbody>
+              </table>
+              <div class="empty" id="video-empty" style="display:none">Chưa có video nào.</div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ Cài đặt ============ -->
+      <section class="view" id="view-settings">
+        <div class="card" style="max-width:720px">
+          <div class="card-head"><h2>Cài đặt máy render</h2><p>Chỉ cần khai một lần.</p></div>
+          <div class="card-body">
+            <div class="field"><label for="s-server">Thư mục dữ liệu của máy chủ</label>
+              <div class="with-btn"><input class="input" id="s-server" placeholder="\\MAY-CHU\PianoFlow" autocomplete="off">
+                <button class="btn" id="pick-server">Chọn…</button></div>
+              <span class="hint">Thư mục mà máy chủ clone chia sẻ qua mạng (bên trong có “clones” và “shared”).</span></div>
+            <div class="field"><label for="s-output">Thư mục xuất video</label>
+              <div class="with-btn"><input class="input" id="s-output" placeholder="D:\PianoFlow\Video" autocomplete="off">
+                <button class="btn" id="pick-output">Chọn…</button></div>
+              <span class="hint">Nên là ổ SSD, còn trống ít nhất 130 GB cho một video 3 giờ.</span></div>
+            <div class="field"><label for="s-library">Thư mục footage gốc trên NAS</label>
+              <input class="input" id="s-library" placeholder="Y:/4K Piano" autocomplete="off">
+              <span class="hint">Chỉ dùng cho file XML (mở lại timeline trong Premiere / DaVinci Resolve).</span></div>
+            <button class="btn primary" id="save-settings">Lưu cài đặt</button>
+          </div>
+        </div>
+      </section>
+
+      <!-- ============ Hướng dẫn ============ -->
+      <section class="view" id="view-help">
+        <div class="card" style="max-width:720px">
+          <div class="card-head"><h2>Cách dựng một video</h2></div>
+          <div class="card-body">
+            <ol class="steps">
+              <li>Đặt <b>tên video</b> và, nếu muốn, viết vài chữ mô tả chủ đề.</li>
+              <li>Chọn <b>thời lượng</b>. Lần đầu nên thử 20 phút.</li>
+              <li>Chọn <b>thư mục nhạc</b> trên máy mình và <b>LUT màu</b> nếu cần.</li>
+              <li>Tích các <b>chủ đề</b> muốn dùng. Dòng tóm tắt cho biết footage đã chọn có đủ thời lượng không.</li>
+              <li>Bấm <b>Dựng video</b>. Trong một video, không clip nào bị lặp lại.</li>
+              <li>Khi xong, kết quả hiện <b>ĐẠT</b> hoặc báo lỗi. Bấm “Mở thư mục video” để lấy file.</li>
+            </ol>
+            <p class="muted" style="margin:14px 0 0">Muốn dừng giữa chừng cứ bấm Dừng; lần sau bấm Dựng video với cùng tên là làm tiếp từ chỗ đã xong. Nếu báo thiếu footage, hãy chọn thêm chủ đề hoặc giảm thời lượng.</p>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<div class="modal-back" id="modal"><div class="modal">
+  <h3 id="modal-title"></h3><p id="modal-text"></p>
+  <div class="actions"><button class="btn" id="modal-cancel">Hủy</button><button class="btn primary" id="modal-ok">Đồng ý</button></div>
+</div></div>
+<div class="toast" id="toast"></div>
+<div class="offline" id="offline"><div><b>Ứng dụng đã đóng.</b><br>Hãy mở lại PianoFlow từ thư mục cài đặt.</div></div>
+
+<script src="/static/common.js"></script>
+<script>
+"use strict";
+let topics = [];
+let topicsKey = "";
+const selected = new Set();
+let formLoaded = false;
+let settingsLoaded = false;
+let confirmShownFor = 0;
+let lastState = null;
+
+function formData() {
+  return { name: $("#f-name").value.trim(), theme: $("#f-theme").value.trim(),
+           duration: $("#f-duration").value.trim(), music: $("#f-music").value.trim(),
+           lut: $("#f-lut").value.trim(), topics: [...selected] };
+}
+
+function renderTopics() {
+  const q = $("#topic-search").value.trim().toLowerCase();
+  const rows = topics.filter((t) => !q || t.topic.toLowerCase().includes(q));
+  $("#topic-rows").innerHTML = rows.map((t) => `
+    <tr class="pick" data-topic="${esc(t.topic)}">
+      <td class="check"><input type="checkbox" ${selected.has(t.topic) ? "checked" : ""} tabindex="-1"></td>
+      <td>${esc(t.topic)}</td><td class="num">${num(t.clips)}</td><td class="num">${hms(t.seconds)}</td>
+    </tr>`).join("");
+  const empty = $("#topic-empty");
+  empty.style.display = rows.length ? "none" : "";
+  empty.textContent = topics.length ? "Không có chủ đề nào khớp." :
+    "Chưa có chủ đề nào. Máy chủ cần chạy xong ít nhất một lượt, rồi bấm “Cập nhật danh sách clip”.";
+  renderSummary();
+}
+
+function renderSummary() {
+  const picked = topics.filter((t) => selected.has(t.topic));
+  const el = $("#sel-summary");
+  if (!picked.length) { el.textContent = "Chưa chọn chủ đề nào."; el.className = ""; return; }
+  const secs = picked.reduce((a, t) => a + t.seconds, 0);
+  const clips = picked.reduce((a, t) => a + t.clips, 0);
+  const want = parseHms($("#f-duration").value);
+  let text = `Đã chọn ${picked.length} chủ đề · ${num(clips)} clip · khoảng ${hms(secs)} footage`;
+  const short = Number.isFinite(want) && secs < want;
+  if (short) text += ` — ít hơn thời lượng ${hms(want)}, hãy chọn thêm chủ đề`;
+  el.textContent = text;
+  el.className = short ? "danger-text" : "";
+}
+
+function renderVideos(videos) {
+  const label = { ok: ["ok", "ĐẠT"], fail: ["fail", "KHÔNG ĐẠT"], partial: ["warn", "Đang dở"] };
+  $("#video-rows").innerHTML = videos.map((v) => {
+    const b = label[v.status] || ["", ""];
+    return `<tr><td>${esc(v.name)}</td><td><span class="badge ${b[0]}">${b[1]}</span></td>
+      <td>${esc(v.when_text)}</td><td class="num">${v.size_gb ? v.size_gb + " GB" : "–"}</td>
+      <td class="num"><button class="btn sm" data-open="${esc(v.name)}">Mở thư mục</button>
+      ${v.has_report ? `<button class="btn sm ghost" data-report="${esc(v.name)}">Báo cáo</button>` : ""}</td></tr>`;
+  }).join("");
+  $("#video-empty").style.display = videos.length ? "none" : "";
+}
+
+function render(s) {
+  lastState = s;
+  $("#machine").textContent = s.machine;
+  $("#setup-note").style.display = s.configured ? "none" : "";
+  if (!s.configured && !settingsLoaded) showView("settings");
+
+  if (!settingsLoaded) {
+    settingsLoaded = true;
+    $("#s-server").value = s.settings.server_dir.replaceAll("/", "\\");
+    $("#s-output").value = s.settings.output_root.replaceAll("/", "\\");
+    $("#s-library").value = s.settings.library_root;
+  }
+  if (!formLoaded) {
+    formLoaded = true;
+    const f = s.form || {};
+    $("#f-name").value = f.name || "";
+    $("#f-theme").value = f.theme || "";
+    $("#f-duration").value = f.duration || "3:00:00";
+    $("#f-music").value = (f.music || "").replaceAll("/", "\\");
+    $("#f-lut").value = (f.lut || "").replaceAll("/", "\\");
+    (f.topics || []).forEach((t) => selected.add(t));
+  }
+
+  const key = JSON.stringify(s.topics);
+  if (key !== topicsKey) {
+    topicsKey = key;
+    topics = s.topics;
+    const known = new Set(topics.map((t) => t.topic));
+    if (topics.length) [...selected].forEach((t) => { if (!known.has(t)) selected.delete(t); });
+    renderTopics();
+  }
+  $("#st-topics").textContent = num(topics.length);
+  $("#st-clips").textContent = num(topics.reduce((a, t) => a + t.clips, 0));
+  $("#st-footage").textContent = hms(topics.reduce((a, t) => a + t.seconds, 0));
+  $("#st-catalog").textContent = s.catalog_time || "Chưa có";
+  $("#catalog-note").textContent = s.catalog_time ? "Danh sách clip: " + s.catalog_time : "";
+
+  renderVideos(s.videos);
+  const job = s.job;
+  renderJob(job, { okLabel: "ĐẠT" });
+  $("#start").disabled = job.running;
+  $("#new-video").disabled = job.running;
+  const done = !job.running && !!s.last_name && ["ok", "fail"].includes(job.result);
+  $("#job-open").style.display = done ? "" : "none";
+  $("#job-report").style.display = done ? "" : "none";
+
+  if (!job.running && job.result === "confirm" && job.finished !== confirmShownFor) {
+    confirmShownFor = job.finished;
+    askConfirm("Footage không đủ thời lượng", job.message +
+      "\n\nBạn có thể quay lại chọn thêm chủ đề, hoặc vẫn dựng một bản ngắn hơn (không lặp clip).",
+      "Vẫn dựng bản ngắn hơn", "Quay lại chọn thêm").then((yes) => {
+        if (yes) act(() => api("start", { ...formData(), allow_short: true }));
+      });
+  }
+}
+
+function wire() {
+  wireCommon();
+  $("#topic-search").oninput = renderTopics;
+  $("#f-duration").oninput = renderSummary;
+  $("#topic-rows").onclick = (e) => {
+    const tr = e.target.closest("tr[data-topic]");
+    if (!tr) return;
+    const t = tr.dataset.topic;
+    selected.has(t) ? selected.delete(t) : selected.add(t);
+    $("input", tr).checked = selected.has(t);
+    renderSummary();
+  };
+  $("#clear-topics").onclick = () => { selected.clear(); renderTopics(); };
+  $$(".chip[data-dur]").forEach((c) => { c.onclick = () => { $("#f-duration").value = c.dataset.dur; renderSummary(); }; });
+  $("#pick-music").onclick = () => pickInto($("#f-music"), "folder");
+  $("#pick-lut").onclick = () => pickInto($("#f-lut"), "file");
+  $("#pick-server").onclick = () => pickInto($("#s-server"), "folder");
+  $("#pick-output").onclick = () => pickInto($("#s-output"), "folder");
+  $("#start").onclick = async () => {
+    if (await act(() => api("start", formData()))) { showView("make"); $(".content").scrollTop = 0; }
+  };
+  $("#new-video").onclick = () => {
+    showView("make");
+    $("#f-name").value = "";
+    $("#f-theme").value = "";
+    $("#f-name").focus();
+  };
+  $("#refresh").onclick = async () => {
+    const r = await act(() => api("refresh"));
+    if (r) toast(r.changed ? "Đã lấy danh sách clip mới từ máy chủ." : "Danh sách clip đã là bản mới nhất.");
+  };
+  $("#save-settings").onclick = async () => {
+    const r = await act(() => api("settings", { server_dir: $("#s-server").value,
+      output_root: $("#s-output").value, library_root: $("#s-library").value }));
+    if (!r) return;
+    if (r.warning) toast("Đã lưu cài đặt, nhưng: " + r.warning, "fail");
+    else { toast("Đã lưu cài đặt và lấy danh sách clip."); showView("make"); }
+  };
+  $("#open-output").onclick = () => act(() => api("open", { what: "output" }));
+  $("#video-rows").onclick = (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    if (b.dataset.open) act(() => api("open", { what: "video", name: b.dataset.open }));
+    if (b.dataset.report) act(() => api("open", { what: "report", name: b.dataset.report }));
+  };
+  $("#job-open").onclick = () => act(() => api("open", { what: "video", name: lastState.last_name }));
+  $("#job-report").onclick = () => act(() => api("open", { what: "report", name: lastState.last_name }));
+}
+
+wire();
+startPolling(render);
+</script>
+</body>
+</html>

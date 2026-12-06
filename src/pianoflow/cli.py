@@ -20,6 +20,7 @@ from pathlib import Path
 
 from . import music, render, verify, xmlexport
 from .catalog import Catalog, scan_library
+from .catalogsync import CatalogSyncError, publish_catalog, sync_catalog
 from .clone import clone_all
 from .config import Settings, load_settings
 from .ffmpeg import Cancelled, FFmpeg, FFmpegError
@@ -71,14 +72,18 @@ def _music_seed(name: str) -> int:
     return zlib.crc32(name.encode("utf-8"))
 
 
-def _load(args) -> tuple[Settings, FFmpeg]:
+def _settings(args) -> Settings:
     cfg = Path(args.config)
     if not cfg.is_file():
         raise CliError(f"Không tìm thấy file cấu hình: {cfg}")
     try:
-        settings = load_settings(cfg)
+        return load_settings(cfg)
     except (OSError, ValueError, KeyError) as e:
         raise CliError(f"File cấu hình lỗi ({cfg}): {e}") from e
+
+
+def _load(args) -> tuple[Settings, FFmpeg]:
+    settings = _settings(args)
     ff = FFmpeg(settings.ffmpeg_dir)
     if not ff.ffmpeg.is_file() or not ff.ffprobe.is_file():
         raise CliError(f"Không thấy ffmpeg.exe / ffprobe.exe trong {settings.ffmpeg_dir}. "
@@ -149,6 +154,25 @@ def cmd_score(args) -> int:
         say(f"Xong chấm điểm: {n}/{todo} clip.")
     finally:
         cat.close()
+    return EXIT_OK
+
+
+# ------------------------------------------------------------------ publish / sync
+
+def cmd_publish(args) -> int:
+    """Clone server: put a snapshot of the catalog in the shared folder for render machines."""
+    settings = _settings(args)
+    dst = publish_catalog(settings.cache_db, settings.shared_dir)
+    say(f"Đã gửi danh mục clip cho các máy render: {dst}")
+    return EXIT_OK
+
+
+def cmd_sync(args) -> int:
+    """Render machine: fetch the catalog snapshot published by the clone server."""
+    settings = _settings(args)
+    changed = sync_catalog(settings.shared_dir, settings.cache_db)
+    say("Đã lấy danh mục clip mới từ máy chủ." if changed
+        else "Danh mục clip trên máy này đã là bản mới nhất.")
     return EXIT_OK
 
 
@@ -484,6 +508,14 @@ def build_parser() -> argparse.ArgumentParser:
                    help="chấm cả clip chưa có clone bằng cách đọc file gốc trên NAS (chậm)")
     s.set_defaults(func=cmd_score)
 
+    s = sub.add_parser("publish", parents=[common],
+                       help="(máy chủ) gửi danh mục clip cho các máy render")
+    s.set_defaults(func=cmd_publish)
+
+    s = sub.add_parser("sync", parents=[common],
+                       help="(máy render) lấy danh mục clip mới từ máy chủ")
+    s.set_defaults(func=cmd_sync)
+
     s = sub.add_parser("plan", parents=[common], help="lập kế hoạch một video")
     s.add_argument("--name", required=True, help="tên video (cũng là tên thư mục xuất)")
     s.add_argument("--topics", required=True, help='các chủ đề, cách nhau dấu phẩy: "A,B"')
@@ -523,7 +555,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except CliError as e:
+    except (CliError, CatalogSyncError) as e:
         say(f"Lỗi: {e}")
         return EXIT_ERR
     except KeyboardInterrupt:

@@ -10,4 +10,4 @@ output/
 clones/
 shared/
 dist/
-!tools/portable/config.toml
+!tools/portable/cli/config.toml

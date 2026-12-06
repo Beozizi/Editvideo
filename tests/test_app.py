@@ -1,0 +1,283 @@
+import json
+import threading
+import urllib.error
+import urllib.request
+from datetime import datetime
+from fractions import Fraction
+
+import pytest
+
+from pianoflow.app import core
+from pianoflow.app.core import (AppServer, Job, UserError, error_text, norm_path,
+                                parse_progress, read_raw_config, write_config)
+from pianoflow.app.render_app import RenderApp
+from pianoflow.app.server_app import ServerApp, night_key
+from pianoflow.catalog import Catalog, ClipRecord
+from pianoflow.catalogsync import publish_catalog
+from pianoflow.config import load_settings
+
+
+# ------------------------------------------------------------------ core helpers
+
+def test_parse_progress():
+    assert parse_progress("  [ 48%] Đang dựng đoạn 185/386") == (48, "Đang dựng đoạn 185/386")
+    assert parse_progress("  [100%] Hoàn tất") == (100, "Hoàn tất")
+    assert parse_progress("Đang dò đoạn đen ...") is None
+
+
+def test_job_feed_tracks_stage_and_log():
+    job = Job()
+    assert job.begin("Dựng video") and not job.begin("lần hai")
+    job.feed("  [ 20%] Đang dựng đoạn 1/5")
+    assert (job.snapshot()["pct"], job.snapshot()["stage"]) == (20, "Đang dựng đoạn 1/5")
+    job.feed("Đang dò đoạn đen ...")
+    snap = job.snapshot()
+    assert snap["pct"] is None and snap["stage"] == "Đang dò đoạn đen ..." and snap["log_total"] == 2
+    job.finish("ok", "xong")
+    snap = job.snapshot()
+    assert (snap["running"], snap["result"], snap["pct"]) == (False, "ok", 100)
+
+
+def test_error_text_picks_the_useful_lines():
+    lines = ["Đang quét ...", "KẾT QUẢ: KHÔNG ĐẠT. Xem báo cáo: x", "  - Sai số khung hình: có -1"]
+    assert error_text(lines, "x") == "KẾT QUẢ: KHÔNG ĐẠT. Xem báo cáo: x\n- Sai số khung hình: có -1"
+    assert error_text(["dòng cuối"], "x") == "dòng cuối"
+    assert error_text([], "mặc định") == "mặc định"
+
+
+def test_norm_path():
+    assert norm_path(' "D:\\Nhac\\Piano\\" ') == "D:/Nhac/Piano"
+    assert norm_path("\\\\MAY-CHU\\PianoFlow") == "//MAY-CHU/PianoFlow"
+    assert norm_path("") == ""
+
+
+def test_write_config_roundtrip_keeps_weights_and_unc(tmp_path):
+    cfg = tmp_path / "config.toml"
+    cfg.write_text('ffmpeg_dir = "old"\n\n[weights]\nmin_tech_score = 12.5\n', encoding="utf-8")
+    write_config(cfg, {"ffmpeg_dir": "ffmpeg", "library_root": "Y:/4K Piano",
+                       "clone_root": "//MAY-CHU/PianoFlow/clones",
+                       "shared_dir": "//MAY-CHU/PianoFlow/shared",
+                       "cache_db": "cache/pianoflow.db", "output_root": "D:/Video"},
+                 nas_read_limit=35, machine_name="RENDER-01")
+    s = load_settings(cfg)
+    assert str(s.clone_root).replace("\\", "/") == "//MAY-CHU/PianoFlow/clones"
+    assert s.ffmpeg_dir == tmp_path / "ffmpeg" and s.cache_db == tmp_path / "cache" / "pianoflow.db"
+    assert s.nas_read_limit_mbps == 35 and s.machine_name == "RENDER-01"
+    assert s.weights.min_tech_score == 12.5
+    assert read_raw_config(tmp_path / "missing.toml") == {}
+
+
+# ------------------------------------------------------------------ http
+
+class _FakeApp:
+    app_id = "fake"
+    page = "render.html"
+
+    def __init__(self):
+        self.calls = []
+
+    def state(self):
+        return {"hello": "xin chào"}
+
+    def post(self, action, data):
+        self.calls.append((action, data))
+        if action == "boom":
+            raise UserError("Lỗi cho người dùng")
+        return {"echo": data}
+
+
+@pytest.fixture
+def served():
+    app = _FakeApp()
+    server = AppServer(0, app)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    yield app, f"http://127.0.0.1:{server.server_address[1]}"
+    server.shutdown()
+    server.server_close()
+
+
+def _get(url, headers=None):
+    with urllib.request.urlopen(urllib.request.Request(url, headers=headers or {}), timeout=5) as r:
+        return r.status, r.read().decode("utf-8")
+
+
+def _post(url, body, headers=None):
+    req = urllib.request.Request(url, data=json.dumps(body).encode(), method="POST",
+                                 headers={"Content-Type": "application/json", **(headers or {})})
+    try:
+        with urllib.request.urlopen(req, timeout=5) as r:
+            return r.status, r.read().decode("utf-8")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode("utf-8")
+
+
+def test_http_state_page_and_static(served):
+    _app, base = served
+    assert json.loads(_get(base + "/api/state")[1]) == {"hello": "xin chào"}
+    assert json.loads(_get(base + "/api/ping")[1]) == {"app": "fake"}
+    assert "PianoFlow" in _get(base + "/")[1]
+    assert "--primary" in _get(base + "/static/style.css")[1]
+    for bad in ("/static/../core.py", "/static/nope.css", "/static/README.txt", "/other"):
+        with pytest.raises(urllib.error.HTTPError) as e:
+            _get(base + bad)
+        assert e.value.code == 404
+
+
+def test_http_post_needs_the_app_header_and_local_host(served):
+    app, base = served
+    assert _post(base + "/api/go", {"a": 1})[0] == 403
+    assert _post(base + "/api/go", {"a": 1}, {"X-PianoFlow": "1", "Host": "evil.example"})[0] == 403
+    with pytest.raises(urllib.error.HTTPError) as e:
+        _get(base + "/api/state", {"Host": "evil.example"})
+    assert e.value.code == 403
+    assert app.calls == []
+    code, body = _post(base + "/api/go", {"a": 1}, {"X-PianoFlow": "1"})
+    assert code == 200 and json.loads(body) == {"ok": True, "echo": {"a": 1}}
+    code, body = _post(base + "/api/boom", {}, {"X-PianoFlow": "1"})
+    assert code == 200 and json.loads(body) == {"ok": False, "error": "Lỗi cho người dùng"}
+
+
+# ------------------------------------------------------------------ render app
+
+def _published_catalog(tmp_path):
+    server = tmp_path / "server"
+    cat = Catalog(server / "cache" / "pianoflow.db")
+    for i, topic in enumerate(["Alps", "Alps", "Bali"]):
+        rel = f"{topic}/c{i}.mov"
+        cat.upsert(ClipRecord(clip_id=f"id{i}", rel_path=rel, topic=topic, size=1, mtime=1.0,
+                              duration=20.0, fps=Fraction(30000, 1001), width=3840, height=2160,
+                              transfer=None, primaries=None, keywords=[], tech_score=80.0,
+                              clone_rel=rel + ".mp4"))
+    publish_catalog(server / "cache" / "pianoflow.db", server / "shared")
+    cat.close()
+    return server
+
+
+@pytest.fixture
+def render_app(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("PIANOFLOW_HOME", str(home))
+    return RenderApp(), home
+
+
+def test_render_app_first_run_then_settings_gives_topics(render_app, tmp_path):
+    app, home = render_app
+    assert app.state()["configured"] is False
+    with pytest.raises(UserError, match="Chưa cài đặt"):
+        app.post("start", {})
+    server = _published_catalog(tmp_path)
+    out = app.post("settings", {"server_dir": str(server), "output_root": str(tmp_path / "out"),
+                                "library_root": ""})
+    assert out == {}
+    s = load_settings(home / "config.toml")
+    assert s.clone_root == server / "clones" and s.shared_dir == server / "shared"
+    assert s.cache_db == home / "cache" / "pianoflow.db" and s.library_root.name == "4K Piano"
+    state = app.state()
+    assert state["configured"] is True
+    assert state["topics"] == [{"topic": "Alps", "clips": 2, "seconds": 40.0},
+                               {"topic": "Bali", "clips": 1, "seconds": 20.0}]
+    assert state["settings"]["server_dir"] == norm_path(str(server))
+
+
+def test_render_app_settings_warns_when_server_unreachable(render_app, tmp_path):
+    app, _home = render_app
+    out = app.post("settings", {"server_dir": str(tmp_path / "no-server"),
+                                "output_root": str(tmp_path / "out")})
+    assert "Không lấy được danh mục" in out["warning"]
+    assert app.state()["configured"] is True and app.state()["topics"] == []
+    with pytest.raises(UserError, match="Chưa nhập thư mục dữ liệu"):
+        app.post("settings", {"server_dir": "", "output_root": "x"})
+
+
+def test_render_app_start_validates_the_form(render_app, tmp_path):
+    app, _home = render_app
+    app.post("settings", {"server_dir": str(_published_catalog(tmp_path)),
+                          "output_root": str(tmp_path / "out")})
+    music = tmp_path / "music"
+    music.mkdir()
+    good = {"name": "Thử 01", "topics": ["Alps"], "duration": "0:10:00", "music": str(music)}
+    for patch, expect in [({"name": ""}, "Tên video"), ({"name": "a/b"}, "Tên video"),
+                          ({"topics": []}, "Chưa chọn chủ đề"),
+                          ({"duration": "abc"}, "Thời lượng không hợp lệ"),
+                          ({"music": str(tmp_path / "nope")}, "thư mục nhạc"),
+                          ({"lut": str(tmp_path / "x.cube")}, "Không tìm thấy file LUT")]:
+        with pytest.raises(UserError, match=expect):
+            app.post("start", {**good, **patch})
+    assert app.job.snapshot()["running"] is False
+
+
+def test_render_app_lists_finished_videos(render_app, tmp_path):
+    app, _home = render_app
+    out = tmp_path / "out"
+    app.post("settings", {"server_dir": str(_published_catalog(tmp_path)), "output_root": str(out)})
+    for name, first in [("Đạt rồi", "KẾT QUẢ: ĐẠT"), ("Hỏng", "KẾT QUẢ: KHÔNG ĐẠT")]:
+        (out / name).mkdir(parents=True)
+        (out / name / f"{name}.mp4").write_bytes(b"x")
+        (out / name / f"{name}_baocao.txt").write_text(first + "\n", encoding="utf-8")
+    (out / "Dở").mkdir()
+    (out / "Dở" / "_work").mkdir()
+    (out / "_kehoach").mkdir()
+    (out / "rỗng").mkdir()
+    got = {v["name"]: v["status"] for v in app.state()["videos"]}
+    assert got == {"Đạt rồi": "ok", "Hỏng": "fail", "Dở": "partial"}
+    with pytest.raises(UserError):
+        app.post("open", {"what": "video", "name": "../x"})
+
+
+# ------------------------------------------------------------------ server app
+
+@pytest.fixture
+def server_app(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("PIANOFLOW_HOME", str(home))
+    return ServerApp(), home
+
+
+def test_night_key_groups_one_night():
+    assert night_key(datetime(2026, 12, 6, 22, 30)) == "2026-12-06"
+    assert night_key(datetime(2026, 12, 7, 3, 0)) == "2026-12-06"
+    assert night_key(datetime(2026, 12, 7, 23, 0)) == "2026-12-07"
+
+
+def test_server_app_settings_and_stats(server_app, tmp_path):
+    app, home = server_app
+    assert app.state()["configured"] is False
+    lib, data = tmp_path / "lib", tmp_path / "data"
+    lib.mkdir()
+    assert app.post("settings", {"library_root": str(lib), "data_dir": str(data),
+                                 "nas_limit": "35"}) == {}
+    s = load_settings(home / "config.toml")
+    assert s.clone_root == data / "clones" and s.cache_db == data / "cache" / "pianoflow.db"
+    assert s.nas_read_limit_mbps == 35 and (data / "shared").is_dir()
+    state = app.state()
+    assert state["configured"] is True and state["stats"] is None and state["free_gb"] > 0
+    warn = app.post("settings", {"library_root": str(tmp_path / "gone"), "data_dir": str(data)})
+    assert "chưa mở được thư mục footage" in warn["warning"]
+    for bad in ({"library_root": "", "data_dir": "x"}, {"library_root": "x", "data_dir": ""},
+                {"library_root": "x", "data_dir": "y", "nas_limit": "nhanh"},
+                {"library_root": "x", "data_dir": "y", "nas_limit": "0"}):
+        with pytest.raises(UserError):
+            app.post("settings", bad)
+
+
+def test_server_app_nightly_tick_runs_once_per_night(server_app, tmp_path, monkeypatch):
+    app, _home = server_app
+    lib = tmp_path / "lib"
+    lib.mkdir()
+    app.post("settings", {"library_root": str(lib), "data_dir": str(tmp_path / "data")})
+    started = []
+    monkeypatch.setattr(app, "start", lambda **kw: started.append(kw))
+    night, day = datetime(2026, 12, 6, 23, 0), datetime(2026, 12, 6, 15, 0)
+    assert app.tick(night) is False                      # switch is off
+    app.post("auto", {"enabled": True})
+    assert app.tick(day) is False                        # outside the night window
+    assert app.tick(night) is True and started == [{"night_only": True}]
+    assert app.tick(datetime(2026, 12, 7, 2, 0)) is False    # same night: no second run
+    assert app.tick(datetime(2026, 12, 7, 22, 5)) is True    # next night
+    assert len(started) == 2
+
+
+def test_already_running_is_false_for_a_free_port():
+    assert core.already_running(9, "pianoflow-render") is False

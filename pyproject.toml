@@ -24,3 +24,6 @@ markers = [
     "gpu: needs NVIDIA Vulkan video support",
     "slow: slow test",
 ]
+
+[tool.setuptools.package-data]
+pianoflow = ["app/static/*"]
