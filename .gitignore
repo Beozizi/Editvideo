@@ -9,3 +9,5 @@ cache/
 output/
 clones/
 shared/
+dist/
+!tools/portable/config.toml

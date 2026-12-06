@@ -1,0 +1,92 @@
+PIANOFLOW - HƯỚNG DẪN TEST TRÊN MÁY KHÁC
+=========================================
+
+Gói này chạy được ngay, không cần cài Python hay ffmpeg. Chỉ cần:
+  - Windows 10 hoặc 11, 64-bit
+  - Card NVIDIA (RTX 3060 / 5060 ...) với driver bản mới
+  - Giải nén ra một thư mục có đường dẫn ngắn, ví dụ D:\PianoFlow
+
+Đây là bản dòng lệnh (chưa có giao diện). Mở "Command Prompt" trong thư mục đã giải nén
+rồi gõ lệnh.
+
+
+BƯỚC 1 - KIỂM TRA MÁY (làm trên mọi máy, mất khoảng 1 phút, không cần footage)
+-------------------------------------------------------------------------------
+Bấm đúp file  kiem-tra-may.bat
+
+Nó cho biết card, driver, và thử dựng 2 giây 4K bằng GPU. Kết quả ghi vào file
+kiem-tra-may.txt. Dòng KẾT LUẬN cho biết máy chạy được "đường nhanh (Vulkan)" hay chỉ
+"đường dự phòng". Gửi lại file kiem-tra-may.txt của từng máy.
+
+
+BƯỚC 2 - SỬA FILE config.toml
+------------------------------
+Mở config.toml bằng Notepad và sửa các đường dẫn theo ghi chú trong file.
+Trong giai đoạn này có hai vai trò máy:
+
+  MÁY CLONE (1 máy): là máy duy nhất đọc footage gốc trên NAS. Chạy scan, clone, score
+                     và plan (lập kế hoạch video).
+  MÁY RENDER:        chỉ chạy render. Đọc bản clone từ máy clone qua mạng.
+
+Lưu ý quan trọng: file kế hoạch ghi đường dẫn đầy đủ tới nhạc và file LUT theo cách
+MÁY CLONE nhìn thấy. Vì vậy nhạc và LUT phải nằm ở cùng một đường dẫn trên máy clone và
+máy render (ví dụ cùng là ổ mạng Y:\Nhac\Piano), nếu không máy render sẽ báo không tìm
+thấy file.
+
+Muốn test nhanh trên MỘT máy thì cho máy đó làm cả hai vai trò: để nguyên clone_root,
+shared_dir, cache_db, output_root như mặc định.
+
+
+BƯỚC 3 - TRÊN MÁY CLONE
+------------------------
+  pianoflow scan
+  pianoflow clone --limit 200
+  pianoflow score
+
+"--limit 200" chỉ clone 200 clip để test nhanh; bỏ đi thì clone toàn bộ thư viện (rất lâu).
+Clone toàn bộ nên chạy ban đêm:  pianoflow clone --night-only
+
+Lập kế hoạch một video (ví dụ 20 phút để test):
+
+  pianoflow plan --name "test01" --topics "TÊN THƯ MỤC CHỦ ĐỀ" --duration 0:20:00 ^
+      --music "D:\Nhac\Piano" -o "D:\KeHoach\test01.json"
+
+  --topics : tên thư mục con cấp 1 trong thư viện footage, nhiều chủ đề cách nhau dấu phẩy
+  --lut    : (tùy chọn) file LUT .cube
+  Nếu báo "thiếu" footage: clone thêm clip, thêm chủ đề, hoặc giảm --duration.
+
+
+BƯỚC 4 - TRÊN MÁY RENDER
+-------------------------
+  pianoflow render "D:\KeHoach\test01.json"
+
+Thành phẩm nằm trong output\test01\ :
+  test01.mp4          video 4K
+  test01_baocao.txt   báo cáo kiểm tra, dòng đầu là KẾT QUẢ: ĐẠT hoặc KHÔNG ĐẠT
+  test01.xml          timeline để mở trong Premiere hoặc DaVinci Resolve (chưa được thử)
+
+Bấm Ctrl+C để dừng. Chạy lại đúng lệnh đó thì dựng tiếp từ chỗ đã xong.
+
+
+LỖI ĐÃ BIẾT TRONG BẢN NÀY
+--------------------------
+1. Video dài (khoảng 3 giờ) xuất ra ổ HDD có thể bị báo "KHÔNG ĐẠT" với dòng
+   "Sai số khung hình: có -1". Đây là báo sai: bước đếm khung hình hết giờ, video vẫn đúng.
+   Các mục khác trong báo cáo vẫn tin được.
+2. Bước "Đang ghép các đoạn và âm thanh" rất chậm trên ổ HDD (khoảng 35 phút cho video
+   3 giờ). Hãy để output_root trên ổ SSD.
+3. Nếu lệnh clone bị dừng giữa chừng, vài clip có thể bị đánh dấu lỗi sai. Chạy:
+   pianoflow clone --retry-failed
+
+
+CẦN GỬI LẠI SAU KHI TEST
+-------------------------
+  - kiem-tra-may.txt của từng máy
+  - File _baocao.txt của video đã dựng (có thời gian từng bước)
+  - Loại ổ đĩa của output_root (SSD hay HDD)
+  - Nếu có lỗi: chụp màn hình dòng lỗi, và file log mà tool nêu tên (nếu có)
+  - Nếu mở thử file .xml trong Premiere / Resolve: nó có nhập được không, sai chỗ nào
+
+
+ffmpeg đi kèm là bản "full build" của gyan.dev (giấy phép GPL). Python đi kèm theo giấy
+phép PSF (xem python\LICENSE.txt).

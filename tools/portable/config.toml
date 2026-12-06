@@ -1,0 +1,38 @@
+# Cấu hình PianoFlow cho bản đóng gói. Sửa các đường dẫn bên dưới cho đúng máy đang test.
+# Đường dẫn tương đối được tính từ thư mục chứa file này. Dùng dấu "/" thay cho "\".
+
+# ffmpeg đi kèm trong gói, không cần sửa.
+ffmpeg_dir = "ffmpeg"
+
+# Thư viện footage gốc trên NAS. Chỉ MÁY CLONE cần dòng này đúng.
+library_root = "Y:/4K Piano"
+
+# Thư mục chứa bản clone.
+#  - Trên MÁY CLONE: một thư mục trên ổ nhanh của máy đó, ví dụ "E:/pianoflow/clones".
+#  - Trên MÁY RENDER: đường dẫn mạng tới thư mục đó, ví dụ "//MAY-CLONE/pianoflow/clones".
+clone_root = "clones"
+
+# Thư mục chia sẻ giữa các máy (đánh giá sao, lịch sử dùng clip). Mọi máy trỏ về cùng một nơi.
+shared_dir = "shared"
+
+# Danh mục clip (SQLite). Chỉ máy clone dùng; để trên ổ của chính máy đó, không để trên mạng.
+cache_db = "cache/pianoflow.db"
+
+# Nơi xuất video thành phẩm. Nên là ổ SSD, còn trống ít nhất 130 GB cho một video 3 giờ.
+output_root = "output"
+
+# Tên máy; bỏ trống thì dùng tên máy tính.
+# machine_name = "RENDER-01"
+
+# Giới hạn tốc độ đọc NAS khi clone, đơn vị MB/s (megabyte/giây). Mặc định 20.
+nas_read_limit_mbps = 20
+
+[weights]
+tech = 1.0
+aesthetic = 1.0
+theme = 1.0
+stars = 1.0
+recency_half_life_days = 30.0
+recency_floor = 0.3
+min_tech_score = 40.0
+same_fps_bonus = 1.05
