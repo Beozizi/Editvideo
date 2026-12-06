@@ -278,3 +278,22 @@ def test_catalog_clear_clone_failed(tmp_path):
     assert len(cat.needs_clone()) == 2
     assert cat.clear_clone_failed() == 1
     assert len(cat.needs_clone()) == 3
+
+
+def test_clone_abort_drops_earlier_pending_failures(tmp_path, monkeypatch):
+    """A clip fails, then the share drops: the first failure is not recorded either."""
+    import pianoflow.clone as c
+    s, cat, ids = _stub_setup(tmp_path, n=3)
+    _fake_build(monkeypatch, [RuntimeError("x"), OSError("network name no longer available")])
+    real = c._reachable
+    state = {"fail": 0}
+    orig_problem = c._batch_problem
+
+    def problem(settings):
+        state["fail"] += 1
+        return None if state["fail"] <= 2 else "Không truy cập được thư viện"
+
+    monkeypatch.setattr(c, "_batch_problem", problem)
+    st = _run_clone(s, cat)
+    assert st.aborted and st.failed == 0
+    assert all(cat.get(i).clone_failed is None for i in ids)

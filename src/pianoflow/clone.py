@@ -255,16 +255,17 @@ def clone_all(ff: FFmpeg, settings: Settings, catalog: Catalog, *, night_only: b
     throttle = ReadThrottle(settings.nas_read_limit_mbps)
 
     def abort(reason: str) -> CloneStats:
+        pending.clear()  # a systemic stop: the failures just before it are not the clips' fault
         stats.aborted = reason
         log(f"DỪNG CLONE: {reason}. Không đánh dấu lỗi clip nào; sửa sự cố rồi chạy lại "
             "lệnh clone.")
         return stats
 
+    pending: list[tuple[ClipRecord, str]] = []  # failures not yet recorded (maybe systemic)
     if todo:
         problem = _batch_problem(settings)
         if problem:
             return abort(problem)
-    pending: list[tuple[ClipRecord, str]] = []  # failures not yet recorded (maybe systemic)
 
     def flush() -> None:
         for r, m in pending:
@@ -285,7 +286,6 @@ def clone_all(ff: FFmpeg, settings: Settings, catalog: Catalog, *, night_only: b
             break
         space = _low_space(settings)
         if space:
-            flush()
             return abort(space)
         done += 1
         src = Path(settings.library_root) / rec.rel_path
@@ -300,18 +300,15 @@ def clone_all(ff: FFmpeg, settings: Settings, catalog: Catalog, *, night_only: b
             break
         except Exception as e:  # one broken file must not stop the batch
             if _is_disk_full(e):
-                flush()
                 return abort("Ổ đĩa đầy (hết dung lượng khi ghi file clone)")
             problem = _batch_problem(settings)
             if problem:
-                flush()
                 return abort(problem)
             detail = getattr(e, "stderr_tail", "") or ""
             msg = f"Lỗi clone: {e}" + (f" | {detail.strip().splitlines()[-1]}" if detail.strip() else "")
             pending.append((rec, msg))
             log(f"{msg} ({rec.rel_path})")
             if len(pending) >= MAX_CONSECUTIVE_FAILURES:
-                pending.clear()
                 return abort(f"{MAX_CONSECUTIVE_FAILURES} clip liên tiếp bị lỗi — có thể NAS, "
                              "GPU hoặc ffmpeg đang gặp sự cố chung")
             throttle.after_file(rec.size, time.monotonic() - t0)

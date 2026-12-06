@@ -747,3 +747,25 @@ def test_wide_source_rendered_without_squeeze(ff, make_tone, tmp_path, backend):
                            "-frames:v", "1", "-an", "-f", "null", "-"], timeout=120)
         _, v = _uv_avg(err)
         assert v < 600, (backend, x, v)
+
+
+def test_count_frames_uses_index_then_packets(monkeypatch, tmp_path):
+    import pianoflow.render as r
+    f = tmp_path / "a.mp4"
+    f.write_bytes(b"x")
+    seen = []
+
+    def probe(ff, path, opts, entry, timeout):
+        seen.append(entry)
+        return {"nb_frames": -1, "nb_read_packets": 77}[entry]
+
+    monkeypatch.setattr(r, "_probe_int", probe)
+    assert r.count_frames(None, f) == 77 and seen == ["nb_frames", "nb_read_packets"]
+    monkeypatch.setattr(r, "_probe_int", lambda ff, path, opts, entry, timeout: 15000)
+    assert r.count_frames(None, f) == 15000
+
+
+def test_moov_reserve_covers_measured_index_size():
+    import pianoflow.render as r
+    assert r.moov_reserve_bytes(15000, 600.0) > 3 * 419466  # measured on a 10 min output
+    assert r.moov_reserve_bytes(323676, 10800.0) < 40 * 2**20

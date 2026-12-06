@@ -482,14 +482,13 @@ def measure_read_speed(paths: list[Path], max_bytes: int = 256 * 2**20) -> float
     return total / 1e6 / max(elapsed, 1e-6)
 
 
-def count_frames(ff: FFmpeg, path: Path) -> int:
-    """Video packet count (== frames for our encodes); -1 if unreadable."""
+def _probe_int(ff: FFmpeg, path: Path, opts: list[str], entry: str, timeout: float) -> int:
     try:
         r = subprocess.run(
-            [str(ff.ffprobe), "-v", "error", "-select_streams", "v:0", "-count_packets",
-             "-show_entries", "stream=nb_read_packets", "-of", "csv=p=0", str(path)],
+            [str(ff.ffprobe), "-v", "error", "-select_streams", "v:0", *opts,
+             "-show_entries", f"stream={entry}", "-of", "csv=p=0", str(path)],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
-            creationflags=_NO_WINDOW, timeout=300,
+            creationflags=_NO_WINDOW, timeout=timeout,
         )
     except (OSError, subprocess.TimeoutExpired):
         return -1
@@ -497,6 +496,20 @@ def count_frames(ff: FFmpeg, path: Path) -> int:
         return int(r.stdout.strip().split(",")[0]) if r.returncode == 0 else -1
     except ValueError:
         return -1
+
+
+def count_frames(ff: FFmpeg, path: Path) -> int:
+    """Video frame count; -1 if unreadable. The MP4 index (nb_frames) answers at once;
+    reading every packet is the fallback and may take minutes for a 3 h file on a hard
+    disk, so its timeout grows with the file size."""
+    n = _probe_int(ff, path, [], "nb_frames", 120)
+    if n > 0:
+        return n
+    try:
+        gb = Path(path).stat().st_size / 1e9
+    except OSError:
+        return -1
+    return _probe_int(ff, path, ["-count_packets"], "nb_read_packets", 300 + 60 * gb)
 
 
 def write_concat_list(paths: list[Path], dst: Path) -> None:
@@ -555,19 +568,38 @@ def _render_segment(ff: FFmpeg, seg: Segment, plan: Plan, lut: Path | None, back
         _unlink(part)
 
 
+def moov_reserve_bytes(frames: int, duration_s: float) -> int:
+    """Room kept at the start of the MP4 for its index, so the file is written once and
+    still starts with the index. Measured: ~10 bytes per video frame / audio packet
+    (10 min: 0.42 MB); this reserves about five times that."""
+    audio_packets = duration_s * 48000 / 1024
+    return int(2**20 + 48 * frames + 16 * audio_packets)
+
+
 def _concat_and_mux(ff: FFmpeg, segs: list[Path], audio: Path, out: Path, workdir: Path, *,
-                    duration_s: float | None = None,
+                    duration_s: float | None = None, frames: int = 0,
                     on_progress: Callable[[float], None] | None = None,
                     cancel: threading.Event | None = None) -> None:
     lst = workdir / "concat.txt"
     write_concat_list(segs, lst)
     part = out.with_name(out.stem + ".part.mp4")
     _unlink(part)
+    base = ["-f", "concat", "-safe", "0", "-i", str(lst), "-i", str(audio),
+            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "copy", "-shortest"]
+    # "+faststart" writes the whole file a second time (35 min for 55 GB on a hard disk);
+    # reserving the index room does the same in one pass. Fall back if the room is too small.
+    reserve = ["-moov_size", str(moov_reserve_bytes(frames, duration_s or 0.0))]
     try:
-        ff.run(["-f", "concat", "-safe", "0", "-i", str(lst), "-i", str(audio),
-                "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "copy",
-                "-shortest", "-movflags", "+faststart", str(part)],
-               duration_s=duration_s, on_progress=on_progress, cancel=cancel)
+        try:
+            ff.run([*base, *reserve, str(part)], duration_s=duration_s,
+                   on_progress=on_progress, cancel=cancel)
+        except FFmpegError as e:
+            if "moov" not in (e.stderr_tail or "").lower():
+                raise
+            log.warning("Chỗ dành cho chỉ mục MP4 không đủ, ghép lại theo cách cũ (chậm hơn).")
+            _unlink(part)
+            ff.run([*base, "-movflags", "+faststart", str(part)], duration_s=duration_s,
+                   on_progress=on_progress, cancel=cancel)
         os.replace(part, out)
     except FFmpegError as e:
         raise RenderError(f"Lỗi khi ghép các đoạn và âm thanh: {e}\n{e.stderr_tail}") from e
@@ -679,6 +711,7 @@ def render_plan(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | None, audi
     report(video_share, label)
     t_mux = time.perf_counter()
     _concat_and_mux(ff, paths, audio, out_mp4, workdir, duration_s=total,
+                    frames=round(total * Fraction(plan.fps)),
                     on_progress=lambda f: report(video_share + f * CONCAT_PROGRESS_SHARE, label),
                     cancel=cancel)
     timings["Ghép đoạn + âm thanh"] = time.perf_counter() - t_mux
