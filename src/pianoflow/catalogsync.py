@@ -7,13 +7,14 @@ the published file.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import sqlite3
 import time
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 PUBLISH_SUBDIR = "danh-muc"
 PUBLISH_NAME = "pianoflow.db"
@@ -100,26 +101,102 @@ def _read_stamp(cache_db: Path) -> dict:
         return {}
 
 
+def find_stores(shared_dir: Path) -> list[tuple[str, Path]]:
+    """Clone stores a render machine reads: the configured data folder itself (name "")
+    and every folder directly inside it that is a clone store of its own. Editors clone
+    one footage folder at a time, each into its own folder below a common one."""
+    shared_dir = Path(shared_dir)
+    root = shared_dir.parent
+    out = [("", root)] if published_path(shared_dir).is_file() else []
+    try:
+        subs = sorted((d for d in root.iterdir() if d.is_dir()), key=lambda d: d.name.lower())
+    except OSError:
+        subs = []
+    out += [(d.name, d) for d in subs if published_path(d / shared_dir.name).is_file()]
+    return out
+
+
+def _file_key(row: dict) -> tuple[str, int]:
+    return PureWindowsPath(row["rel_path"]).name.lower(), row["size"]
+
+
+def _merged_rows(stores: list[tuple[str, Path]], shared_name: str) -> list[dict]:
+    """Rows of all stores as one catalog. Clips of a sub-store get absolute clone and
+    source paths (joining them to the configured roots leaves them unchanged). The same
+    file in two stores is kept once, the cloned copy first."""
+    rows: list[dict] = []
+    at: dict[tuple[str, int], int] = {}
+    ids: set[str] = set()
+    for name, folder in stores:
+        con = _read_only(published_path(folder / shared_name))
+        con.row_factory = sqlite3.Row
+        try:
+            recs = [dict(r) for r in con.execute("SELECT * FROM clips ORDER BY rel_path")]
+        finally:
+            con.close()
+        library = str(source_root(folder / shared_name, Path(""))) if name else ""
+        for r in recs:
+            key = _file_key(r)
+            old = at.get(key)
+            if old is not None and (rows[old]["clone_rel"] or not r["clone_rel"]):
+                continue
+            if name:
+                rel = r["rel_path"]
+                if r["clone_rel"]:
+                    r["clone_rel"] = (folder / "clones" / r["clone_rel"]).as_posix()
+                if library not in ("", "."):
+                    r["rel_path"] = (Path(library) / rel).as_posix()
+                if r["clip_id"] in ids:
+                    r["clip_id"] = hashlib.sha1(f"{name}/{rel}".encode("utf-8")).hexdigest()[:16]
+            if old is not None:
+                ids.discard(rows[old]["clip_id"])
+                rows[old] = r
+            else:
+                at[key] = len(rows)
+                rows.append(r)
+            ids.add(r["clip_id"])
+    return rows
+
+
 def sync_catalog(shared_dir: Path, cache_db: Path) -> bool:
-    """Copy the published snapshot over the local catalog when it changed.
+    """Copy the published snapshot over the local catalog when it changed; with several
+    clone stores in the data folder (see find_stores) the local catalog holds all of them.
 
     Returns True when a new copy was taken, False when the local copy is already current.
     """
-    src = published_path(shared_dir)
-    cache_db = Path(cache_db)
+    shared_dir, cache_db = Path(shared_dir), Path(cache_db)
+    stores = find_stores(shared_dir) or [("", shared_dir.parent)]
+    src = published_path(stores[0][1] / shared_dir.name)
+    marks = []
     try:
-        st = src.stat()
+        for name, folder in stores:
+            st = published_path(folder / shared_dir.name).stat()
+            marks.append([name, st.st_mtime_ns, st.st_size,
+                          str(source_root(folder / shared_dir.name, Path("")))])
     except OSError as e:
         raise CatalogSyncError(
             f"Không lấy được danh mục clip từ máy chủ ({src}). Kiểm tra mạng và địa chỉ máy "
             "chủ trong phần Cài đặt; máy chủ phải chạy xong ít nhất một lượt.") from e
-    stamp = {"mtime_ns": st.st_mtime_ns, "size": st.st_size}
+    merged = any(name for name, _ in stores)
+    stamp = {"stores": marks} if merged else {"mtime_ns": marks[0][1], "size": marks[0][2]}
     if cache_db.is_file() and _read_stamp(cache_db) == stamp:
         return False
     part = cache_db.with_name(cache_db.name + ".part")
     try:
         cache_db.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(src, part)
+        if merged:
+            rows = _merged_rows(stores, shared_dir.name)
+            con = sqlite3.connect(str(part))
+            try:
+                cols = [c[1] for c in con.execute("PRAGMA table_info(clips)")]
+                con.execute("DELETE FROM clips")
+                con.executemany(
+                    f"INSERT INTO clips ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                    [[r.get(c) for c in cols] for r in rows])
+                con.commit()
+            finally:
+                con.close()
         # leftovers of the previous local copy must not be applied to the new file
         for suffix in ("-wal", "-shm"):
             side = cache_db.with_name(cache_db.name + suffix)
@@ -127,7 +204,7 @@ def sync_catalog(shared_dir: Path, cache_db: Path) -> bool:
                 side.unlink()
         _replace(part, cache_db)
         _stamp_path(cache_db).write_text(json.dumps(stamp), encoding="utf-8")
-    except OSError as e:
+    except (OSError, sqlite3.Error) as e:
         raise CatalogSyncError(f"Không chép được danh mục clip về máy này ({cache_db}): {e}") from e
     return True
 

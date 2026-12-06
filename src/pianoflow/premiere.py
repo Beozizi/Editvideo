@@ -247,6 +247,9 @@ def _find_record(use: Use, library_root: Path, by_rel: dict[str, ClipRecord],
         rec = by_rel.get(path[len(root) + 1:])
         if rec is not None:
             return rec
+    rec = by_rel.get(path)  # clip of a second clone store: its path is kept in full
+    if rec is not None:
+        return rec
     # relinked media, a clone or a proxy: the file name still names the clip
     name = PureWindowsPath(use.path or use.name).name.lower()
     for cand in (name, name[:-4] if name.endswith(".mp4") else None):

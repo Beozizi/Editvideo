@@ -4,7 +4,8 @@ import pytest
 
 from pianoflow.catalog import Catalog, ClipRecord
 from pianoflow.catalogsync import (CatalogSyncError, catalog_stats, publish_catalog,
-                                   published_path, sync_catalog, topic_stats)
+                                   published_path, sync_catalog, topic_stats,
+                                   write_library_root)
 from pianoflow.cli import main
 
 
@@ -126,3 +127,51 @@ def test_cli_sync_without_server_copy_fails_in_vietnamese(tmp_path, capsys):
     cfg = _cfg(tmp_path, "render.toml", tmp_path / "pf.db", tmp_path / "no-shared")
     assert main(["sync", "--config", cfg]) == 1
     assert "Không lấy được danh mục" in capsys.readouterr().out
+
+
+def _store(folder, recs, library=None):
+    cat = Catalog(folder / "cache" / "pf.db")
+    for r in recs:
+        cat.upsert(r)
+    publish_catalog(folder / "cache" / "pf.db", folder / "shared")
+    cat.close()
+    if library:
+        write_library_root(folder / "shared", library)
+
+
+def test_sync_gathers_every_clone_store_in_the_data_folder(tmp_path):
+    """Folders cloned one at a time, each into its own folder below a common one."""
+    data = tmp_path / "Video clone"
+    loose = ClipRecord(clip_id="idx", rel_path="clip9.mov", topic="Bavaria", size=9, mtime=1.0,
+                       duration=20.0, fps=Fraction(25), width=3840, height=2160, transfer=None,
+                       primaries=None, keywords=[], tech_score=70.0, clone_rel="clip9.mov.mp4")
+    _store(data / "Apls", [_rec(1, "Alps"), _rec(2, "Alps")])
+    _store(data / "Bavaria", [loose], library=tmp_path / "nas" / "Bavaria")
+    local = tmp_path / "render" / "pf.db"
+    shared = data / "shared"   # the common folder has no store of its own
+
+    assert sync_catalog(shared, local) is True
+    assert sync_catalog(shared, local) is False
+    got = Catalog(local)
+    try:
+        assert got.topics() == ["Alps", "Bavaria"]
+        by = {r.clip_id: r for r in got.all()}
+    finally:
+        got.close()
+    clone_root = data / "clones"
+    assert clone_root / by["idAlps1"].clone_rel == data / "Apls" / "clones" / "Alps" / "clip1.mov.mp4"
+    assert clone_root / by["idx"].clone_rel == data / "Bavaria" / "clones" / "clip9.mov.mp4"
+    assert tmp_path / "other" / by["idx"].rel_path == tmp_path / "nas" / "Bavaria" / "clip9.mov"
+    assert by["idAlps1"].rel_path == "Alps/clip1.mov"   # that store did not say where it scanned
+
+    # a third folder is cloned later, into the common folder itself this time
+    _store(data, [_rec(5, "Iceland"), _rec(1, "Alps")])
+    assert sync_catalog(shared, local) is True
+    got = Catalog(local)
+    try:
+        assert got.topics() == ["Alps", "Bavaria", "Iceland"]
+        recs = got.all()
+    finally:
+        got.close()
+    assert len(recs) == 4                               # Alps/clip1 is in two stores: once
+    assert {r.clip_id: r for r in recs}["idAlps1"].clone_rel == "Alps/clip1.mov.mp4"
