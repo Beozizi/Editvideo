@@ -140,6 +140,25 @@ class SharedStore:
                 latest[clip] = Rating(clip, stars, rejected, at, machine)
         return latest
 
+    def usages(self) -> list[tuple[str, list[str], datetime]]:
+        """(video name, clip ids in timeline order, time) of every finished video of the
+        team, oldest first."""
+        out: list[tuple[str, list[str], datetime]] = []
+        for _machine, rec in self._records():
+            try:
+                if rec.get("t") != "usage":
+                    continue
+                clips = rec["clips"]
+                video = rec["video"]
+                if not isinstance(clips, list) or not isinstance(video, str):
+                    continue
+                at = _parse_at(rec["at"])
+            except (KeyError, ValueError, TypeError):
+                continue
+            out.append((video, [c for c in clips if isinstance(c, str)], at))
+        out.sort(key=lambda u: u[2])
+        return out
+
     def last_used(self) -> dict[str, datetime]:
         result: dict[str, datetime] = {}
         for _machine, rec in self._records():

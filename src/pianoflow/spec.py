@@ -31,12 +31,20 @@ SEGMENT_TARGET_S = 600
 MUSIC_LUFS = -14.0
 MUSIC_TRUE_PEAK = -1.0
 MUSIC_XFADE_S = 3.0
+# Silence at the ends of a track (below MUSIC_SILENCE_DB for MUSIC_SILENCE_MIN_S) is cut by
+# default, keeping a short breath, so a join does not sound like a hole.
+MUSIC_SILENCE_DB = -50.0
+MUSIC_SILENCE_MIN_S = 0.3
+MUSIC_KEEP_HEAD_S = 0.1
+MUSIC_KEEP_TAIL_S = 0.5
+JOIN_PREVIEW_S = 8.0
 FADE_IN_S = 2.0
 FADE_OUT_S = 5.0
 AUDIO_CODEC = "aac"
 AUDIO_BITRATE = "320k"
 AUDIO_RATE = 48000
 AUDIO_CHANNELS = 2
+AUDIO_PAD_S = 0.5  # music built past the video end, so -shortest never cuts the picture
 
 # Verification tolerances
 DURATION_TOL_S = 1.0

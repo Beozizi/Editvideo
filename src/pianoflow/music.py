@@ -1,4 +1,8 @@
-"""Music bed: pick tracks without repeats, normalise loudness, crossfade into one AAC file."""
+"""Music bed: pick tracks without repeats, normalise loudness, crossfade into one AAC file.
+
+Every track may lose some seconds at its two ends (silence, by default) and every join has
+its own crossfade length, so an editor can tune how one piece flows into the next.
+"""
 from __future__ import annotations
 
 import hashlib
@@ -7,7 +11,7 @@ import random
 import re
 import subprocess
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
 
@@ -18,13 +22,21 @@ _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _CMD_LIMIT = 30000  # Windows CreateProcess limit is 32767 chars
 _LUFS_RE = re.compile(r"I:\s+(-?inf|-?\d+(?:\.\d+)?)\s+LUFS")
 _SILENT_LUFS = -69.0  # ebur128 reports -70 for digital silence
+_SIL_START_RE = re.compile(r"silence_start:\s*(-?\d+(?:\.\d+)?)")
+_SIL_END_RE = re.compile(r"silence_end:\s*(-?\d+(?:\.\d+)?)")
+_MIN_XFADE_S = 0.05  # below this a join is a plain butt join
 
 
 @dataclass(frozen=True)
 class Track:
+    """cut_head / cut_tail: seconds dropped from the two ends; xfade: crossfade into the
+    NEXT track (0 = butt join)."""
     path: Path
     duration: float
     lufs: float
+    cut_head: float = 0.0
+    cut_tail: float = 0.0
+    xfade: float = spec.MUSIC_XFADE_S
 
 
 @dataclass
@@ -32,6 +44,63 @@ class MusicPlan:
     tracks: list[Track]
     total_s: float
     shortfall_s: float
+    pool: list[Track] = field(default_factory=list)  # measured, not used (for the review screen)
+
+
+def effective(t: Track) -> float:
+    """Seconds of the track that are played."""
+    return max(0.0, t.duration - t.cut_head - t.cut_tail)
+
+
+def join_xfade(a: Track, b: Track) -> float:
+    """Crossfade actually used between a and b: never more than half of either track."""
+    return max(0.0, min(a.xfade, effective(a) / 2, effective(b) / 2))
+
+
+def bed_length(tracks: list[Track]) -> float:
+    if not tracks:
+        return 0.0
+    return (sum(effective(t) for t in tracks)
+            - sum(join_xfade(a, b) for a, b in zip(tracks, tracks[1:])))
+
+
+def track_starts(tracks: list[Track]) -> list[float]:
+    """Bed time at which each track starts (its fade-in begins)."""
+    out, acc = [], 0.0
+    for k, t in enumerate(tracks):
+        out.append(acc)
+        if k + 1 < len(tracks):
+            acc += effective(t) - join_xfade(t, tracks[k + 1])
+    return out
+
+
+def recount(plan: MusicPlan, need_s: float) -> MusicPlan:
+    """Totals after the track list or a join was edited."""
+    total = bed_length(plan.tracks)
+    return MusicPlan(list(plan.tracks), total, max(0.0, need_s - total), list(plan.pool))
+
+
+def track_to_dict(t: Track) -> dict:
+    return {"path": str(t.path), "duration": t.duration, "lufs": t.lufs,
+            "cut_head": t.cut_head, "cut_tail": t.cut_tail, "xfade": t.xfade}
+
+
+def track_from_dict(d: dict) -> Track:
+    # plans written before the join controls existed: no cuts, the fixed crossfade
+    return Track(Path(d["path"]), float(d["duration"]), float(d["lufs"]),
+                 float(d.get("cut_head", 0.0)), float(d.get("cut_tail", 0.0)),
+                 float(d.get("xfade", spec.MUSIC_XFADE_S)))
+
+
+def plan_to_dict(mp: MusicPlan) -> dict:
+    return {"tracks": [track_to_dict(t) for t in mp.tracks],
+            "pool": [track_to_dict(t) for t in mp.pool],
+            "total_s": mp.total_s, "shortfall_s": mp.shortfall_s}
+
+
+def plan_from_dict(d: dict) -> MusicPlan:
+    return MusicPlan([track_from_dict(t) for t in d["tracks"]], float(d["total_s"]),
+                     float(d["shortfall_s"]), [track_from_dict(t) for t in d.get("pool", [])])
 
 
 def list_tracks(music_dir: Path) -> list[Path]:
@@ -52,12 +121,29 @@ def _audio_duration(ff: FFmpeg, path: Path) -> float:
         raise FFmpegError(f"cannot read duration of {path}: {e}") from e
 
 
+def end_silences(log: str, duration: float) -> tuple[float, float]:
+    """(leading, trailing) silence in seconds from a silencedetect log."""
+    starts = [float(x) for x in _SIL_START_RE.findall(log)]
+    ends = [float(x) for x in _SIL_END_RE.findall(log)]
+    head = ends[0] if starts and ends and starts[0] <= 0.05 else 0.0
+    tail = 0.0
+    if starts:
+        closed = len(ends) >= len(starts)
+        if not closed or ends[-1] >= duration - 0.05:
+            tail = max(0.0, duration - starts[-1])
+    if head + tail >= duration:  # one silence spanning the file: not a usable track anyway
+        return 0.0, 0.0
+    return head, tail
+
+
 def measure_track(ff: FFmpeg, path: Path) -> Track:
-    """Integrated loudness (EBU R128). Raises FFmpegError if unreadable or silent."""
+    """Integrated loudness (EBU R128) and the silence at both ends, which is cut by
+    default. Raises FFmpegError if unreadable or silent."""
     duration = _audio_duration(ff, path)
     if duration <= 0:
         raise FFmpegError(f"empty audio: {path}")
-    err = ff.run(["-i", path, "-vn", "-af", "ebur128=framelog=quiet", "-f", "null", "-"])
+    sil = f"silencedetect=noise={spec.MUSIC_SILENCE_DB:g}dB:d={spec.MUSIC_SILENCE_MIN_S:g}"
+    err = ff.run(["-i", path, "-vn", "-af", f"ebur128=framelog=quiet,{sil}", "-f", "null", "-"])
     idx = err.rfind("Summary:")
     m = _LUFS_RE.search(err[idx:] if idx >= 0 else err)
     if not m:
@@ -65,22 +151,22 @@ def measure_track(ff: FFmpeg, path: Path) -> Track:
     lufs = float(m.group(1))
     if lufs < _SILENT_LUFS:
         raise FFmpegError(f"silent audio: {path}")
-    return Track(Path(path), duration, lufs)
+    head, tail = end_silences(err, duration)
+    return Track(Path(path), duration, lufs,
+                 cut_head=round(max(0.0, head - spec.MUSIC_KEEP_HEAD_S), 3),
+                 cut_tail=round(max(0.0, tail - spec.MUSIC_KEEP_TAIL_S), 3))
 
 
 def plan_music(tracks: list[Track], duration_s: float, seed: int) -> MusicPlan:
     order = list(tracks)
     random.Random(seed).shuffle(order)
     chosen: list[Track] = []
-    total = 0.0
     for t in order:
-        if chosen and total >= duration_s:
+        if chosen and bed_length(chosen) >= duration_s:
             break
-        total += t.duration - (spec.MUSIC_XFADE_S if chosen else 0.0)
         chosen.append(t)
-    if not chosen:
-        total = 0.0
-    return MusicPlan(chosen, total, max(0.0, duration_s - total))
+    total = bed_length(chosen)
+    return MusicPlan(chosen, total, max(0.0, duration_s - total), order[len(chosen):])
 
 
 def prepare_music(ff: FFmpeg, music_dir: Path, duration_s: float, seed: int,
@@ -95,12 +181,13 @@ def prepare_music(ff: FFmpeg, music_dir: Path, duration_s: float, seed: int,
 
 
 def bed_signature(plan: MusicPlan, duration_s: float, fade_end_s: float | None) -> str:
-    """Identity of a built music bed: track paths, durations, loudness and the timing."""
-    doc = {"tracks": [[str(t.path), round(t.duration, 6), round(t.lufs, 4)]
+    """Identity of a built music bed: track paths, durations, loudness, cuts and timing."""
+    doc = {"tracks": [[str(t.path), round(t.duration, 6), round(t.lufs, 4),
+                       round(t.cut_head, 3), round(t.cut_tail, 3), round(t.xfade, 3)]
                       for t in plan.tracks],
            "total": round(min(duration_s, plan.total_s), 6),
            "fade_end": None if fade_end_s is None else round(fade_end_s, 6),
-           "v": 1}
+           "v": 2}
     return hashlib.sha256(json.dumps(doc, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
@@ -124,18 +211,32 @@ def write_bed_signature(out: Path, sig: str) -> None:
     _sig_path(out).write_text(sig, encoding="utf-8")
 
 
+def _track_chain(i: int, t: Track, start: float | None = None, end: float | None = None) -> str:
+    """Resample, cut the ends and bring one input to the target loudness."""
+    start = t.cut_head if start is None else start
+    end = t.duration - t.cut_tail if end is None else end
+    cut = ""
+    if start > 0 or end < t.duration:
+        cut = f"atrim=start={start:.3f}:end={end:.3f},asetpts=PTS-STARTPTS,"
+    return (f"[{i}:a]aresample={spec.AUDIO_RATE},"
+            f"aformat=sample_fmts=fltp:channel_layouts=stereo,{cut}"
+            f"volume={spec.MUSIC_LUFS - t.lufs:.3f}dB[a{i}]")
+
+
+def _join(prev: str, nxt: str, out: str, xfade: float) -> str:
+    if xfade >= _MIN_XFADE_S:
+        return f"[{prev}][{nxt}]acrossfade=d={xfade:.3f}:c1=tri:c2=tri[{out}]"
+    return f"[{prev}][{nxt}]concat=n=2:v=0:a=1[{out}]"
+
+
 def _filter_graph(plan: MusicPlan, out_len: float, fade_end: float | None = None) -> str:
     """fade_end: where the fade-out reaches silence (the video end); everything after it
     (the mux pad) is silent. Defaults to out_len."""
-    parts = []
-    for i, t in enumerate(plan.tracks):
-        gain = spec.MUSIC_LUFS - t.lufs
-        parts.append(f"[{i}:a]aresample={spec.AUDIO_RATE},"
-                     f"aformat=sample_fmts=fltp:channel_layouts=stereo,"
-                     f"volume={gain:.3f}dB[a{i}]")
+    parts = [_track_chain(i, t) for i, t in enumerate(plan.tracks)]
     prev = "a0"
     for i in range(1, len(plan.tracks)):
-        parts.append(f"[{prev}][a{i}]acrossfade=d={spec.MUSIC_XFADE_S:g}:c1=tri:c2=tri[x{i}]")
+        parts.append(_join(prev, f"a{i}", f"x{i}",
+                           join_xfade(plan.tracks[i - 1], plan.tracks[i])))
         prev = f"x{i}"
     limit = 10 ** (spec.MUSIC_TRUE_PEAK / 20)
     end = out_len if fade_end is None else max(0.0, min(fade_end, out_len))
@@ -148,6 +249,27 @@ def _filter_graph(plan: MusicPlan, out_len: float, fade_end: float | None = None
         f"afade=t=out:st={fade_out_st:.3f}:d={fade_out_len:.3f}:curve=cub,"
         f"apad,atrim=0:{out_len:.3f},asetpts=PTS-STARTPTS,aresample={spec.AUDIO_RATE}[out]")
     return ";".join(parts)
+
+
+def build_join_preview(ff: FFmpeg, a: Track, b: Track, out: Path,
+                       lead_s: float = spec.JOIN_PREVIEW_S) -> float:
+    """Short audio file of the join a -> b exactly as the bed plays it (cuts, loudness,
+    crossfade): the last lead_s of a into the first lead_s of b. Returns the time inside
+    the file where b starts."""
+    a_end = a.duration - a.cut_tail
+    a_start = max(a.cut_head, a_end - lead_s)
+    b_start = b.cut_head
+    b_end = min(b.duration - b.cut_tail, b_start + lead_s)
+    x = min(join_xfade(a, b), a_end - a_start, b_end - b_start)
+    limit = 10 ** (spec.MUSIC_TRUE_PEAK / 20)
+    graph = ";".join([_track_chain(0, a, a_start, a_end), _track_chain(1, b, b_start, b_end),
+                      _join("a0", "a1", "j", x), f"[j]alimiter=limit={limit:.5f}:level=false[out]"])
+    out = Path(out)
+    out.parent.mkdir(parents=True, exist_ok=True)
+    ff.run(["-i", str(a.path), "-i", str(b.path), "-filter_complex", graph, "-map", "[out]",
+            "-c:a", spec.AUDIO_CODEC, "-b:a", "192k", "-ar", str(spec.AUDIO_RATE),
+            "-ac", str(spec.AUDIO_CHANNELS), str(out)])
+    return (a_end - a_start) - x
 
 
 def build_audio(ff: FFmpeg, plan: MusicPlan, duration_s: float, out: Path, *,

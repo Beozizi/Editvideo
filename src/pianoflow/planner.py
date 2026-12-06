@@ -311,22 +311,52 @@ def _count_starting_before(items: list[PlanItem], t: float) -> int:
     return n
 
 
-def build_plan(req: PlanRequest, clips: list[ClipRecord], ratings: dict[str, Rating],
-               last_used: dict[str, datetime], weights: Weights, now: datetime,
-               embeddings: dict[str, np.ndarray] | None = None,
-               theme_vec: np.ndarray | None = None) -> Plan:
-    now = _utc(now)
-    topics = set(req.topics)
+def eligible_clips(topics: list[str], clips: list[ClipRecord], ratings: dict[str, Rating],
+                   weights: Weights) -> list[ClipRecord]:
+    """Clips a video on these topics may use, sorted by id."""
+    wanted = set(topics)
     eligible: list[ClipRecord] = []
     for r in clips:
         rating = ratings.get(r.clip_id)
-        if (r.topic in topics and r.clone_rel
+        if (r.topic in wanted and r.clone_rel
                 and not (rating is not None and rating.rejected)
                 and r.tech_score is not None and r.tech_score >= weights.min_tech_score
                 and _usable(r) >= MIN_CLIP_S
                 and is_4k(r)):
             eligible.append(r)
     eligible.sort(key=lambda r: r.clip_id)
+    return eligible
+
+
+def item_for(rec: ClipRecord, length: float, score: float, means) -> PlanItem:
+    """Plan item showing ``length`` seconds of the clip from its trimmed head."""
+    b, k = normalisation(rec, *means)
+    return PlanItem(clip_id=rec.clip_id, rel_path=rec.rel_path, clone_rel=rec.clone_rel,
+                    src_in=TRIM_HEAD_S, src_out=TRIM_HEAD_S + length, src_fps=rec.fps,
+                    score=score, topic=rec.topic, norm_brightness=b, norm_temperature_k=k)
+
+
+def video_means(recs: list[ClipRecord]) -> tuple[float | None, float | None, float | None]:
+    """Mean luma / U / V of the clips of one video (None when no clip was measured)."""
+    metric = [r for r in recs
+              if r.mean_luma is not None and r.mean_u is not None and r.mean_v is not None]
+    if not metric:
+        return (None, None, None)
+    n = len(metric)
+    return (sum(r.mean_luma for r in metric) / n, sum(r.mean_u for r in metric) / n,
+            sum(r.mean_v for r in metric) / n)
+
+
+def build_plan(req: PlanRequest, clips: list[ClipRecord], ratings: dict[str, Rating],
+               last_used: dict[str, datetime], weights: Weights, now: datetime,
+               embeddings: dict[str, np.ndarray] | None = None,
+               theme_vec: np.ndarray | None = None,
+               past_pairs: set[tuple[str, str]] | None = None) -> Plan:
+    """past_pairs: (clip, next clip) neighbours of earlier videos; the order avoids
+    repeating them where another choice exists."""
+    now = _utc(now)
+    past = past_pairs or set()
+    eligible = eligible_clips(req.topics, clips, ratings, weights)
 
     if not eligible:
         return Plan(request=req, fps=Fraction(30000, 1001), items=[], total_s=0.0,
@@ -357,10 +387,10 @@ def build_plan(req: PlanRequest, clips: list[ClipRecord], ratings: dict[str, Rat
         idx = 0
         if opening:
             prev = opening[-1].clip_id
-            for i, cand in enumerate(remaining):
-                if not sim.similar(prev, cand.clip_id):
-                    idx = i
-                    break
+            fresh = [i for i, c in enumerate(remaining) if not sim.similar(prev, c.clip_id)]
+            # prefer a neighbour pair no earlier video has; else any dissimilar clip
+            idx = next((i for i in fresh if (prev, remaining[i].clip_id) not in past),
+                       fresh[0] if fresh else 0)
         pick = remaining.pop(idx)
         opening.append(pick)
         length += net(pick)
@@ -379,7 +409,8 @@ def build_plan(req: PlanRequest, clips: list[ClipRecord], ratings: dict[str, Rat
     pool = list(rest)
     while pool:
         best_i = min(range(len(pool)),
-                     key=lambda i: (-sim.dissimilarity(cur, pool[i].clip_id),
+                     key=lambda i: ((cur, pool[i].clip_id) in past,
+                                    -sim.dissimilarity(cur, pool[i].clip_id),
                                     -scores[pool[i].clip_id], pool[i].clip_id))
         nxt = pool.pop(best_i)
         ordered.append(nxt)
@@ -389,24 +420,8 @@ def build_plan(req: PlanRequest, clips: list[ClipRecord], ratings: dict[str, Rat
     unused = remaining[len(rest):]
     chosen, lengths = _fit_to_duration(chosen, unused, target)
 
-    metric = [r for r in chosen
-              if r.mean_luma is not None and r.mean_u is not None and r.mean_v is not None]
-    if metric:
-        vl = sum(r.mean_luma for r in metric) / len(metric)
-        vu = sum(r.mean_u for r in metric) / len(metric)
-        vv = sum(r.mean_v for r in metric) / len(metric)
-    else:
-        vl = vu = vv = None
-
-    items: list[PlanItem] = []
-    for r, ln in zip(chosen, lengths):
-        b, k = normalisation(r, vl, vu, vv)
-        items.append(PlanItem(
-            clip_id=r.clip_id, rel_path=r.rel_path, clone_rel=r.clone_rel,
-            src_in=TRIM_HEAD_S, src_out=TRIM_HEAD_S + ln, src_fps=r.fps,
-            score=scores[r.clip_id], topic=r.topic,
-            norm_brightness=b, norm_temperature_k=k,
-        ))
+    means = video_means(chosen)
+    items = [item_for(r, ln, scores[r.clip_id], means) for r, ln in zip(chosen, lengths)]
 
     total = timeline_length(items)
     shortfall = max(0.0, target - total)

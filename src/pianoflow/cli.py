@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
 
-from . import music, render, verify, xmlexport
+from . import music, render, review, verify, xmlexport
 from .catalog import Catalog, scan_library
 from .catalogsync import CatalogSyncError, publish_catalog, sync_catalog
 from .clone import clone_all
@@ -27,13 +27,12 @@ from .ffmpeg import Cancelled, FFmpeg, FFmpegError
 from .names import validate_video_name
 from .planner import Plan, PlanRequest, build_plan, count_low_res
 from .shared import SharedStore
-from .spec import DEFAULT_DURATION_S
+from .spec import AUDIO_PAD_S, DEFAULT_DURATION_S
 from .techscore import score_catalog
 
 EXIT_OK, EXIT_ERR, EXIT_SHORT, EXIT_CANCEL = 0, 1, 2, 130
 # The final mux uses -shortest: the audio bed must outlast the last video frame
 # (round(total * fps) frames can end up to half a frame after total_s).
-AUDIO_PAD_S = 0.5
 
 
 class CliError(RuntimeError):
@@ -237,7 +236,7 @@ def cmd_plan(args) -> int:
     if args.no_shared:
         say("CẢNH BÁO: --no-shared — BỎ QUA đánh giá/loại clip và lịch sử dùng clip của cả "
             "nhóm. Kế hoạch này có thể chọn clip đã bị loại hoặc vừa dùng ở video khác.")
-        ratings, last_used = {}, {}
+        ratings, last_used, past_pairs = {}, {}, set()
     else:
         shared_dir = Path(settings.shared_dir)
         try:
@@ -251,10 +250,12 @@ def cmd_plan(args) -> int:
                            "muốn bỏ qua.") from e
         shared = SharedStore(shared_dir, settings.machine_name)
         ratings, last_used = shared.ratings(), shared.last_used()
+        # a re-plan of the same video must not be steered away from its own earlier order
+        past_pairs = review.past_pairs([u for u in shared.usages() if u[0] != args.name])
     req = PlanRequest(name=args.name, topics=topics, theme_text=args.theme, duration_s=duration,
                       lut=str(lut) if lut else None, music_dir=str(music_dir))
     plan = build_plan(req, clips, ratings, last_used, settings.weights,
-                      now=datetime.now(timezone.utc))
+                      now=datetime.now(timezone.utc), past_pairs=set(past_pairs))
     low_res = count_low_res(clips)
     if low_res:
         say(f"Loại {low_res} clip có độ phân giải dưới 3840×2160 (không phóng to footage).")
