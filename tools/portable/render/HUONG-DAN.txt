@@ -17,20 +17,28 @@ driver mới, và trình duyệt Edge hoặc Chrome (Windows có sẵn Edge).
      - Thư mục xuất video: nên nằm trên ổ SSD, còn trống ít nhất 130 GB cho video 3 giờ.
 
 5. Ở màn hình "Dựng video": đặt tên, chọn thời lượng, chọn thư mục nhạc trên máy mình,
-   chọn LUT nếu cần, tích các chủ đề, rồi bấm "Dựng video".
+   chọn LUT nếu cần, tích các chủ đề, rồi bấm "Lập timeline".
    Lần đầu nên thử 20 phút.
 
-6. Khi xong, ứng dụng báo ĐẠT hoặc báo lỗi. Bấm "Mở thư mục video" để lấy file .mp4.
+6. Ứng dụng mở màn hình "Duyệt timeline". Ở đây bạn sửa trước khi dựng:
+     - Thứ tự hình: bấm để chọn clip (giữ Ctrl để chọn thêm, Shift để chọn cả dãy), rồi kéo
+       thả tới chỗ mới, hoặc gõ số vào ô "Chuyển tới vị trí". Có nút Xáo lại, Đổi clip khác,
+       Hoàn tác. Bấm đúp vào một ô để xem clip.
+       Nhãn "Đã dùng": clip từng có trong video khác (rê chuột để xem tên video).
+       Nhãn "Trùng cặp": hai clip liền nhau này cũng đi liền nhau trong một video đã làm.
+     - Nhạc: kéo để đổi thứ tự bài, Bỏ bài, Thêm bài. Ở mỗi chỗ nối hai bài có hai số:
+       "cắt đuôi" (bỏ bao nhiêu giây cuối bài trước) và "hòa tiếng" (hai bài chồng lên nhau
+       bao nhiêu giây, 0 = nối thẳng). Bấm "Nghe thử" để nghe đúng chỗ nối đó.
+       Ứng dụng đã tự cắt khoảng lặng ở đầu và cuối mỗi bài.
+   Mọi thay đổi được lưu ngay. Ưng rồi bấm "Dựng video".
+
+7. Khi xong, ứng dụng báo ĐẠT hoặc báo lỗi. Bấm "Mở thư mục video" để lấy file .mp4.
    Trong thư mục đó còn có file báo cáo và file .xml để mở timeline trong Premiere hoặc
-   DaVinci Resolve (file .xml chưa được thử trong hai phần mềm này).
+   DaVinci Resolve (file .xml đang được hoàn thiện, chưa nên dựa vào).
 
-Dừng giữa chừng: bấm Dừng. Lần sau bấm "Dựng video" với cùng tên là làm tiếp.
+Dừng giữa chừng: bấm Dừng. Vào "Video đã dựng", bấm "Duyệt" ở video đó rồi bấm "Dựng video"
+là làm tiếp từ chỗ đã xong.
 Danh sách chủ đề trống: máy chủ chưa chạy xong lượt nào, hoặc địa chỉ máy chủ sai.
-
-LỖI ĐÃ BIẾT
-  - Video khoảng 3 giờ xuất ra ổ HDD có thể bị báo KHÔNG ĐẠT với dòng
-    "Sai số khung hình: có -1". Đây là báo sai, video vẫn đúng. Xuất ra SSD thì không gặp.
-  - Bước "Đang ghép các đoạn và âm thanh" rất chậm trên ổ HDD.
 
 Nếu bấm đúp mà không thấy cửa sổ nào hiện ra: xem file  pianoflow_app_loi.log  trong thư mục
 này và gửi cho người hỗ trợ.
