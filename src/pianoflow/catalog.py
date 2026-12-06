@@ -263,17 +263,14 @@ def scan_library(ff: FFmpeg, root: Path, catalog: Catalog,
 def iter_library(root: Path) -> Iterator[tuple[Path, str]]:
     """(clip path, topic) for every clip of the library.
 
-    Normally each first-level folder is a topic. When the chosen folder has no topic folder
-    with clips but holds clips itself, the folder is one topic (its own name), so pointing
-    the tool at a single topic folder works too.
+    Each first-level folder is a topic. Clips lying directly in the chosen folder form one
+    more topic, named after that folder: a topic folder such as "Iceland" often holds most
+    of its clips loose plus a few sub-folders (real case: 295 loose clips and one sub-folder
+    of 11), and pointing the tool at it must not drop the loose ones.
     """
     root = Path(root)
-    found = False
     for path in iter_source_files(root):
-        found = True
         yield path, topic_of(path, root)
-    if found:
-        return
     try:
         entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
     except OSError:

@@ -71,7 +71,8 @@ def test_iter_library_topics_or_single_topic_folder(tmp_path):
     _touch(lib / "Alaska/a.mp4")
     _touch(lib / "stray.mp4")
     got = [(p.relative_to(lib).as_posix(), t) for p, t in iter_library(lib)]
-    assert got == [("Alaska/a.mp4", "Alaska")]          # normal library: root files ignored
+    # sub-folders are topics; loose clips are one more topic named after the chosen folder
+    assert got == [("Alaska/a.mp4", "Alaska"), ("stray.mp4", "4K Piano")]
 
     single = tmp_path / "germany autumn"
     _touch(single / "b.mov")
