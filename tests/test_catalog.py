@@ -2,8 +2,8 @@ import os
 import shutil
 from fractions import Fraction
 
-from pianoflow.catalog import (Catalog, ClipRecord, clip_id_for, iter_source_files,
-                               keywords_of, scan_library, topic_of)
+from pianoflow.catalog import (Catalog, ClipRecord, clip_id_for, iter_library,
+                               iter_source_files, keywords_of, scan_library, topic_of)
 
 
 def _touch(p, data=b"x"):
@@ -64,3 +64,43 @@ def test_scan_handles_unicode_and_broken(ff, make_clip, tmp_path):
     assert any(l.startswith("Bỏ qua (không đọc được): Québec/broken.mov") for l in logs)
     stats2 = scan_library(ff, root, cat, logs.append)
     assert stats2.unchanged == 1 and stats2.added == 0
+
+
+def test_iter_library_topics_or_single_topic_folder(tmp_path):
+    lib = tmp_path / "4K Piano"
+    _touch(lib / "Alaska/a.mp4")
+    _touch(lib / "stray.mp4")
+    got = [(p.relative_to(lib).as_posix(), t) for p, t in iter_library(lib)]
+    assert got == [("Alaska/a.mp4", "Alaska")]          # normal library: root files ignored
+
+    single = tmp_path / "germany autumn"
+    _touch(single / "b.mov")
+    _touch(single / "a.mp4")
+    _touch(single / "x.mp4.crdownload")
+    _touch(single / "empty.mp4", b"")
+    _touch(single / "Adobe Premiere Pro Auto-Save/z.mp4")
+    got = [(p.name, t) for p, t in iter_library(single)]
+    assert got == [("a.mp4", "germany autumn"), ("b.mov", "germany autumn")]
+    assert list(iter_library(tmp_path / "missing")) == []
+
+
+def test_scan_single_topic_folder_and_changed_library(ff, make_clip, tmp_path):
+    cat = Catalog(tmp_path / "c.db")
+    # leftovers of an earlier, different library folder: one never cloned, one cloned
+    for cid, clone in (("old-uncloned", None), ("old-cloned", "Alaska/k.mp4.mp4")):
+        cat.upsert(ClipRecord(clip_id=cid, rel_path=f"Alaska/{cid}.mp4", topic="Alaska", size=1,
+                              mtime=1.0, duration=5.0, fps=Fraction(25), width=3840, height=2160,
+                              transfer=None, primaries=None, keywords=[], clone_rel=clone))
+    root = tmp_path / "germany autumn"
+    root.mkdir()
+    shutil.copy(make_clip("src", 1), root / "castle.mp4")
+    stats = scan_library(ff, root, cat, [].append)
+    assert (stats.added, stats.removed) == (1, 1)
+    assert {r.clip_id for r in cat.all()} == {"old-cloned", clip_id_for("castle.mp4")}
+    assert cat.get(clip_id_for("castle.mp4")).topic == "germany autumn"
+    assert [r.rel_path for r in cat.needs_clone()] == ["castle.mp4"]
+
+    # an unreachable / empty listing must not wipe the catalog
+    (root / "castle.mp4").rename(tmp_path / "moved.mp4")
+    stats = scan_library(ff, root, cat, [].append)
+    assert stats.removed == 0 and len(cat.all()) == 2

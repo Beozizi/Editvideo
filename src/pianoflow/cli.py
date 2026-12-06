@@ -104,6 +104,8 @@ def cmd_scan(args) -> int:
         st = scan_library(ff, root, cat, say)
         say(f"Xong quét: {st.added} clip mới, {st.updated} cập nhật, "
             f"{st.unchanged} không đổi, {st.skipped} bỏ qua.")
+        if st.removed:
+            say(f"Đã bỏ {st.removed} clip không còn trong thư viện (chưa có bản clone).")
         say(f"Tổng trong danh mục: {len(cat.all())} clip, chủ đề: {', '.join(cat.topics())}")
     finally:
         cat.close()

@@ -108,6 +108,7 @@ class ScanStats:
     updated: int = 0
     unchanged: int = 0
     skipped: int = 0
+    removed: int = 0     # catalog rows dropped: no longer in the library and never cloned
 
 
 _COLS = ("clip_id", "rel_path", "topic", "size", "mtime", "duration", "fps_num", "fps_den",
@@ -200,6 +201,17 @@ class Catalog:
     def needs_score(self) -> list[ClipRecord]:
         return self._query("WHERE tech_score IS NULL")
 
+    def remove_missing(self, seen: set[str]) -> int:
+        """Drop rows not in ``seen`` that have no clone (left over from an older library
+        folder or deleted files); rows with a clone stay usable for rendering."""
+        with self._lock:
+            ids = [r[0] for r in self._db.execute(
+                "SELECT clip_id FROM clips WHERE clone_rel IS NULL").fetchall()]
+            gone = [(i,) for i in ids if i not in seen]
+            self._db.executemany("DELETE FROM clips WHERE clip_id = ?", gone)
+            self._db.commit()
+        return len(gone)
+
     def close(self) -> None:
         with self._lock:
             self._db.close()
@@ -209,9 +221,11 @@ def scan_library(ff: FFmpeg, root: Path, catalog: Catalog,
                  log: Callable[[str], None]) -> ScanStats:
     root = Path(root)
     stats = ScanStats()
-    for path in iter_source_files(root):
+    seen: set[str] = set()
+    for path, topic in iter_library(root):
         rel = path.relative_to(root).as_posix()
         cid = clip_id_for(rel)
+        seen.add(cid)
         try:
             st = path.stat()
         except OSError:
@@ -230,7 +244,7 @@ def scan_library(ff: FFmpeg, root: Path, catalog: Catalog,
             continue
         # a changed file gets a fresh record: stale clone/score data is reset
         catalog.upsert(ClipRecord(
-            clip_id=cid, rel_path=rel, topic=topic_of(path, root), size=st.st_size,
+            clip_id=cid, rel_path=rel, topic=topic, size=st.st_size,
             mtime=st.st_mtime, duration=info.duration, fps=info.fps, width=info.width,
             height=info.height, transfer=info.transfer, primaries=info.primaries,
             keywords=keywords_of(path),
@@ -239,4 +253,41 @@ def scan_library(ff: FFmpeg, root: Path, catalog: Catalog,
             stats.added += 1
         else:
             stats.updated += 1
+    # only after a complete walk (a stopped scan must not look like "files are gone"), and
+    # never when nothing at all was found: that is a network problem, not an empty library
+    if seen:
+        stats.removed = catalog.remove_missing(seen)
     return stats
+
+
+def iter_library(root: Path) -> Iterator[tuple[Path, str]]:
+    """(clip path, topic) for every clip of the library.
+
+    Normally each first-level folder is a topic. When the chosen folder has no topic folder
+    with clips but holds clips itself, the folder is one topic (its own name), so pointing
+    the tool at a single topic folder works too.
+    """
+    root = Path(root)
+    found = False
+    for path in iter_source_files(root):
+        found = True
+        yield path, topic_of(path, root)
+    if found:
+        return
+    try:
+        entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
+    except OSError:
+        return
+    topic = root.name or "Thư viện"
+    for p in entries:
+        if p.name.startswith(".") or not p.is_file():
+            continue
+        suffix = p.suffix.lower()
+        if suffix in JUNK_SUFFIXES or suffix not in VIDEO_EXT:
+            continue
+        try:
+            if p.stat().st_size == 0:
+                continue
+        except OSError:
+            continue
+        yield p, topic
