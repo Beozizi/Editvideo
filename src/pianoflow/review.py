@@ -73,7 +73,10 @@ def repeated_inside(order: list[str]) -> set[int]:
 def section_bounds(plan: Plan) -> list[tuple[int, int]]:
     """Item ranges of the beauty part (first, may be empty) and of every round."""
     n = len(plan.items)
-    cuts = [0, *(min(max(0, r), n) for r in plan.rounds), n] if plan.rounds         else [0, min(plan.beauty_count, n) if plan.beauty_count else n, n]
+    if plan.rounds:
+        cuts = [0, *(min(max(0, r), n) for r in plan.rounds), n]
+    else:  # no round: everything is the beauty part
+        cuts = [0, min(plan.beauty_count, n) if plan.beauty_count else n, n]
     out = [(cuts[0], cuts[1])]
     out += [(a, b) for a, b in zip(cuts[1:], cuts[2:]) if b > a]
     return out
@@ -161,8 +164,36 @@ def shuffle_items(plan: Plan, indices, seed: int,
                 best = (key, trial)
             if key == (False, 0, 0):
                 break
-        items = best[1]
+        items = _separated(best[1], idx, random.Random(seed + g))
     return refresh(replace(plan, items=items))
+
+
+def _separated(items: list, idx: list[int], rng: random.Random) -> list:
+    """items with no clip next to itself, where swapping two of the positions ``idx`` can
+    achieve it. A timeline holding a clip several times (rounds joined into one block) is
+    rarely free of such neighbours after a plain shuffle."""
+    items = list(items)
+    n = len(items)
+
+    def clash(i: int) -> bool:
+        c = items[i].clip_id
+        return (i > 0 and items[i - 1].clip_id == c) or (i + 1 < n and items[i + 1].clip_id == c)
+
+    for _ in range(3):
+        bad = [p for p in idx if clash(p)]
+        if not bad:
+            break
+        for p in bad:
+            if not clash(p):
+                continue
+            others = [q for q in idx if q != p]
+            rng.shuffle(others)
+            for q in others:
+                items[p], items[q] = items[q], items[p]
+                if not clash(p) and not clash(q):
+                    break
+                items[p], items[q] = items[q], items[p]
+    return items
 
 
 def replace_item(plan: Plan, index: int, rec: ClipRecord, score: float,

@@ -25,7 +25,8 @@ driver mới, và trình duyệt Edge hoặc Chrome (Windows có sẵn Edge).
        thả tới chỗ mới, hoặc gõ số vào ô "Chuyển tới vị trí". Có nút Xáo lại, Đổi clip khác,
        Hoàn tác. Bấm đúp vào một ô để xem clip.
        Nhãn "Đã dùng": clip từng có trong video khác (rê chuột để xem tên video).
-       Nhãn "Trùng cặp": hai clip liền nhau này cũng đi liền nhau trong một video đã làm.
+       Nhãn "Trùng cặp": hai clip liền nhau này cũng đi liền nhau trong một video đã làm,
+       hoặc ở một chỗ trước đó của chính video này.
      - Nhạc: kéo để đổi thứ tự bài, Bỏ bài, Thêm bài. Ở mỗi chỗ nối hai bài có hai số:
        "cắt đuôi" (bỏ bao nhiêu giây cuối bài trước) và "hòa tiếng" (hai bài chồng lên nhau
        bao nhiêu giây, 0 = nối thẳng). Bấm "Nghe thử" để nghe đúng chỗ nối đó.
@@ -44,6 +45,18 @@ driver mới, và trình duyệt Edge hoặc Chrome (Windows có sẵn Edge).
    Tool KHÔNG dựng được và sẽ báo rõ từng chỗ: đổi tốc độ, khoảng trống giữa các clip,
    clip trên track hình thứ hai, nhạc trên nhiều track, file không có trong thư viện.
    Hiệu ứng, chữ, chỉnh màu làm trong Premiere không đi theo; màu dùng LUT chọn ở form.
+
+   VIDEO DÀI HƠN FOOTAGE (3 giờ, 12 giờ ...):
+   Footage ít hơn thời lượng video thì tool chiếu lại footage theo từng LƯỢT TRỘN: mỗi lượt
+   có đủ mọi clip, mỗi clip một lần, thứ tự mỗi lượt một khác. Nhạc cũng tự phát lại như vậy.
+   Trên màn hình Duyệt timeline có vạch "Phần đẹp", "Lượt 1", "Lượt 2" ...
+   PHẦN ĐẸP là đoạn đầu video. Tool tự chọn sẵn một bản nháp; muốn tự dựng thì:
+     a. Bấm "1. Xuất phần đẹp cho Premiere", mở file .xml đó trong Premiere (File > Import).
+     b. Chọn, cắt, xếp những đoạn đẹp nhất. Kéo thêm clip nào của footage cũng được.
+        Dài bao nhiêu tùy bạn (thường khoảng 15 phút).
+     c. File > Export > Final Cut Pro XML, rồi bấm "2. Nhập phần đẹp từ Premiere…".
+        Tool đặt phần đẹp lên đầu và tự lập lại các lượt trộn phía sau cho đủ thời lượng.
+   Nhạc đặt trong file phần đẹp không được dùng; nhạc vẫn xếp ở phần Nhạc của ứng dụng.
 
 7. Khi xong, ứng dụng báo ĐẠT hoặc báo lỗi. Bấm "Mở thư mục video" để lấy file .mp4.
    Trong thư mục đó còn có file báo cáo và file .xml để mở timeline trong Premiere hoặc

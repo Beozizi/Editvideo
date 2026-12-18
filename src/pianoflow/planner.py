@@ -6,7 +6,7 @@ from __future__ import annotations
 
 import json
 import random
-from dataclasses import asdict, dataclass, field
+from dataclasses import asdict, dataclass, field, replace
 from datetime import datetime, timezone
 from fractions import Fraction
 
@@ -524,6 +524,17 @@ def _append_rounds(req: PlanRequest, beauty: list[PlanItem], ranked: list[ClipRe
         k += 1
         if not pool:
             continue
+        if not starts:
+            # more footage than the video has room for (nothing is shown twice yet): the
+            # best clips are kept, as in a video that does not repeat its footage
+            keep: list[ClipRecord] = []
+            room = total
+            for r in pool:  # ranked, best first
+                if room >= target - _EPS:
+                    break
+                keep.append(r)
+                room += _usable(r) - (DISSOLVE_S if (beauty or keep[:-1]) else 0.0)
+            pool = keep
         pool.sort(key=lambda r: r.clip_id)
         order: list[ClipRecord] = []
         length = total
@@ -584,5 +595,13 @@ def rebuild_rounds(plan: Plan, clips: list[ClipRecord], ratings: dict[str, Ratin
                                     theme.get(r.clip_id), plan.fps)
               for r in eligible}
     ranked = sorted(eligible, key=lambda r: (-scores[r.clip_id], r.clip_id))
+    # one colour balance for the whole video: a clip of the beauty part looks the same
+    # when a round shows it again
+    means = video_means(eligible)
+    by_id = {r.clip_id: r for r in eligible}
+    for i, it in enumerate(beauty):
+        if it.clip_id in by_id:
+            b, k = normalisation(by_id[it.clip_id], *means)
+            beauty[i] = replace(it, norm_brightness=b, norm_temperature_k=k)
     return _with_rounds(plan.request, plan.fps, beauty, plan.beauty_source, eligible, ranked,
                         scores, _Sim(eligible, embeddings), past_pairs or set(), now)

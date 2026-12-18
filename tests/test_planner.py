@@ -404,3 +404,32 @@ def test_old_plan_file_loads():
     assert old.beauty_count == old.opening_count and old.beauty_source == "auto"
     assert old.rounds == [old.beauty_count]
     assert Plan.from_json(plan.to_json()).rounds == plan.rounds
+
+
+def test_rebuild_with_more_footage_than_room_keeps_the_best_clips():
+    from pianoflow.planner import rebuild_rounds
+
+    clips = [rec(f"c{i:03d}", kw=[f"k{i}"], tech=50 + i * 0.4) for i in range(100)]
+    plan = build_plan(req(duration=600), clips, {}, {}, W, NOW)
+    head = plan.items[:2]
+    out = rebuild_rounds(replace(plan, items=head, beauty_count=2, beauty_source="premiere"),
+                         clips, {}, {}, W, NOW)
+    assert abs(out.total_s - 600) < 1e-6 and out.rounds == [2]
+    rest = [it.clip_id for it in out.items[2:]]
+    others = [c for c in clips if c.clip_id not in {h.clip_id for h in head}]
+    best = sorted(others, key=lambda c: -c.tech_score)[:len(rest)]
+    assert set(rest) == {c.clip_id for c in best} and len(set(rest)) == len(rest)
+
+
+def test_rebuild_matches_the_colour_of_the_beauty_part_to_the_whole_video():
+    from pianoflow.planner import rebuild_rounds
+
+    clips = [rec(f"c{i:02d}", luma=0.30 + 0.02 * i, u=0.5, v=0.5) for i in range(12)]
+    plan = build_plan(req(duration=900), clips, {}, {}, W, NOW)
+    first = plan.items[0]
+    odd = replace(first, norm_brightness=0.123, src_in=2.0, src_out=9.0)
+    out = rebuild_rounds(replace(plan, items=[odd], beauty_count=1, beauty_source="premiere"),
+                         clips, {}, {}, W, NOW)
+    again = next(it for it in out.items[1:] if it.clip_id == first.clip_id)
+    assert out.items[0].norm_brightness == again.norm_brightness != 0.123
+    assert (out.items[0].src_in, out.items[0].src_out) == (2.0, 9.0)

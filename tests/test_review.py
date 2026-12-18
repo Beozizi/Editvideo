@@ -332,3 +332,14 @@ def test_plan_without_rounds_has_only_the_beauty_section():
     assert [s["label"] for s in review.view(p, mp, [])["sections"]] == ["Phần đẹp"]
     with pytest.raises(review.EditError):
         review.shuffle_items(p, [], seed=1)
+
+
+def test_shuffle_of_a_hand_made_timeline_never_puts_a_clip_next_to_itself():
+    from dataclasses import replace
+
+    p = looped(n=8, duration=900.0)
+    flat = replace(p, beauty_count=0, opening_count=0, rounds=[0])   # as after a whole import
+    for seed in range(20):
+        order = ids(review.shuffle_items(flat, [], seed=seed))
+        assert sorted(order) == sorted(ids(p))
+        assert all(a != b for a, b in zip(order, order[1:])), seed
