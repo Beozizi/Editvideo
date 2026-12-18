@@ -205,7 +205,7 @@ def fake_render(monkeypatch, tmp_path):
 
     monkeypatch.setattr(verify, "verify_output", verify_output)
 
-    def export(plan, mp, root, out):
+    def export(plan, mp, root, out, path_of=None):
         call("xml")
         if state["xml_exc"] is not None:
             raise state["xml_exc"]
