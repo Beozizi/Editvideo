@@ -336,7 +336,7 @@ def eligible_clips(topics: list[str], clips: list[ClipRecord], ratings: dict[str
     eligible: list[ClipRecord] = []
     for r in clips:
         rating = ratings.get(r.clip_id)
-        if (r.topic in wanted and r.clone_rel
+        if (r.topic in wanted
                 and not (rating is not None and rating.rejected)
                 and r.tech_score is not None and r.tech_score >= weights.min_tech_score
                 and _usable(r) >= MIN_CLIP_S
@@ -349,7 +349,7 @@ def eligible_clips(topics: list[str], clips: list[ClipRecord], ratings: dict[str
 def item_for(rec: ClipRecord, length: float, score: float, means) -> PlanItem:
     """Plan item showing ``length`` seconds of the clip from its trimmed head."""
     b, k = normalisation(rec, *means)
-    return PlanItem(clip_id=rec.clip_id, rel_path=rec.rel_path, clone_rel=rec.clone_rel,
+    return PlanItem(clip_id=rec.clip_id, rel_path=rec.rel_path, clone_rel=rec.clone_rel or "",
                     src_in=TRIM_HEAD_S, src_out=TRIM_HEAD_S + length, src_fps=rec.fps,
                     score=score, topic=rec.topic, norm_brightness=b, norm_temperature_k=k)
 

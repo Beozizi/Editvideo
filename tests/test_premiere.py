@@ -23,7 +23,7 @@ def recs(n=8, dur=20.0):
     return [ClipRecord(clip_id=f"id{i}", rel_path=f"Alps/clip {i}.mov", topic="Alps", size=1,
                        mtime=0.0, duration=dur, fps=FPS, width=3840, height=2160,
                        transfer=None, primaries=None, keywords=[f"k{i}"], tech_score=90.0 - i,
-                       mean_luma=0.5, mean_u=0.5, mean_v=0.5, clone_rel=f"Alps/clip {i}.mov.mp4")
+                       mean_luma=0.5, mean_u=0.5, mean_v=0.5)  # no clone: not needed any more
             for i in range(n)]
 
 

@@ -25,7 +25,7 @@
     <button class="plain" id="quit"><i data-ic="power"></i> Thoát</button>
     <div class="who">
       <span class="who-avatar">SV</span>
-      <span><b id="machine">Máy này</b><span>Máy chủ clone · bản <span id="ver"></span></span></span>
+      <span><b id="machine">Máy này</b><span>Máy chủ · bản <span id="ver"></span></span></span>
     </div>
   </aside>
 
@@ -44,22 +44,19 @@
         <div class="stats six">
           <div class="stat"><div class="label">Clip trong thư viện</div><div class="value" id="st-total">–</div>
             <div class="foot">Đã quét từ NAS</div><div class="sub">Quét lại ở mỗi lượt chạy</div></div>
-          <div class="stat"><div class="label">Đã có bản clone</div><div class="value" id="st-cloned">–</div>
-            <div class="progress thin" id="clone-bar"><i></i></div><div class="sub" id="st-cloned-sub" style="margin-top:8px">–</div></div>
-          <div class="stat"><div class="label">Chờ clone</div><div class="value" id="st-waiting">–</div>
-            <div class="foot">Sẽ làm ở các lượt tới</div><div class="sub">Clone toàn bộ mất nhiều đêm</div></div>
-          <div class="stat"><div class="label">Clone lỗi</div><div class="value" id="st-failed">–</div>
-            <div class="foot" id="st-failed-foot">Không có</div>
-            <div class="sub"><button class="btn sm" id="retry-failed" style="display:none">Thử lại các clip lỗi</button></div></div>
+          <div class="stat"><div class="label">Sẵn sàng để dựng</div><div class="value" id="st-ready">–</div>
+            <div class="progress thin" id="ready-bar"><i></i></div><div class="sub" id="st-ready-sub" style="margin-top:8px">–</div></div>
+          <div class="stat"><div class="label">Chờ chấm điểm</div><div class="value" id="st-waiting">–</div>
+            <div class="foot">Sẽ làm ở lượt chạy tới</div><div class="sub">Clip chấm điểm xong là dùng được</div></div>
           <div class="stat"><div class="label">Đã chấm điểm</div><div class="value" id="st-scored">–</div>
             <div class="foot">Điểm kỹ thuật</div><div class="sub">Dùng để chọn clip đẹp</div></div>
           <div class="stat"><div class="label">Ổ dữ liệu còn trống</div><div class="value" id="st-free">–</div>
-            <div class="foot" id="st-free-foot">Thư mục clone</div><div class="sub">Toàn bộ thư viện cần khoảng 1,2 TB</div></div>
+            <div class="foot" id="st-free-foot">Thư mục dữ liệu</div><div class="sub">Chỉ chứa danh mục clip, rất nhẹ</div></div>
         </div>
 
         <div class="card" id="job-card" style="display:none">
           <div class="card-head row-between">
-            <div><h2 id="job-title"></h2><p>Quét → tạo bản clone → chấm điểm → gửi danh sách clip.</p></div>
+            <div><h2 id="job-title"></h2><p>Quét → chấm điểm → gửi danh sách clip.</p></div>
             <span class="badge" id="job-badge"></span>
           </div>
           <div class="card-body">
@@ -77,7 +74,7 @@
 
         <div class="card">
           <div class="card-head row-between">
-            <div><h2>Thư mục cần clone</h2><p id="folder-sum">Tích các thư mục muốn máy chủ làm. Mỗi lần chạy chỉ đọc các thư mục đã tích.</p></div>
+            <div><h2>Thư mục footage cần chuẩn bị</h2><p id="folder-sum">Tích các thư mục muốn máy chủ làm. Mỗi lần chạy chỉ đọc các thư mục đã tích.</p></div>
             <div class="row-gap">
               <button class="btn sm ghost" id="folders-all">Chọn hết</button>
               <button class="btn sm ghost" id="folders-none">Bỏ chọn hết</button>
@@ -89,7 +86,7 @@
             <div class="field"><input class="input" id="folder-search" placeholder="Tìm thư mục…" autocomplete="off"></div>
             <div class="table-wrap scroll">
               <table>
-                <thead><tr><th class="check"></th><th>Thư mục</th><th class="num">Đã clone</th><th class="num">Đã biết</th><th>Tình trạng</th></tr></thead>
+                <thead><tr><th class="check"></th><th>Thư mục</th><th class="num">Đã chấm điểm</th><th class="num">Đã biết</th><th>Tình trạng</th></tr></thead>
                 <tbody id="folder-rows"></tbody>
               </table>
               <div class="empty" id="folder-empty" style="display:none">Chưa thấy thư mục nào. Kiểm tra “Thư mục footage gốc trên NAS” ở phần Cài đặt.</div>
@@ -104,7 +101,7 @@
               <label class="switch"><input type="checkbox" id="auto-night"><span></span></label>
             </div>
             <div class="card-body">
-              <p style="margin:0 0 10px">Khi bật, mỗi đêm máy chủ tự quét thư viện, tạo bản clone, chấm điểm và gửi danh sách clip cho các máy render. Việc đọc NAS được giới hạn tốc độ để không làm chậm các nhóm khác.</p>
+              <p style="margin:0 0 10px">Khi bật, mỗi đêm máy chủ tự quét thư viện, chấm điểm clip mới và gửi danh sách clip cho các máy render. Mỗi clip chỉ đọc vài khung hình nên NAS gần như không bị ảnh hưởng.</p>
               <div class="note" id="night-status"></div>
             </div>
           </div>
@@ -126,14 +123,11 @@
             <div class="field"><label for="s-library">Thư mục footage gốc trên NAS</label>
               <div class="with-btn"><input class="input" id="s-library" placeholder="Y:\4K Piano" autocomplete="off">
                 <button class="btn" id="pick-library">Chọn…</button></div>
-              <span class="hint">Nên chọn thư mục gốc chứa tất cả, ví dụ Y:\4K Piano, rồi tích từng thư mục con cần clone ở trang Tổng quan. Chỉ máy chủ đọc thư mục này.</span></div>
+              <span class="hint">Nên chọn thư mục gốc chứa tất cả, ví dụ Y:\4K Piano, rồi tích từng thư mục con cần chuẩn bị ở trang Tổng quan.</span></div>
             <div class="field"><label for="s-data">Thư mục dữ liệu của máy chủ</label>
               <div class="with-btn"><input class="input" id="s-data" placeholder="E:\PianoFlow" autocomplete="off">
                 <button class="btn" id="pick-data">Chọn…</button></div>
-              <span class="hint">Đặt trên ổ NVMe lớn (khoảng 1,2 TB cho toàn bộ thư viện) và <b>chia sẻ thư mục này qua mạng</b> cho các máy render.</span></div>
-            <div class="field"><label for="s-limit">Giới hạn tốc độ đọc NAS (MB/giây)</label>
-              <input class="input" id="s-limit" style="max-width:160px" inputmode="decimal" autocomplete="off">
-              <span class="hint">Mặc định 20. Tăng lên nếu NAS rảnh, giảm nếu các nhóm khác bị chậm.</span></div>
+              <span class="hint">Chỉ chứa danh mục clip và đánh giá của nhóm (rất nhẹ). Hãy <b>chia sẻ thư mục này qua mạng</b> cho các máy render.</span></div>
             <button class="btn primary" id="save-settings">Lưu cài đặt</button>
           </div>
         </div>
@@ -146,9 +140,8 @@
           <div class="card-body">
             <ol class="steps">
               <li><b>Quét</b> thư viện footage trên NAS để biết có những clip nào.</li>
-              <li><b>Tạo bản clone</b> nhẹ của từng clip và lưu trên ổ của máy chủ. Các máy render chỉ đọc bản clone, không đọc NAS.</li>
-              <li><b>Chấm điểm</b> kỹ thuật từng clip (độ nét, nhiễu, phơi sáng, rung).</li>
-              <li><b>Gửi danh sách clip</b> cho các máy render để các bạn chọn chủ đề và dựng video.</li>
+                            <li><b>Chấm điểm</b> kỹ thuật từng clip (độ nét, nhiễu, phơi sáng, rung).</li>
+              <li><b>Gửi danh sách clip</b> cho các máy render để các bạn chọn chủ đề và dựng video. Khi dựng, mỗi máy render tự chép file gốc của video từ NAS về ổ của mình.</li>
             </ol>
             <p class="muted" style="margin:14px 0 0">Bật “Tự động ban đêm” rồi để ứng dụng chạy. Có thể đóng cửa sổ bằng dấu X: máy chủ vẫn làm việc; mở lại ứng dụng để xem. Chỉ bấm Thoát khi muốn dừng hẳn. Máy tính phải bật qua đêm và không được ngủ (sleep).</p>
           </div>
@@ -181,22 +174,18 @@ function render(s) {
     settingsLoaded = true;
     $("#s-library").value = s.settings.library_root.replaceAll("/", "\\");
     $("#s-data").value = s.settings.data_dir.replaceAll("/", "\\");
-    $("#s-limit").value = s.settings.nas_limit;
   }
 
   const st = s.stats;
   $("#st-total").textContent = st ? num(st.total) : "–";
-  $("#st-cloned").textContent = st ? num(st.cloned) : "–";
+  $("#st-ready").textContent = st ? num(st.scored) : "–";
   $("#st-waiting").textContent = st ? num(st.waiting) : "–";
-  $("#st-failed").textContent = st ? num(st.failed) : "–";
   $("#st-scored").textContent = st ? num(st.scored) : "–";
-  const pct = st && st.total ? Math.round((st.cloned / st.total) * 100) : 0;
-  $("#clone-bar").firstElementChild.style.width = pct + "%";
-  $("#st-cloned-sub").textContent = st ? `${pct}% thư viện đã sẵn sàng` : "Chưa quét thư viện";
-  $("#st-failed-foot").textContent = st && st.failed ? "Bị bỏ qua ở các lượt sau" : "Không có";
-  $("#retry-failed").style.display = st && st.failed && !s.job.running ? "" : "none";
+  const pct = st && st.total ? Math.round((st.scored / st.total) * 100) : 0;
+  $("#ready-bar").firstElementChild.style.width = pct + "%";
+  $("#st-ready-sub").textContent = st ? `${pct}% thư viện đã sẵn sàng` : "Chưa quét thư viện";
   $("#st-free").textContent = s.free_gb === null ? "–" : num(s.free_gb) + " GB";
-  $("#st-free-foot").textContent = s.free_gb !== null && s.free_gb < 50 ? "Sắp đầy — cần dọn ổ" : "Thư mục clone";
+  $("#st-free-foot").textContent = s.free_gb !== null && s.free_gb < 50 ? "Sắp đầy — cần dọn ổ" : "Thư mục dữ liệu";
   $("#st-free-foot").className = "foot" + (s.free_gb !== null && s.free_gb < 50 ? " danger-text" : "");
 
   $("#published-note").textContent = s.published ? "Đã gửi danh sách clip: " + s.published : "";
@@ -241,12 +230,12 @@ function renderFolders(s) {
   const shown = rows.filter((r) => !q || r.name.toLowerCase().includes(q));
   $("#folder-rows").innerHTML = shown.map((r) => {
     let state = '<span class="muted">Chưa quét</span>';
-    if (r.total && r.cloned >= r.total) state = '<span class="badge ok">Xong</span>';
-    else if (r.total) state = `<span class="badge warn">Còn ${num(r.total - r.cloned)} clip</span>`;
+    if (r.total && r.scored >= r.total) state = '<span class="badge ok">Xong</span>';
+    else if (r.total) state = `<span class="badge warn">Còn ${num(r.total - r.scored)} clip</span>`;
     return `<tr class="pick" data-folder="${esc(r.name)}">
       <td class="check"><input type="checkbox" ${r.selected ? "checked" : ""} ${s.job.running ? "disabled" : ""} tabindex="-1"></td>
       <td>${esc(r.name)}${r.loose ? ' <span class="muted">(các clip nằm ngay trong thư mục này)</span>' : ""}</td>
-      <td class="num">${r.total ? num(r.cloned) : "–"}</td><td class="num">${r.total ? num(r.total) : "–"}</td>
+      <td class="num">${r.total ? num(r.scored) : "–"}</td><td class="num">${r.total ? num(r.total) : "–"}</td>
       <td>${state}</td></tr>`;
   }).join("");
   $("#folder-empty").style.display = rows.length || s.folders_error ? "none" : "";
@@ -260,22 +249,14 @@ async function setFolders(names) {
   await act(() => api("folders", { names }));
 }
 
-async function runNow(retryFailed) {
-  const s = lastState;
-  if (!s) return;
-  if (!s.night.now_in_window) {
-    const ok = await askConfirm("Chạy ngay trong giờ làm việc?",
-      `Bây giờ ngoài khung giờ đêm (${s.night.start}h–${s.night.end}h). Chạy ngay sẽ đọc NAS trong giờ làm việc, ` +
-      `ở mức tối đa ${s.settings.nas_limit} MB/giây. Bạn có thể bấm Dừng bất cứ lúc nào.`, "Chạy ngay");
-    if (!ok) return;
-  }
-  if (await act(() => api("start", { retry_failed: !!retryFailed }))) showView("home");
+async function runNow() {
+  if (!lastState) return;
+  if (await act(() => api("start", {}))) showView("home");
 }
 
 function wire() {
   wireCommon();
-  $("#run-now").onclick = () => runNow(false);
-  $("#retry-failed").onclick = () => runNow(true);
+  $("#run-now").onclick = () => runNow();
   $("#auto-night").onchange = (e) => act(() => api("auto", { enabled: e.target.checked }));
   $("#open-data").onclick = () => act(() => api("open"));
   $("#folder-search").oninput = () => { if (lastState) renderFolders(lastState); };

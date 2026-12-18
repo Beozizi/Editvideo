@@ -132,20 +132,11 @@ def tech_score(m: TechMetrics) -> float:
 
 
 def score_catalog(ff: FFmpeg, catalog: Catalog, root: Path,
-                  log: Callable[[str], None], clone_root: Path | None = None,
-                  from_source: bool = False) -> int:
-    """Score clips that have no tech score yet, reading their clone.
-
-    Clips without a clone are skipped (they are not plannable anyway) unless from_source,
-    which reads the original from the NAS library instead."""
+                  log: Callable[[str], None]) -> int:
+    """Score clips that have no tech score yet, reading a few frames of the original."""
     done = 0
     for rec in catalog.needs_score():
-        if rec.clone_rel and clone_root is not None:
-            path = Path(clone_root) / rec.clone_rel
-        elif from_source:
-            path = Path(root) / rec.rel_path
-        else:
-            continue
+        path = Path(root) / rec.rel_path
         try:
             m = measure(sample_frames(ff, path, rec.duration))
         except Exception as e:  # keep going; tech_score stays None so it is retried later

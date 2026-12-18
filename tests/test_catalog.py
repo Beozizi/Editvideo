@@ -45,10 +45,10 @@ def test_catalog_roundtrip(tmp_path):
     cat.upsert(rec)
     assert cat.get("abc") == rec
     assert cat.by_topics(["A"]) == [rec] and cat.by_topics([]) == []
-    assert cat.needs_clone() == [rec] and cat.needs_score() == [rec]
+    assert cat.needs_score() == [rec]
     rec.clone_rel = "c/abc.mov"; rec.tech_score = 0.5
     cat.upsert(rec)
-    assert cat.needs_clone() == [] and cat.needs_score() == []
+    assert cat.needs_score() == []
     assert len(cat.all()) == 1
 
 
@@ -97,15 +97,14 @@ def test_scan_single_topic_folder_and_changed_library(ff, make_clip, tmp_path):
     root.mkdir()
     shutil.copy(make_clip("src", 1), root / "castle.mp4")
     stats = scan_library(ff, root, cat, [].append)
-    assert (stats.added, stats.removed) == (1, 1)
-    assert {r.clip_id for r in cat.all()} == {"old-cloned", clip_id_for("castle.mp4")}
+    assert (stats.added, stats.removed) == (1, 2)  # a clone no longer keeps a deleted clip
+    assert {r.clip_id for r in cat.all()} == {clip_id_for("castle.mp4")}
     assert cat.get(clip_id_for("castle.mp4")).topic == "germany autumn"
-    assert [r.rel_path for r in cat.needs_clone()] == ["castle.mp4"]
 
     # an unreachable / empty listing must not wipe the catalog
     (root / "castle.mp4").rename(tmp_path / "moved.mp4")
     stats = scan_library(ff, root, cat, [].append)
-    assert stats.removed == 0 and len(cat.all()) == 2
+    assert stats.removed == 0 and len(cat.all()) == 1
 
 
 def test_scan_only_chosen_folders_and_drop_folders_that_left_the_library(ff, make_clip, tmp_path):
@@ -127,14 +126,10 @@ def test_scan_only_chosen_folders_and_drop_folders_that_left_the_library(ff, mak
     assert cat.topic_counts() == {"Iceland": (2, 0), "Germany": (1, 0)}       # Iceland untouched
 
     # The same files scanned again with the Iceland folder itself as the library: the rows
-    # of the earlier path are duplicates and go, also when they already have a clone; the
-    # Germany clip (not part of this folder, cloned) stays usable.
-    from dataclasses import replace
-    for r in cat.all():
-        cat.upsert(replace(r, clone_rel=r.rel_path + ".mp4"))
+    # of the earlier path go, and so does the Germany clip: its path was relative to the old
+    # library folder and a video is rendered from the original, so it is not usable now.
     st = scan_library(ff, top / "Iceland", cat, logs.append)
-    assert st.added == 2 and st.orphaned == 2
+    assert st.added == 2 and st.removed == 3
     assert sorted((r.rel_path, r.topic) for r in cat.all()) == [
-        ("Germany/c.mp4", "Germany"), ("Hallgrimskirkja/b.mp4", "Hallgrimskirkja"),
-        ("a.mp4", "Iceland")]
+        ("Hallgrimskirkja/b.mp4", "Hallgrimskirkja"), ("a.mp4", "Iceland")]
     cat.close()

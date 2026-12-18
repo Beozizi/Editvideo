@@ -102,7 +102,7 @@ def test_rejected_and_low_tech_excluded():
     ratings = {"rej": Rating("rej", None, True, NOW, "PC-A")}
     plan = build_plan(req(), clips, ratings, {}, W, NOW)
     ids = {it.clip_id for it in plan.items}
-    assert ids == {f"c{i:03d}" for i in range(20)}
+    assert ids == {f"c{i:03d}" for i in range(20)} | {"noclone"}  # no clone needed any more
 
 
 def test_recency_penalty():

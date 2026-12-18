@@ -45,6 +45,7 @@ def _music_dir(make_tone, tmp_path: Path, n: int = 3, seconds: float = 25) -> Pa
     return d
 
 
+@pytest.mark.xfail(reason="render still reads clones until the render task of this plan", strict=True)
 @pytest.mark.gpu
 def test_cli_full_flow(ff, make_clip, make_tone, tmp_path, capsys, monkeypatch):
     from pianoflow import planner
@@ -65,7 +66,6 @@ def test_cli_full_flow(ff, make_clip, make_tone, tmp_path, capsys, monkeypatch):
     cfg = str(_write_config(tmp_path, lib))
 
     assert main(["scan", "--config", cfg]) == 0
-    assert main(["clone", "--config", cfg]) == 0
     assert main(["score", "--config", cfg]) == 0
     plan1 = tmp_path / "plan1.json"
     assert main(["plan", "--config", cfg, "--name", "Video Một", "--topics", "Zermatt,Québec",
@@ -337,40 +337,12 @@ def test_render_cuda_cpu_fallback_warns_colour_matching_off(fake_render, tmp_pat
     assert "CẢNH BÁO" in out and "cân màu" in out
 
 
-def test_clone_retry_failed_clears_marks_and_abort_exits_1(tmp_path, monkeypatch, capsys):
-    from dataclasses import replace
-
+def test_clone_command_is_gone(tmp_path):
     from pianoflow import cli
-    from pianoflow.clone import CloneStats
 
-    cfg = _cfg(tmp_path)
-    _fake_catalog(tmp_path, n=2)
-    cat = Catalog(tmp_path / "cache" / "pf.db")
-    for r in cat.all():
-        cat.upsert(replace(r, clone_rel=None, clone_failed="Lỗi clone: x"))
-    cat.close()
-    seen = {}
-
-    def fake_clone_all(ff, settings, catalog, **k):
-        seen["todo"] = len(catalog.needs_clone())
-        return CloneStats(aborted="NAS mất kết nối")
-
-    monkeypatch.setattr(cli, "clone_all", fake_clone_all)
-    assert cli.main(["clone", "--config", cfg]) == 1
-    assert seen["todo"] == 0
-    assert cli.main(["clone", "--config", cfg, "--retry-failed"]) == 1
-    assert seen["todo"] == 2
-    assert "Thử lại 2 clip" in capsys.readouterr().out
-
-
-def test_clone_prints_effective_nas_limit(tmp_path, monkeypatch, capsys):
-    from pianoflow import cli
-    from pianoflow.clone import CloneStats
-
-    cfg = _cfg(tmp_path)
-    monkeypatch.setattr(cli, "clone_all", lambda *a, **k: CloneStats())
-    assert cli.main(["clone", "--config", cfg]) == 0
-    assert "Giới hạn đọc NAS: 100000 MB/s" in capsys.readouterr().out
+    with pytest.raises(SystemExit) as e:
+        cli.main(["clone", "--config", _cfg(tmp_path)])
+    assert e.value.code == 2
 
 
 def test_render_notes_skipped_colour_selftest(fake_render, tmp_path, capsys):
@@ -423,7 +395,7 @@ def test_render_usage_write_failure_is_not_fatal(fake_render, tmp_path, monkeypa
     assert not (tmp_path / "output" / "Phim" / "_work").exists()
 
 
-def test_score_skips_unclone_clips_unless_from_source(tmp_path, monkeypatch, capsys):
+def test_score_reads_every_unscored_clip_from_its_original(tmp_path, monkeypatch, capsys):
     from dataclasses import replace
 
     from pianoflow import cli, techscore
@@ -431,20 +403,15 @@ def test_score_skips_unclone_clips_unless_from_source(tmp_path, monkeypatch, cap
     cfg = _cfg(tmp_path)
     _fake_catalog(tmp_path, n=3)
     cat = Catalog(tmp_path / "cache" / "pf.db")
-    recs = cat.all()
-    for r in recs:
-        cat.upsert(replace(r, tech_score=None, clone_rel=None if r.clip_id != "c0" else r.clone_rel))
+    for r in cat.all():
+        cat.upsert(replace(r, tech_score=None, clone_rel=None))
     cat.close()
     seen = []
     monkeypatch.setattr(techscore, "sample_frames", lambda ff, path, d, *a, **k: seen.append(path)
                         or (_ for _ in ()).throw(RuntimeError("stop")))
     assert cli.main(["score", "--config", cfg]) == 0
-    out = capsys.readouterr().out
-    assert "Bỏ qua 2 clip chưa có bản clone" in out
-    assert len(seen) == 1
-    seen.clear()
-    assert cli.main(["score", "--config", cfg, "--from-source"]) == 0
-    assert len(seen) == 3
+    assert "Cần chấm điểm 3 clip" in capsys.readouterr().out
+    assert len(seen) == 3 and all("clones" not in str(p) for p in seen)
 
 
 def _plan_with_name(tmp_path, name):

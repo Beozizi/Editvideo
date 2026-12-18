@@ -495,8 +495,7 @@ def test_server_app_lists_folders_and_runs_only_the_ticked_ones(server_app, tmp_
             break
         threading.Event().wait(0.05)
     assert calls[0] == ["scan", "--only", "Iceland", "--only", "Waterfalls"]
-    assert calls[1] == ["clone", "--only", "Iceland", "--only", "Waterfalls"]
-    assert [c[0] for c in calls[2:]] == ["score", "publish"]
+    assert [c[0] for c in calls[1:]] == ["score", "publish"]
 
 
 def _looped_setup(app, tmp_path, duration=600.0):

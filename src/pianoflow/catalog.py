@@ -109,7 +109,7 @@ class ScanStats:
     updated: int = 0
     unchanged: int = 0
     skipped: int = 0
-    removed: int = 0     # catalog rows dropped: no longer in the library and never cloned
+    removed: int = 0     # catalog rows dropped: no longer in the library
     orphaned: int = 0    # rows dropped: the same file scanned earlier under another path
 
 
@@ -189,26 +189,15 @@ class Catalog:
             rows = self._db.execute("SELECT DISTINCT topic FROM clips").fetchall()
         return sorted(r[0] for r in rows)
 
-    def needs_clone(self) -> list[ClipRecord]:
-        return self._query("WHERE clone_rel IS NULL AND clone_failed IS NULL")
-
-    def clear_clone_failed(self) -> int:
-        """Forget every clone failure so the next clone run retries those clips."""
-        with self._lock:
-            cur = self._db.execute(
-                "UPDATE clips SET clone_failed = NULL WHERE clone_failed IS NOT NULL")
-            self._db.commit()
-            return cur.rowcount
-
     def needs_score(self) -> list[ClipRecord]:
         return self._query("WHERE tech_score IS NULL")
 
     def remove_missing(self, seen: set[str], topics: set[str] | None = None) -> int:
-        """Drop rows not in ``seen`` that have no clone (deleted files); rows with a clone
-        stay usable for rendering. topics: only rows of these topics are considered."""
+        """Drop rows not in ``seen`` (files deleted from the library): a video is rendered
+        from the original, so such a clip is not usable any more. topics: only rows of
+        these topics are considered."""
         with self._lock:
-            rows = self._db.execute(
-                "SELECT clip_id, topic FROM clips WHERE clone_rel IS NULL").fetchall()
+            rows = self._db.execute("SELECT clip_id, topic FROM clips").fetchall()
             gone = [(r[0],) for r in rows
                     if r[0] not in seen and (topics is None or r[1] in topics)]
             self._db.executemany("DELETE FROM clips WHERE clip_id = ?", gone)
@@ -228,10 +217,10 @@ class Catalog:
         return len(gone)
 
     def topic_counts(self) -> dict[str, tuple[int, int]]:
-        """topic -> (clips known, clips with a clone)."""
+        """topic -> (clips known, clips scored)."""
         with self._lock:
             rows = self._db.execute(
-                "SELECT topic, COUNT(*), SUM(clone_rel IS NOT NULL) FROM clips GROUP BY topic")
+                "SELECT topic, COUNT(*), SUM(tech_score IS NOT NULL) FROM clips GROUP BY topic")
             return {r[0]: (int(r[1]), int(r[2] or 0)) for r in rows}
 
     def close(self) -> None:

@@ -247,10 +247,10 @@ def _find_record(use: Use, library_root: Path, by_rel: dict[str, ClipRecord],
         rec = by_rel.get(path[len(root) + 1:])
         if rec is not None:
             return rec
-    rec = by_rel.get(path)  # clip of a second clone store: its path is kept in full
+    rec = by_rel.get(path)  # clip of a second store: its path is kept in full
     if rec is not None:
         return rec
-    # relinked media, a clone or a proxy: the file name still names the clip
+    # relinked media or a proxy: the file name still names the clip
     name = PureWindowsPath(use.path or use.name).name.lower()
     for cand in (name, name[:-4] if name.endswith(".mp4") else None):
         hits = by_name.get(cand or "", [])
@@ -283,10 +283,7 @@ def build_plan(tl: Timeline, clips: list[ClipRecord], library_root: Path,
         rec = _find_record(u, library_root, by_rel, by_name)
         if rec is None:
             problems.append(f"{where}: không có trong danh sách clip của tool (file lạ, hoặc "
-                            "máy chủ chưa clone clip này).")
-            continue
-        if not rec.clone_rel:
-            problems.append(f"{where}: clip chưa có bản clone trên máy chủ.")
+                            "máy chủ chưa quét clip này).")
             continue
         body_in = (u.src_in + (u.cut_in - u.start)) / float(fps)
         body_out = (u.src_in + (u.cut_out - u.start)) / float(fps)

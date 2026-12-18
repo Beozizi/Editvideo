@@ -123,7 +123,7 @@ def _file_key(row: dict) -> tuple[str, int]:
 def _merged_rows(stores: list[tuple[str, Path]], shared_name: str) -> list[dict]:
     """Rows of all stores as one catalog. Clips of a sub-store get absolute clone and
     source paths (joining them to the configured roots leaves them unchanged). The same
-    file in two stores is kept once, the cloned copy first."""
+    file in two stores is kept once, a scored copy first."""
     rows: list[dict] = []
     at: dict[tuple[str, int], int] = {}
     ids: set[str] = set()
@@ -138,7 +138,8 @@ def _merged_rows(stores: list[tuple[str, Path]], shared_name: str) -> list[dict]
         for r in recs:
             key = _file_key(r)
             old = at.get(key)
-            if old is not None and (rows[old]["clone_rel"] or not r["clone_rel"]):
+            if old is not None and (rows[old]["tech_score"] is not None
+                                    or r["tech_score"] is None):
                 continue
             if name:
                 rel = r["rel_path"]
@@ -212,20 +213,18 @@ def sync_catalog(shared_dir: Path, cache_db: Path) -> bool:
 @dataclass(frozen=True)
 class TopicStat:
     topic: str
-    clips: int          # clips that have a clone (usable for a video)
+    clips: int          # scored clips (usable for a video)
     seconds: float      # total source duration of those clips
 
 
 @dataclass(frozen=True)
 class CatalogStats:
     total: int
-    cloned: int
-    clone_failed: int
     scored: int
 
     @property
-    def waiting_clone(self) -> int:
-        return self.total - self.cloned - self.clone_failed
+    def waiting(self) -> int:
+        return self.total - self.scored
 
 
 def _read_only(db: Path) -> sqlite3.Connection:
@@ -233,7 +232,7 @@ def _read_only(db: Path) -> sqlite3.Connection:
 
 
 def topic_stats(db: Path) -> list[TopicStat]:
-    """Per-topic count and duration of cloned clips; [] when the catalog is missing."""
+    """Per-topic count and duration of scored clips; [] when the catalog is missing."""
     if not Path(db).is_file():
         return []
     try:
@@ -241,7 +240,7 @@ def topic_stats(db: Path) -> list[TopicStat]:
         try:
             rows = con.execute(
                 "SELECT topic, COUNT(*), COALESCE(SUM(duration), 0) FROM clips "
-                "WHERE clone_rel IS NOT NULL GROUP BY topic ORDER BY topic").fetchall()
+                "WHERE tech_score IS NOT NULL GROUP BY topic ORDER BY topic").fetchall()
         finally:
             con.close()
     except sqlite3.Error:
@@ -257,8 +256,7 @@ def catalog_stats(db: Path) -> CatalogStats | None:
         con = _read_only(db)
         try:
             row = con.execute(
-                "SELECT COUNT(*), COUNT(clone_rel), COUNT(clone_failed), COUNT(tech_score) "
-                "FROM clips").fetchone()
+                "SELECT COUNT(*), COUNT(tech_score) FROM clips").fetchone()
         finally:
             con.close()
     except sqlite3.Error:

@@ -1,4 +1,4 @@
-"""Vietnamese command line: scan, clone, score, plan, render.
+"""Vietnamese command line: scan, score, plan, render.
 
 Exit codes: 0 ok, 1 error / verification failed, 2 shortfall (plan too short or not
 enough music), 130 cancelled with Ctrl+C (finished segments are kept for resume).
@@ -22,7 +22,6 @@ from . import music, render, review, verify, xmlexport
 from .catalog import Catalog, scan_library
 from .catalogsync import (CatalogSyncError, publish_catalog, source_root, sync_catalog,
                           write_library_root)
-from .clone import clone_all
 from .config import Settings, load_settings
 from .ffmpeg import Cancelled, FFmpeg, FFmpegError
 from .names import validate_video_name
@@ -91,7 +90,7 @@ def _load(args) -> tuple[Settings, FFmpeg]:
     return settings, ff
 
 
-# ------------------------------------------------------------------ scan / clone / score
+# ------------------------------------------------------------------ scan / score
 
 def cmd_scan(args) -> int:
     settings, ff = _load(args)
@@ -107,58 +106,23 @@ def cmd_scan(args) -> int:
         say(f"Xong quét: {st.added} clip mới, {st.updated} cập nhật, "
             f"{st.unchanged} không đổi, {st.skipped} bỏ qua.")
         if st.removed:
-            say(f"Đã bỏ {st.removed} clip không còn trong thư viện (chưa có bản clone).")
+            say(f"Đã bỏ {st.removed} clip không còn trong thư viện.")
         if st.orphaned:
             say(f"Đã bỏ {st.orphaned} dòng trùng: cùng file đó từng được quét theo một đường dẫn "
-                "khác (do đổi thư mục footage). Bản clone cũ của chúng còn trên đĩa, có thể xóa tay.")
+                "khác (do đổi thư mục footage).")
         say(f"Tổng trong danh mục: {len(cat.all())} clip, chủ đề: {', '.join(cat.topics())}")
     finally:
         cat.close()
     return EXIT_OK
 
 
-def cmd_clone(args) -> int:
-    settings, ff = _load(args)
-    cat = Catalog(settings.cache_db)
-    cancel = threading.Event()
-    try:
-        if args.retry_failed:
-            n = cat.clear_clone_failed()
-            say(f"Thử lại {n} clip từng clone lỗi.")
-        only = set(args.only) if args.only else None
-        todo = sum(1 for r in cat.needs_clone() if only is None or r.topic in only)
-        say(f"Giới hạn đọc NAS: {settings.nas_read_limit_mbps:g} MB/s")
-        say(f"Cần clone {todo} clip" + (f" (giới hạn {args.limit})" if args.limit else "") + ".")
-        try:
-            st = clone_all(ff, settings, cat, night_only=args.night_only, limit=args.limit,
-                           log=say, cancel=cancel, topics=only)
-        except KeyboardInterrupt:
-            cancel.set()
-            say("Đã dừng clone theo yêu cầu (Ctrl+C). Chạy lại lệnh clone để làm tiếp.")
-            return EXIT_CANCEL
-        say(f"Xong clone: {st.added} thành công, {st.failed} lỗi"
-            + (f", {st.skipped_outside_window} để lại vì ngoài khung giờ đêm"
-               if st.skipped_outside_window else "") + ".")
-        if st.failed:
-            say("Các clip lỗi sẽ được bỏ qua ở lần chạy sau; dùng --retry-failed để thử lại.")
-    finally:
-        cat.close()
-    return EXIT_ERR if st.aborted else EXIT_OK
-
-
 def cmd_score(args) -> int:
     settings, ff = _load(args)
     cat = Catalog(settings.cache_db)
     try:
-        pending = cat.needs_score()
-        no_clone = 0 if args.from_source else sum(1 for r in pending if not r.clone_rel)
-        todo = len(pending) - no_clone
-        if no_clone:
-            say(f"Bỏ qua {no_clone} clip chưa có bản clone (chạy clone trước, hoặc thêm "
-                "--from-source để chấm trực tiếp trên file gốc ở NAS).")
+        todo = len(cat.needs_score())
         say(f"Cần chấm điểm {todo} clip ...")
-        n = score_catalog(ff, cat, settings.library_root, say, clone_root=settings.clone_root,
-                          from_source=args.from_source)
+        n = score_catalog(ff, cat, settings.library_root, say)
         say(f"Xong chấm điểm: {n}/{todo} clip.")
     finally:
         cat.close()
@@ -502,18 +466,7 @@ def build_parser() -> argparse.ArgumentParser:
                    help="chỉ quét thư mục này (lặp lại được); mặc định: tất cả")
     s.set_defaults(func=cmd_scan)
 
-    s = sub.add_parser("clone", parents=[common], help="tạo bản clone HEVC nhẹ cho clip mới")
-    s.add_argument("--only", action="append", metavar="THƯ_MỤC",
-                   help="chỉ clone clip của thư mục này (lặp lại được); mặc định: tất cả")
-    s.add_argument("--night-only", action="store_true", help="chỉ chạy trong khung giờ đêm")
-    s.add_argument("--limit", type=int, default=None, help="tối đa N clip lần này")
-    s.add_argument("--retry-failed", action="store_true",
-                   help="xóa đánh dấu lỗi của mọi clip rồi thử clone lại chúng")
-    s.set_defaults(func=cmd_clone)
-
     s = sub.add_parser("score", parents=[common], help="chấm điểm kỹ thuật các clip")
-    s.add_argument("--from-source", action="store_true",
-                   help="chấm cả clip chưa có clone bằng cách đọc file gốc trên NAS (chậm)")
     s.set_defaults(func=cmd_score)
 
     s = sub.add_parser("publish", parents=[common],

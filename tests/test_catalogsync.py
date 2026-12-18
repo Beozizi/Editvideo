@@ -26,7 +26,7 @@ def _server_catalog(tmp_path):
     cat.upsert(_rec(2, "Alps"))
     cat.upsert(_rec(3, "Alps", clone=False, score=None))
     cat.upsert(_rec(1, "Bali", clone=False, failed=True, score=None))
-    cat.upsert(_rec(2, "Bali"))
+    cat.upsert(_rec(2, "Bali", clone=False))   # scored, never cloned: usable
     return db, cat
 
 
@@ -86,7 +86,7 @@ def test_stats(tmp_path):
     db, cat = _server_catalog(tmp_path)
     cat.close()
     st = catalog_stats(db)
-    assert (st.total, st.cloned, st.clone_failed, st.scored, st.waiting_clone) == (5, 3, 1, 3, 1)
+    assert (st.total, st.scored, st.waiting) == (5, 3, 2)
     by = {t.topic: t for t in topic_stats(db)}
     assert by["Alps"].clips == 2 and by["Alps"].seconds == pytest.approx(23.0)
     assert by["Bali"].clips == 1
