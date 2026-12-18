@@ -85,7 +85,8 @@ def test_path_from_url():
 def test_round_trip_gives_the_same_plan(tmp_path):
     plan, mp = make()
     tl, got, got_mp, notes = imported(tmp_path, plan, mp)
-    assert tl.fps == FPS and notes == []
+    # 8 clips for 150 s: the footage repeats, which is told, not refused
+    assert tl.fps == FPS and all("nhiều lần" in n for n in notes)
     assert [it.clip_id for it in got.items] == [it.clip_id for it in plan.items]
     for a, b in zip(plan.items, got.items):
         assert abs(a.src_in - b.src_in) <= 0.05 and abs(a.src_out - b.src_out) <= 0.05
@@ -216,7 +217,10 @@ def test_too_short_clip_and_repeated_footage(tmp_path):
         clips[1].find("file/name").text = name
         clips[1].find("file/pathurl").text = url
 
-    assert "hai lần" in _problems(tmp_path, twice)
+    # the same picture twice is no longer a fault: long videos repeat their footage
+    plan, mp = make(8, duration=100.0)
+    _tl, got, _mp, notes = imported(tmp_path, plan, mp, twice)
+    assert len(got.items) == len(plan.items) and any("nhiều lần" in n for n in notes)
 
 
 def test_butt_join_in_music_and_new_file_is_measured(tmp_path):

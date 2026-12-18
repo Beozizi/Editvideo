@@ -24,6 +24,7 @@ MIN_CLIP_S = 4.0
 
 # Timeline
 OPENING_S = 900
+BEAUTY_MAX_FOOTAGE_FRACTION = 0.25  # of the footage, when the footage has to repeat
 DEFAULT_DURATION_S = 10800
 SEGMENT_TARGET_S = 600
 

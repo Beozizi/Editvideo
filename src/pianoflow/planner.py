@@ -5,6 +5,7 @@ Pure module: no ffmpeg, no file IO. Same inputs always give the same plan.
 from __future__ import annotations
 
 import json
+import random
 from dataclasses import asdict, dataclass, field
 from datetime import datetime, timezone
 from fractions import Fraction
@@ -15,6 +16,7 @@ from .catalog import ClipRecord
 from .config import Weights
 from .shared import Rating
 from .spec import (
+    BEAUTY_MAX_FOOTAGE_FRACTION,
     DEFAULT_DURATION_S,
     DISSOLVE_S,
     MIN_CLIP_S,
@@ -34,6 +36,9 @@ _EPS = 1e-9
 # Ruling R20: only true 4K (or larger) sources are eligible; never upscale.
 MIN_SRC_WIDTH = OUT_WIDTH
 MIN_SRC_HEIGHT = OUT_HEIGHT
+BEAUTY_AUTO = "auto"          # the planner picked the beauty part
+BEAUTY_PREMIERE = "premiere"  # the editor made it in Premiere
+ROUND_TRIES = 24              # shuffles tried per round; the one repeating least is kept
 
 
 def is_4k(rec: ClipRecord) -> bool:
@@ -82,6 +87,11 @@ class Plan:
     shortfall_s: float = 0.0
     opening_count: int = 0
     created: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+    # The first beauty_count items are the "beauty part" (picked by the planner, or made in
+    # Premiere); every entry of rounds is the index at which a pass over the footage starts.
+    beauty_count: int = 0
+    beauty_source: str = BEAUTY_AUTO
+    rounds: list[int] = field(default_factory=list)
 
     def to_json(self) -> str:
         items = []
@@ -97,6 +107,9 @@ class Plan:
             "shortfall_s": self.shortfall_s,
             "opening_count": self.opening_count,
             "created": self.created.isoformat(),
+            "beauty_count": self.beauty_count,
+            "beauty_source": self.beauty_source,
+            "rounds": list(self.rounds),
         }
         return json.dumps(doc, ensure_ascii=False, indent=2)
 
@@ -104,7 +117,12 @@ class Plan:
     def from_json(s: str) -> Plan:
         d = json.loads(s)
         items = [PlanItem(**{**it, "src_fps": Fraction(it["src_fps"])}) for it in d["items"]]
+        # plans written before the rounds existed: the opening, then one pass
+        beauty = int(d.get("beauty_count", d["opening_count"]))
         return Plan(
+            beauty_count=beauty,
+            beauty_source=d.get("beauty_source", BEAUTY_AUTO),
+            rounds=[int(i) for i in d.get("rounds", [beauty] if len(items) > beauty else [])],
             request=PlanRequest(**d["request"]),
             fps=Fraction(d["fps"]),
             items=items,
@@ -374,8 +392,14 @@ def build_plan(req: PlanRequest, clips: list[ClipRecord], ratings: dict[str, Rat
         return _usable(r) - DISSOLVE_S
 
     target = float(req.duration_s)
+    # Footage shorter than the video: it is shown again and again, in rounds. The beauty
+    # part then is a small share of it, so that the first round still has clips of its own.
+    footage = _length_of([_usable(r) for r in eligible])
+    looping = footage < target - _EPS
     # timeline length = sum(usable) - DISSOLVE*(n-1) = sum(usable - DISSOLVE) + DISSOLVE
     opening_goal = min(float(OPENING_S), target)
+    if looping:
+        opening_goal = min(opening_goal, BEAUTY_MAX_FOOTAGE_FRACTION * footage)
 
     # Opening: best scores, skipping a candidate similar to the previous pick.
     remaining = list(ranked)
@@ -394,6 +418,12 @@ def build_plan(req: PlanRequest, clips: list[ClipRecord], ratings: dict[str, Rat
         pick = remaining.pop(idx)
         opening.append(pick)
         length += net(pick)
+
+    if looping:
+        means = video_means(eligible)
+        beauty = [item_for(r, _usable(r), scores[r.clip_id], means) for r in opening]
+        return _with_rounds(req, fps, beauty, BEAUTY_AUTO, eligible, ranked, scores, sim,
+                            past, now)
 
     # Rest: next ranked clips until the timeline is long enough.
     rest: list[ClipRecord] = []
@@ -427,5 +457,132 @@ def build_plan(req: PlanRequest, clips: list[ClipRecord], ratings: dict[str, Rat
     shortfall = max(0.0, target - total)
     if shortfall <= _EPS:
         shortfall = 0.0
+    count = _count_starting_before(items, OPENING_S)
     return Plan(request=req, fps=fps, items=items, total_s=total, shortfall_s=shortfall,
-                opening_count=_count_starting_before(items, OPENING_S), created=now)
+                opening_count=count, created=now, beauty_count=count,
+                rounds=[count] if len(items) > count else [])
+
+
+# ---------------------------------------------------------------- rounds
+
+
+def round_of(plan: Plan, index: int) -> int:
+    """-1 for an item of the beauty part, else the number (from 0) of its round."""
+    return sum(1 for start in plan.rounds if start <= index) - 1
+
+
+def _order_round(pool: list[ClipRecord], prev: str | None, seen: set[tuple[str, str]],
+                 past: set[tuple[str, str]], sim: _Sim, seed: str) -> list[ClipRecord]:
+    """One pass over ``pool`` in a shuffled order. Of ROUND_TRIES shuffles the one is kept
+    that least often shows a clip twice in a row, repeats a neighbour pair of this video
+    (``seen``), repeats one of an earlier video (``past``) or puts look-alikes side by side."""
+    best: tuple[tuple[int, int, int, int], list[ClipRecord]] | None = None
+    for attempt in range(ROUND_TRIES):
+        rng = random.Random(f"{seed}/{attempt}")
+        left = list(pool)
+        order: list[ClipRecord] = []
+        cost = [0, 0, 0, 0]
+        cur = prev
+        while left:
+            def key(i: int) -> tuple:
+                c = left[i].clip_id
+                if cur is None:
+                    return (False, False, False, False)
+                return (c == cur, (cur, c) in seen, (cur, c) in past,
+                        cur in sim.kw and sim.similar(cur, c))
+            keys = [(*key(i), rng.random(), i) for i in range(len(left))]
+            k = min(keys)
+            for n in range(4):
+                cost[n] += bool(k[n])
+            nxt = left.pop(k[-1])
+            order.append(nxt)
+            cur = nxt.clip_id
+        if best is None or tuple(cost) < best[0]:
+            best = (tuple(cost), order)
+        if not any(cost):
+            break
+    return best[1] if best else []
+
+
+def _append_rounds(req: PlanRequest, beauty: list[PlanItem], ranked: list[ClipRecord],
+                   scores: dict[str, float], sim: _Sim, past: set[tuple[str, str]],
+                   means) -> tuple[list[PlanItem], list[int]]:
+    """Items after the beauty part: passes over the footage until the video is long enough.
+    The first pass leaves out the clips of the beauty part; the last one stops where the
+    video is long enough and is trimmed to land on the duration."""
+    target = float(req.duration_s)
+    ids = [it.clip_id for it in beauty]
+    seen = set(zip(ids, ids[1:]))
+    in_beauty = set(ids)
+    cur = ids[-1] if ids else None
+    total = timeline_length(beauty)
+    chosen: list[ClipRecord] = []
+    starts: list[int] = []
+    k = 0
+    while ranked and total < target - _EPS:
+        pool = [r for r in ranked if not (k == 0 and r.clip_id in in_beauty)]
+        k += 1
+        if not pool:
+            continue
+        pool.sort(key=lambda r: r.clip_id)
+        order: list[ClipRecord] = []
+        length = total
+        # the whole pass is ordered, then cut where the video is long enough: the last
+        # pass is the start of a full one, which leaves the order free to avoid repeats
+        for r in _order_round(pool, cur, seen, past, sim, f"{req.name}/{k - 1}"):
+            if length >= target - _EPS:
+                break
+            order.append(r)
+            length += _usable(r) - (DISSOLVE_S if (beauty or chosen or order[:-1]) else 0.0)
+        starts.append(len(beauty) + len(chosen))
+        for r in order:
+            if cur is not None:
+                seen.add((cur, r.clip_id))
+            cur = r.clip_id
+        chosen += order
+        total = length
+    lengths = [_usable(r) for r in chosen]
+    room = target - timeline_length(beauty) + (DISSOLVE_S if beauty else 0.0)
+    while lengths:
+        fitted = _trim(lengths, room)
+        if fitted is not None:
+            lengths = fitted
+            break
+        lengths.pop()  # clips already at their shortest: drop the last one instead
+        chosen.pop()
+    starts = [s for s in starts if s < len(beauty) + len(chosen)]
+    items = [item_for(r, ln, scores[r.clip_id], means) for r, ln in zip(chosen, lengths)]
+    return items, starts
+
+
+def _with_rounds(req: PlanRequest, fps: Fraction, beauty: list[PlanItem], source: str,
+                 eligible: list[ClipRecord], ranked: list[ClipRecord],
+                 scores: dict[str, float], sim: _Sim, past: set[tuple[str, str]],
+                 now: datetime) -> Plan:
+    rest, starts = _append_rounds(req, beauty, ranked, scores, sim, past, video_means(eligible))
+    items = beauty + rest
+    total = timeline_length(items)
+    shortfall = max(0.0, float(req.duration_s) - total)
+    return Plan(request=req, fps=fps, items=items, total_s=total,
+                shortfall_s=0.0 if shortfall <= 1e-6 else shortfall,
+                opening_count=len(beauty), created=now, beauty_count=len(beauty),
+                beauty_source=source, rounds=starts)
+
+
+def rebuild_rounds(plan: Plan, clips: list[ClipRecord], ratings: dict[str, Rating],
+                   last_used: dict[str, datetime], weights: Weights, now: datetime,
+                   embeddings: dict[str, np.ndarray] | None = None,
+                   theme_vec: np.ndarray | None = None,
+                   past_pairs: set[tuple[str, str]] | None = None) -> Plan:
+    """The plan with its beauty part kept as it is and everything after it laid out anew
+    for ``plan.request.duration_s``."""
+    now = _utc(now)
+    beauty = list(plan.items[:plan.beauty_count])
+    eligible = eligible_clips(plan.request.topics, clips, ratings, weights)
+    theme = _theme_sims(eligible, embeddings, theme_vec)
+    scores = {r.clip_id: clip_score(r, ratings.get(r.clip_id), last_used, now, weights,
+                                    theme.get(r.clip_id), plan.fps)
+              for r in eligible}
+    ranked = sorted(eligible, key=lambda r: (-scores[r.clip_id], r.clip_id))
+    return _with_rounds(plan.request, plan.fps, beauty, plan.beauty_source, eligible, ranked,
+                        scores, _Sim(eligible, embeddings), past_pairs or set(), now)

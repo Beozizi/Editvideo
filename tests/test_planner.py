@@ -1,3 +1,4 @@
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 
@@ -69,13 +70,16 @@ def test_no_clip_repeats_and_exact_duration():
     assert plan.created == NOW
 
 
-def test_shortfall_reported_not_looped():
+def test_short_footage_is_looped_not_reported_short():
     clips = [rec(f"c{i:03d}") for i in range(50)]
     plan = build_plan(req(), clips, {}, {}, W, NOW)
-    ids = [it.clip_id for it in plan.items]
-    assert plan.shortfall_s > 0
-    assert len(ids) == len(set(ids)) == 50
-    assert plan.shortfall_s == pytest.approx(10800 - plan.total_s)
+    assert plan.shortfall_s == 0 and abs(plan.total_s - 10800) < 0.01
+    assert {it.clip_id for it in plan.items} == {c.clip_id for c in clips}
+
+
+def test_no_footage_is_reported_short():
+    plan = build_plan(req(), [], {}, {}, W, NOW)
+    assert plan.items == [] and plan.shortfall_s == 10800 and plan.rounds == []
 
 
 def test_opening_has_top_scores():
@@ -271,3 +275,132 @@ def test_low_resolution_clips_excluded():
     assert "hd" not in ids and "short" not in ids
     assert "wide" in ids
     assert count_low_res(clips) == 2
+
+
+# ---------------------------------------------------------------- rounds
+
+def _round_slices(plan):
+    bounds = [*plan.rounds, len(plan.items)]
+    return list(zip(bounds, bounds[1:]))
+
+
+def test_rounds_repeat_the_footage_until_the_target():
+    clips = [rec(f"c{i:02d}", kw=[f"k{i}"], tech=60 + i) for i in range(12)]
+    plan = build_plan(req(duration=900), clips, {}, {}, W, NOW)
+    assert plan.shortfall_s == 0 and abs(plan.total_s - 900) < 1e-6
+    assert plan.beauty_count >= 1 and plan.opening_count == plan.beauty_count
+    assert plan.rounds[0] == plan.beauty_count and len(plan.rounds) >= 3
+    ids = [it.clip_id for it in plan.items]
+    beauty = set(ids[:plan.beauty_count])
+    slices = _round_slices(plan)
+    for k, (a, b) in enumerate(slices):
+        assert b > a and len(set(ids[a:b])) == b - a
+        if 0 < k < len(slices) - 1:
+            assert set(ids[a:b]) == {c.clip_id for c in clips}
+    a, b = slices[0]
+    assert not beauty & set(ids[a:b])
+    pairs = list(zip(ids, ids[1:]))
+    assert len(pairs) == len(set(pairs))
+    assert all(x != y for x, y in pairs)
+
+
+def test_rounds_are_deterministic():
+    clips = [rec(f"c{i:02d}") for i in range(12)]
+    a = build_plan(req(duration=900), clips, {}, {}, W, NOW)
+    b = build_plan(req(duration=900), list(reversed(clips)), {}, {}, W, NOW)
+    assert a.to_json() == b.to_json()
+
+
+def test_two_clips_still_reach_the_target():
+    plan = build_plan(req(duration=300), [rec("a"), rec("b")], {}, {}, W, NOW)
+    assert plan.shortfall_s == 0 and abs(plan.total_s - 300) < 1e-6
+    ids = [it.clip_id for it in plan.items]
+    assert all(x != y for x, y in zip(ids, ids[1:]))
+
+
+def test_one_clip_still_reaches_the_target():
+    plan = build_plan(req(duration=100), [rec("a")], {}, {}, W, NOW)
+    assert plan.shortfall_s == 0 and abs(plan.total_s - 100) < 1e-6
+
+
+def test_auto_beauty_is_at_most_a_quarter_of_the_footage():
+    clips = [rec(f"c{i:02d}") for i in range(12)]
+    plan = build_plan(req(duration=900), clips, {}, {}, W, NOW)
+    footage = timeline_length(build_plan(req(duration=10), clips, {}, {}, W, NOW).items[:0]) \
+        + 12 * 19.0 - 11 * DISSOLVE_S
+    assert timeline_length(plan.items[:plan.beauty_count]) <= 0.25 * footage + 19.0
+
+
+def test_footage_longer_than_the_video_is_one_round_of_the_best_clips():
+    clips = [rec(f"c{i:03d}", kw=[f"k{i}"], tech=50 + i * 0.4) for i in range(100)]
+    plan = build_plan(req(duration=600), clips, {}, {}, W, NOW)
+    assert plan.shortfall_s == 0 and len(plan.rounds) <= 1
+    ids = [it.clip_id for it in plan.items]
+    assert len(ids) == len(set(ids))
+    best = [c.clip_id for c in sorted(clips, key=lambda c: -c.tech_score)[:len(ids)]]
+    assert set(ids) == set(best)
+
+
+def test_rebuild_rounds_keeps_the_beauty_items():
+    from pianoflow.planner import rebuild_rounds
+
+    clips = [rec(f"c{i:02d}") for i in range(12)]
+    plan = build_plan(req(duration=900), clips, {}, {}, W, NOW)
+    head = [replace(plan.items[5], src_in=2.0, src_out=9.0), plan.items[7]]
+    custom = replace(plan, items=head, beauty_count=2, beauty_source="premiere")
+    out = rebuild_rounds(custom, clips, {}, {}, W, NOW)
+    assert out.items[:2] == head and out.beauty_source == "premiere"
+    assert out.beauty_count == out.opening_count == 2 and out.rounds[0] == 2
+    assert abs(out.total_s - 900) < 1e-6 and out.shortfall_s == 0
+    a, b = _round_slices(out)[0]
+    assert not {h.clip_id for h in head} & {it.clip_id for it in out.items[a:b]}
+
+
+def test_beauty_holding_every_clip_leaves_no_empty_round():
+    from pianoflow.planner import rebuild_rounds
+
+    clips = [rec(f"c{i:02d}") for i in range(6)]
+    plan = build_plan(req(duration=400), clips, {}, {}, W, NOW)
+    by_id = {}
+    for it in plan.items:
+        by_id.setdefault(it.clip_id, it)
+    head = [by_id[c.clip_id] for c in clips]
+    out = rebuild_rounds(replace(plan, items=head, beauty_count=6, beauty_source="premiere"),
+                         clips, {}, {}, W, NOW)
+    assert out.rounds[0] == 6 and all(b > a for a, b in _round_slices(out))
+    assert abs(out.total_s - 400) < 1e-6
+
+
+def test_beauty_longer_than_the_video_has_no_round():
+    from pianoflow.planner import rebuild_rounds
+
+    clips = [rec(f"c{i:02d}") for i in range(6)]
+    plan = build_plan(req(duration=400), clips, {}, {}, W, NOW)
+    short = replace(plan, request=replace(plan.request, duration_s=30.0),
+                    items=plan.items[:4], beauty_count=4)
+    out = rebuild_rounds(short, clips, {}, {}, W, NOW)
+    assert out.items == plan.items[:4] and out.rounds == [] and out.shortfall_s == 0
+
+
+def test_round_of():
+    from pianoflow.planner import round_of
+
+    clips = [rec(f"c{i:02d}") for i in range(12)]
+    plan = build_plan(req(duration=900), clips, {}, {}, W, NOW)
+    assert round_of(plan, 0) == -1
+    assert round_of(plan, plan.rounds[0]) == 0
+    assert round_of(plan, len(plan.items) - 1) == len(plan.rounds) - 1
+
+
+def test_old_plan_file_loads():
+    import json
+
+    clips = [rec(f"c{i:02d}") for i in range(12)]
+    plan = build_plan(req(duration=900), clips, {}, {}, W, NOW)
+    d = json.loads(plan.to_json())
+    for k in ("beauty_count", "beauty_source", "rounds"):
+        d.pop(k)
+    old = Plan.from_json(json.dumps(d))
+    assert old.beauty_count == old.opening_count and old.beauty_source == "auto"
+    assert old.rounds == [old.beauty_count]
+    assert Plan.from_json(plan.to_json()).rounds == plan.rounds

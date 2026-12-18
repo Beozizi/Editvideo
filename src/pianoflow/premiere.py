@@ -302,17 +302,20 @@ def build_plan(tl: Timeline, clips: list[ClipRecord], library_root: Path,
                             "chuyển cảnh). Hãy kéo dài clip hoặc xóa đi.")
             continue
         picked.append((rec, src_in, src_out))
-    seen: dict[str, list[tuple[float, float, str]]] = {}
+    # A long video shows its footage several times (rounds), so the same picture twice is
+    # not a fault; it is only told to the editor.
+    seen: dict[str, list[tuple[float, float]]] = {}
+    again: set[str] = set()
     for rec, a, b in picked:
-        for a2, b2, _ in seen.get(rec.clip_id, []):
-            if a < b2 and a2 < b:
-                problems.append(f"Clip “{Path(rec.rel_path).name}” xuất hiện hai lần với cùng "
-                                "một đoạn hình. Một video không lặp footage: hãy bỏ một chỗ.")
-                break
-        seen.setdefault(rec.clip_id, []).append((a, b, rec.rel_path))
-    twice = sum(1 for v in seen.values() if len(v) > 1)
+        if any(a < b2 and a2 < b for a2, b2 in seen.get(rec.clip_id, [])):
+            again.add(rec.clip_id)
+        seen.setdefault(rec.clip_id, []).append((a, b))
+    twice = sum(1 for c, v in seen.items() if len(v) > 1 and c not in again)
     if problems:
         raise ImportProblems(problems)
+    if again:
+        notes.append(f"{len(again)} clip xuất hiện nhiều lần với cùng đoạn hình (video lặp "
+                     "footage có chủ đích).")
     if twice:
         notes.append(f"{twice} clip được cắt thành nhiều đoạn và dùng nhiều chỗ (các đoạn "
                      "không trùng hình nhau).")
