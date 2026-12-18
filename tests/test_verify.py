@@ -348,7 +348,7 @@ def test_verify_output_logs_black_and_vmaf_stages(tmp_path, monkeypatch):
             return True
 
     monkeypatch.setattr(v, "count_frames", lambda ff, p: round(plan.total_s * NTSC))
-    monkeypatch.setattr(v, "detect_black", lambda ff, p: [])
+    monkeypatch.setattr(v, "detect_black", lambda ff, p, **kw: [])
     monkeypatch.setattr(v, "compute_vmaf", lambda ff, out, ref, st: 98.0)
     logs, timings = [], {}
     rep = v.verify_output(FF(), tmp_path / "o.mp4", plan, [0.1], (tmp_path / "r.mp4", 1.0),
@@ -371,3 +371,15 @@ def test_vmaf_reference_window_avoids_off_phase_start_in_frame_mixed_clip():
     same = [_item(i, f"{i}.mov", 30.0, fps=Fraction(25)) for i in range(4)]
     start, idx, _cut = _reference_window(_plan(same, fps=Fraction(25)), 40.0, 10.0)
     assert idx == 1 and abs(start - 40.0) < 0.05             # unchanged when nothing is mixed
+
+
+def test_black_detection_timeout_grows_with_the_video(monkeypatch, tmp_path):
+    import pianoflow.verify as v
+
+    assert v.black_timeout_s(2 * 3600) == 4 * 3600 and v.black_timeout_s(3 * 3600) == 4.5 * 3600
+    assert v.black_timeout_s(12 * 3600) == 18 * 3600
+    seen = []
+    monkeypatch.setattr(v, "_run_ff", lambda ff, args, timeout=0: seen.append(timeout) or "")
+    v.detect_black(None, tmp_path / "x.mp4", duration_s=12 * 3600)
+    v.detect_black(None, tmp_path / "x.mp4")
+    assert seen == [18 * 3600, 4 * 3600]

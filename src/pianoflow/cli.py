@@ -196,7 +196,7 @@ def _shortfall_lines(plan: Plan, mp: music.MusicPlan) -> list[str]:
     if plan.shortfall_s > 0:
         lines.append(f"CẢNH BÁO: footage thiếu {_fmt_hms(plan.shortfall_s)} "
                      f"(cần {_fmt_hms(plan.request.duration_s)}, chỉ đủ "
-                     f"{_fmt_hms(plan.total_s)} mà không lặp clip). Thêm footage, thêm chủ đề "
+                     f"{_fmt_hms(plan.total_s)}). Thêm footage, thêm chủ đề "
                      "hoặc giảm thời lượng.")
     if mp.shortfall_s > 0:
         lines.append(f"CẢNH BÁO: nhạc thiếu {_fmt_hms(mp.shortfall_s)} (có {len(mp.tracks)} bài, "
@@ -260,8 +260,8 @@ def cmd_plan(args) -> int:
     low_res = count_low_res(clips)
     if low_res:
         say(f"Loại {low_res} clip có độ phân giải dưới 3840×2160 (không phóng to footage).")
-    say(f"Kế hoạch '{args.name}': {len(plan.items)} clip, mở đầu {plan.opening_count} clip, "
-        f"tổng {_fmt_hms(plan.total_s)}, {float(plan.fps):.3f} fps.")
+    say(f"Kế hoạch '{args.name}': {len(plan.items)} clip, phần đẹp {plan.beauty_count} clip, "
+        f"{len(plan.rounds)} lượt trộn, tổng {_fmt_hms(plan.total_s)}, {float(plan.fps):.3f} fps.")
     say("Đang đo âm lượng các bài nhạc ...")
     music_len = (plan.total_s if plan.items else duration) + AUDIO_PAD_S
     mp = music.prepare_music(ff, music_dir, music_len, _music_seed(args.name), say)
@@ -314,8 +314,7 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
         raise CliError("Kế hoạch không có clip nào để dựng.")
     if plan.shortfall_s > 0 and not args.allow_short:
         say(f"Kế hoạch thiếu {_fmt_hms(plan.shortfall_s)} footage (chỉ có "
-            f"{_fmt_hms(plan.total_s)}). Không dựng. Thêm --allow-short để vẫn dựng bản ngắn hơn "
-            "(footage không bao giờ bị lặp).")
+            f"{_fmt_hms(plan.total_s)}). Không dựng. Thêm --allow-short để vẫn dựng bản ngắn hơn.")
         return EXIT_SHORT
     fps = Fraction(plan.fps)
     video_end = max(plan.total_s, float(round(plan.total_s * fps) / fps))

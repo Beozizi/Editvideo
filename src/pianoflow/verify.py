@@ -93,13 +93,20 @@ def _run_ff(ff: FFmpeg, args: list, timeout: float = _STEP_TIMEOUT_S) -> str:
 _BLACK_RE = re.compile(r"black_start:(\d+(?:\.\d+)?)\s+black_end:(\d+(?:\.\d+)?)")
 
 
-def detect_black(ff: FFmpeg, path: Path) -> list[tuple[float, float]]:
+def black_timeout_s(duration_s: float) -> float:
+    """Time allowed for reading the whole file once: 4 h covers a 3 h video; a longer video
+    (the footage repeats, up to 12 h and more) gets one and a half times its length."""
+    return max(4 * 3600.0, 1.5 * float(duration_s))
+
+
+def detect_black(ff: FFmpeg, path: Path, duration_s: float = 0.0) -> list[tuple[float, float]]:
     """Black intervals >= 0.5 s on a 480-px-wide downscale (cheap on a 3 h 4K file)."""
+    limit = black_timeout_s(duration_s)
     bd = "blackdetect=d=0.5:pix_th=0.05"
     try:  # GPU decode + scale: ~3.4x faster than CPU decode on 4K (measured)
         err = _run_ff(ff, ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", path,
                            "-an", "-vf", f"scale_cuda=480:-2,hwdownload,format=p010le,{bd}",
-                           "-f", "null", "-"], timeout=4 * 3600)
+                           "-f", "null", "-"], timeout=limit)
     except _FFTimeout as e:
         raise VerifyError("Quá thời gian chờ khi dò đoạn đen (giải mã GPU); "
                           "không chạy lại bằng CPU.") from e
@@ -108,7 +115,7 @@ def detect_black(ff: FFmpeg, path: Path) -> list[tuple[float, float]]:
             raise
         log.info("Giải mã GPU cho blackdetect lỗi (%s), dùng CPU.", e)
         err = _run_ff(ff, ["-i", path, "-an", "-vf", f"scale=480:-2,{bd}", "-f", "null", "-"],
-                      timeout=4 * 3600)
+                      timeout=limit)
     return [(float(a), float(b)) for a, b in _BLACK_RE.findall(err)]
 
 
@@ -148,7 +155,7 @@ def verify_output(ff: FFmpeg, out_mp4: Path, plan: Plan, color_deltas: list[floa
 
     say("Đang dò đoạn đen ...")
     t0 = time.perf_counter()
-    black = detect_black(ff, out_mp4)
+    black = detect_black(ff, out_mp4, duration_s=expected_s)
     timings["Dò đoạn đen"] = time.perf_counter() - t0
     bad = [(s, e) for s, e in black if e - s >= BLACK_MAX_S]
     for s, e in bad:

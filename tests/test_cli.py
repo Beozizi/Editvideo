@@ -107,7 +107,7 @@ def _fake_catalog(cfg_dir: Path, n: int = 5) -> None:
     cat.close()
 
 
-def test_cli_plan_shortfall_exit_code(make_tone, tmp_path, capsys):
+def test_cli_plan_loops_short_footage_and_music(make_tone, tmp_path, capsys):
     from pianoflow.cli import main
 
     lib = tmp_path / "lib"
@@ -119,9 +119,9 @@ def test_cli_plan_shortfall_exit_code(make_tone, tmp_path, capsys):
     rc = main(["plan", "--config", str(cfg), "--name", "Dài", "--topics", "Zermatt",
                "--theme", "x", "--music", str(music), "-o", str(out)])
     text = capsys.readouterr().out
-    assert rc == 2
-    assert "thiếu" in text
-    assert out.is_file()  # still written so the user can inspect it
+    assert rc == 0 and "thiếu" not in text and "lượt trộn" in text
+    doc = json.loads(out.read_text("utf-8"))
+    assert doc["shortfall_s"] == 0 and doc["music"]["shortfall_s"] == 0
 
 
 def test_parse_duration():
@@ -611,3 +611,17 @@ def test_cmd_render_no_usage_for_engine_dryrun(fake_render, tmp_path):
     assert cli.cmd_render(args, timings) == 0
     assert SharedStore(tmp_path / "shared", "x").last_used() == {}
     assert "Tổng" in timings and "Xuất XML" in timings
+
+
+def test_plan_says_how_many_rounds(tmp_path, monkeypatch, capsys):
+    from pianoflow import cli, music
+
+    cfg = _cfg(tmp_path)
+    _fake_catalog(tmp_path, n=4)
+    monkeypatch.setattr(music, "prepare_music", lambda *a, **k: music.MusicPlan([], 0.0, 0.0))
+    cli.main(_plan_args(cfg, tmp_path, "--duration", "0:10:00"))
+    out = capsys.readouterr().out
+    doc = json.loads((tmp_path / "p.json").read_text("utf-8"))
+    assert len(doc["rounds"]) >= 2 and doc["shortfall_s"] == 0
+    assert f"phần đẹp {doc['beauty_count']} clip, {len(doc['rounds'])} lượt trộn" in out
+    assert "footage thiếu" not in out

@@ -85,9 +85,18 @@ def test_build_audio_loudness(ff, make_tone, tmp_path):
     assert peak <= -0.9
 
 
-def test_build_audio_shortfall_and_single_track(ff, make_tone, tmp_path):
+def test_build_audio_repeats_a_single_track(ff, make_tone, tmp_path):
     t = measure_track(ff, make_tone("solo", 20, 330, -20))
     plan = plan_music([t], 100.0, seed=0)
+    assert len(plan.tracks) >= 5 and plan.shortfall_s == 0
+    out = tmp_path / "looped.m4a"
+    build_audio(ff, plan, 100.0, out)
+    assert abs(_probe_duration(ff, out) - 100.0) < 0.15
+
+
+def test_build_audio_of_a_bed_that_is_too_short(ff, make_tone, tmp_path):
+    t = measure_track(ff, make_tone("solo", 20, 330, -20))
+    plan = recount(MusicPlan([t], 0.0, 0.0), 100.0)   # an editor removed tracks by hand
     out = tmp_path / "short.m4a"
     build_audio(ff, plan, 100.0, out)
     assert abs(_probe_duration(ff, out) - 20.0) < 0.15
@@ -110,7 +119,7 @@ def test_build_audio_uses_filter_script_for_long_commands(ff, make_tone, tmp_pat
     plan = plan_music(ts, 20.0, seed=0)
     out = tmp_path / "o.m4a"
     build_audio(ff, plan, 20.0, out)
-    assert abs(_probe_duration(ff, out) - 18.0) < 0.15
+    assert abs(_probe_duration(ff, out) - 20.0) < 0.15   # 3 x 8 s loop into a fourth track
     assert not out.with_suffix(".filter.txt").exists()
 
 

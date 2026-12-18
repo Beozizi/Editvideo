@@ -52,6 +52,7 @@ function renderReview() {
   $("#rv-body").style.display = rv ? "" : "none";
   if (!rv) return;
   const m = rv.music;
+  const rounds = rv.sections.slice(1);
   $("#rv-name").textContent = rv.name;
   $("#rv-sub").textContent = rv.done ? "Video này đã dựng xong và ĐẠT. Dựng lại sẽ ghi đè bản cũ."
     : "Sửa xong bấm Dựng video. Mọi thay đổi được lưu ngay.";
@@ -60,7 +61,11 @@ function renderReview() {
     ["Độ dài video", clock(rv.total_s)],
     ["Tốc độ khung hình", rv.fps + " fps"],
     ["Nhạc", `${num(m.tracks.filter((t) => t.needed).length)} bài · ${clock(m.total_s)}`],
-    ["Cặp clip trùng video cũ", num(rv.repeats)],
+    ["Phần đẹp", rv.beauty_count
+      ? `${clock(rv.beauty_s)} · ${rv.beauty_source === "premiere" ? "dựng trong Premiere" : "app tự chọn"}`
+      : "không có"],
+    ["Lượt trộn", num(rounds.length) + (rounds.length > 1 ? ` · mỗi lượt đủ ${clock(Math.max(...rounds.map((s) => s.len_s)))}` : "")],
+    ["Cặp clip trùng", num(rv.repeats)],
   ].map(([k, v]) => `<div class="fact"><span>${k}</span><b>${esc(v)}</b></div>`).join("");
 
   const notes = [];
@@ -73,8 +78,9 @@ function renderReview() {
       "bên dưới, hoặc giảm số giây cắt đuôi / hòa tiếng. Chưa đủ nhạc thì chưa dựng được."]);
   }
   if (rv.repeats > 0) {
-    notes.push(["", `Có ${num(rv.repeats)} cặp clip liền nhau giống một video đã làm (ô có nhãn ` +
-      "“Trùng cặp”). Kéo một trong hai clip đi chỗ khác, hoặc chọn các clip đó rồi bấm Xáo lại."]);
+    notes.push(["", `Có ${num(rv.repeats)} cặp clip liền nhau đã xuất hiện ở một video đã làm hoặc ở ` +
+      "một lượt trước của chính video này (ô có nhãn “Trùng cặp”). Kéo một trong hai clip đi " +
+      "chỗ khác, hoặc chọn các clip đó rồi bấm Xáo lại."]);
   }
   $("#rv-notes").innerHTML = notes.map(([k, t]) => `<div class="note ${k}">${esc(t)}</div>`).join("");
 
@@ -85,7 +91,10 @@ function renderReview() {
 
 function tileHtml(it) {
   const tags = [];
-  if (it.repeat) tags.push(`<span class="tag warn" title="Sau clip này cũng là clip kế tiếp y như trong video “${esc(it.repeat)}”">Trùng cặp</span>`);
+  if (it.repeat) {
+    const where = it.repeat === "video này" ? "ở một chỗ trước đó của video này" : `trong video “${esc(it.repeat)}”`;
+    tags.push(`<span class="tag warn" title="Sau clip này cũng là clip kế tiếp y như ${where}">Trùng cặp</span>`);
+  }
   if (it.used.length) tags.push(`<span class="tag" title="Đã dùng trong: ${esc(it.used.join(", "))}">Đã dùng ${it.used.length}</span>`);
   return `<div class="tile${sel.has(it.i) ? " sel" : ""}" draggable="true" data-i="${it.i}" title="${esc(it.file)}&#10;${esc(it.topic)} · ${it.fps} fps">
     <div class="thumb"><img loading="lazy" src="/thumb/${esc(it.id)}.jpg" alt="" onerror="this.style.visibility='hidden'">
@@ -96,12 +105,11 @@ function tileHtml(it) {
 
 function renderTiles() {
   const parts = [];
-  let marked = rv.total_s <= rv.opening_s;
+  // a line before the first clip of the beauty part and of every round
+  const marks = new Map(rv.sections.filter((s) => s.len_s > 0).map((s) => [s.at, s]));
   rv.items.forEach((it) => {
-    if (!marked && it.start >= rv.opening_s) {
-      marked = true;
-      parts.push(`<div class="grid-mark">Hết ${Math.round(rv.opening_s / 60)} phút mở đầu</div>`);
-    }
+    const s = marks.get(it.i);
+    if (s) parts.push(`<div class="grid-mark">${esc(s.label)} · ${clock(s.len_s)}</div>`);
     parts.push(tileHtml(it));
   });
   $("#rv-grid").innerHTML = parts.join("");
@@ -118,6 +126,8 @@ function renderToolbar() {
   $("#rv-shuffle").disabled = rvJobRunning;
   $("#rv-undo").disabled = rvJobRunning || !rv.can_undo;
   $("#rv-import").disabled = rvJobRunning;
+  $("#rv-import-beauty").disabled = rvJobRunning;
+  $("#rv-export-beauty").disabled = !rv.beauty_count;
   $("#rv-render").disabled = rvJobRunning || rv.music.short_s > 0.05;
   $("#rv-render-text").textContent = rv.done ? "Dựng lại video" : "Dựng video";
   $$("#rv-grid .tile").forEach((t) => t.classList.toggle("sel", sel.has(Number(t.dataset.i))));
@@ -193,9 +203,9 @@ async function openCandidates() {
   const cur = rv.items[candIndex];
   $("#cand-title").textContent = `Đổi clip số ${candIndex + 1}`;
   $("#cand-text").textContent = r.clips.length
-    ? `Chọn một clip chưa có trong video này để thay cho “${cur.file}” (đang hiện ${mmss(cur.len)}). ` +
+    ? `Chọn một clip chưa có trong phần này của video để thay cho “${cur.file}” (đang hiện ${mmss(cur.len)}). ` +
       `Có ${num(r.total)} clip thay được` + (r.total > r.clips.length ? `, hiển thị ${r.clips.length} clip ít dùng nhất.` : ".")
-    : "Không còn clip nào khác trong các thư mục đã chọn: mọi clip dùng được đều đã có trong video.";
+    : (r.note || "Không còn clip nào khác trong các thư mục đã chọn: mọi clip dùng được đều đã có trong phần này của video.");
   $("#cand-grid").innerHTML = r.clips.map((c) => {
     const short = c.usable + 0.05 < cur.len;
     return `<div class="tile" data-clip="${esc(c.id)}" title="${esc(c.file)}&#10;${esc(c.topic)}">
@@ -274,8 +284,8 @@ function wireReview() {
   $("#rv-swap").onclick = openCandidates;
   $("#rv-shuffle").onclick = async () => {
     if (sel.size >= 2) { edit("shuffle", { indices: [...sel] }); return; }
-    const yes = await askConfirm("Xáo lại thứ tự", "Xáo lại toàn bộ các clip sau phần mở đầu? " +
-      "Phần mở đầu giữ nguyên. Bấm Hoàn tác nếu không ưng.", "Xáo lại");
+    const yes = await askConfirm("Xáo lại thứ tự", "Xáo lại thứ tự clip trong từng lượt trộn? " +
+      "Phần đẹp giữ nguyên. Bấm Hoàn tác nếu không ưng.", "Xáo lại");
     if (yes) edit("shuffle", { indices: [] });
   };
   $("#rv-undo").onclick = () => edit("undo");
@@ -298,6 +308,27 @@ function wireReview() {
     const notes = r.notes.length ? "\n\nLưu ý:\n" + r.notes.map((n) => "• " + n).join("\n") : "";
     await askConfirm("Đã nhập timeline từ Premiere", `Tool đọc được ${r.summary}, video dài ` +
       `${clock(r.view.total_s)}. Kiểm tra lại bên dưới rồi bấm Dựng video. Bấm Hoàn tác nếu ` +
+      "muốn quay về timeline trước đó." + notes, "Xem timeline", "Đóng");
+  };
+  $("#rv-export-beauty").onclick = async () => {
+    const r = await act(() => api("plan_export_beauty", { name: rvName }));
+    if (r) toast("Đã xuất phần đẹp: " + r.path + "\nTrong Premiere: File › Import, chọn file này.");
+  };
+  $("#rv-import-beauty").onclick = async () => {
+    const pick = await act(() => api("pick", { kind: "xml", initial: lastXmlPath }));
+    if (!pick || !pick.path) return;
+    lastXmlPath = pick.path;
+    let r;
+    try {
+      r = await api("plan_import_beauty", { name: rvName, path: pick.path });
+    } catch (e) {
+      await askConfirm("Chưa dựng được phần đẹp từ file này", e.message, "Đã hiểu", "Đóng");
+      return;
+    }
+    applyView(r.view, []);
+    const notes = r.notes.length ? "\n\nLưu ý:\n" + r.notes.map((n) => "• " + n).join("\n") : "";
+    await askConfirm("Đã nhập phần đẹp từ Premiere", `${r.summary}; video dài ` +
+      `${clock(r.view.total_s)}. Các lượt trộn phía sau đã được lập lại. Bấm Hoàn tác nếu ` +
       "muốn quay về timeline trước đó." + notes, "Xem timeline", "Đóng");
   };
   $("#rv-render").onclick = () => startRender(false);
