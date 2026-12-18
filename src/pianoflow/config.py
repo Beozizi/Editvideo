@@ -35,6 +35,7 @@ class Settings:
     machine_name: str
     nas_read_limit_mbps: float
     weights: Weights = field(default_factory=Weights)
+    source_cache: Path | None = None  # local copies of the originals; None: below output_root
 
 
 DEFAULT_NAS_READ_LIMIT_MB_S = 20.0
@@ -59,4 +60,5 @@ def load_settings(path: Path) -> Settings:
         machine_name=data.get("machine_name") or socket.gethostname(),
         nas_read_limit_mbps=float(data.get("nas_read_limit_mbps", DEFAULT_NAS_READ_LIMIT_MB_S)),
         weights=Weights(**w),
+        source_cache=resolve(data["source_cache"]) if data.get("source_cache") else None,
     )

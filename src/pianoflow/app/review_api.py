@@ -14,9 +14,8 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 
-from .. import music, premiere, review, xmlexport
+from .. import music, premiere, review, sources, xmlexport
 from ..catalog import Catalog
-from ..catalogsync import source_root
 from ..config import Settings, load_settings
 from ..ffmpeg import FFmpeg, FFmpegError
 from ..names import validate_video_name
@@ -144,7 +143,8 @@ class ReviewMixin:
         settings, plan, mp, _ = self._read_plan(name)
         out = Path(settings.output_root) / name / f"{name}.xml"
         try:
-            xmlexport.export_xmeml(plan, mp, source_root(settings.shared_dir, settings.library_root), out)
+            xmlexport.export_xmeml(plan, mp, sources.footage_root(settings), out,
+                                   path_of=sources.resolver(settings))
         except (OSError, ValueError) as e:
             raise UserError(f"Không xuất được file XML: {e}") from e
         subprocess.Popen(["explorer", "/select,", str(out)], creationflags=_NO_WINDOW)
@@ -170,8 +170,8 @@ class ReviewMixin:
             known = {str(t.path).replace("\\", "/").lower(): t for t in have}
             try:
                 tl = premiere.read_timeline(xml)
-                new_plan, notes = premiere.build_plan(tl, clips, source_root(settings.shared_dir, settings.library_root),
-                                                      plan.request)
+                new_plan, notes = premiere.build_plan(tl, clips, sources.footage_root(settings),
+                                                      plan.request, sources.resolver(settings))
                 frames = round(new_plan.total_s * new_plan.fps)
                 new_mp, more = premiere.build_music(
                     tl, known, lambda p: music.measure_track(ff, p), frames, have)
@@ -204,7 +204,8 @@ class ReviewMixin:
         out = Path(settings.output_root) / name / f"{name}_phan-dep.xml"
         try:
             xmlexport.export_xmeml(head, music.MusicPlan([], 0.0, 0.0),
-                                   source_root(settings.shared_dir, settings.library_root), out)
+                                   sources.footage_root(settings), out,
+                                   path_of=sources.resolver(settings))
         except (OSError, ValueError) as e:
             raise UserError(f"Không xuất được file XML: {e}") from e
         subprocess.Popen(["explorer", "/select,", str(out)], creationflags=_NO_WINDOW)
@@ -230,7 +231,8 @@ class ReviewMixin:
             try:
                 tl = premiere.read_timeline(xml)
                 head, notes = premiere.build_plan(
-                    tl, clips, source_root(settings.shared_dir, settings.library_root), plan.request)
+                    tl, clips, sources.footage_root(settings), plan.request,
+                    sources.resolver(settings))
             except premiere.ImportProblems as e:
                 raise UserError("Chưa dựng được phần đẹp từ file Premiere này. Hãy sửa trong "
                                 f"Premiere rồi xuất lại:\n{e}") from e

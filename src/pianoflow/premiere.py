@@ -260,10 +260,14 @@ def _find_record(use: Use, library_root: Path, by_rel: dict[str, ClipRecord],
 
 
 def build_plan(tl: Timeline, clips: list[ClipRecord], library_root: Path,
-               request: PlanRequest) -> tuple[Plan, list[str]]:
+               request: PlanRequest, path_of=None) -> tuple[Plan, list[str]]:
     """Plan for the video part. clips: every catalog record that may be referenced.
-    Returns (plan, notes). Raises ImportProblems."""
+    path_of (optional): rel_path -> the original as this machine reads it, so a path the
+    XML carries in that form is recognised. Returns (plan, notes). Raises ImportProblems."""
     by_rel = {_norm(r.rel_path): r for r in clips}
+    if path_of is not None:
+        for r in clips:
+            by_rel.setdefault(_norm(str(path_of(r.rel_path))), r)
     by_name: dict[str, list[ClipRecord]] = {}
     for r in clips:
         by_name.setdefault(PureWindowsPath(r.rel_path.replace("/", "\\")).name.lower(), []).append(r)

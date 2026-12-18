@@ -1,6 +1,6 @@
 """FCP7 XML (xmeml v4) export so editors can re-open a plan in Premiere Pro.
 
-The XML references the ORIGINAL clips (library_root / rel_path), not the light clones.
+The XML references the ORIGINAL clips (library_root / rel_path).
 
 Timeline convention (source: Apple "Final Cut Pro XML Interchange Format" reference,
 clipitem / transitionitem; this is also what Premiere writes on export):
@@ -31,6 +31,7 @@ track without channel information; both are changed above and need a new manual 
 from __future__ import annotations
 
 import xml.etree.ElementTree as ET
+from typing import Callable
 from fractions import Fraction
 from pathlib import Path, PureWindowsPath
 from urllib.parse import quote
@@ -135,7 +136,7 @@ def _fill_track(track: ET.Element, clips: list[ET.Element], cuts: list[int],
     _t(track, "locked", "FALSE")
 
 
-def _video_track(parent: ET.Element, plan: Plan, library_root: Path) -> None:
+def _video_track(parent: ET.Element, plan: Plan, library_root: Path, path_of=None) -> None:
     fps = plan.fps
     track = ET.SubElement(parent, "track")
     n = len(plan.items)
@@ -164,7 +165,7 @@ def _video_track(parent: ET.Element, plan: Plan, library_root: Path) -> None:
             fid = seen[it.rel_path] = f"file-{len(seen) + 1}"
             f = ET.SubElement(ci, "file", id=fid)
             _t(f, "name", rel.name)
-            _t(f, "pathurl", pathurl_for(library_root / rel))
+            _t(f, "pathurl", pathurl_for(path_of(it.rel_path) if path_of else library_root / rel))
             _rate_el(f, sf)
             _t(f, "duration", _frames(media_s, sf))
             sc = ET.SubElement(ET.SubElement(ET.SubElement(f, "media"), "video"),
@@ -245,7 +246,10 @@ def _audio_tracks(parent: ET.Element, plan: Plan, music: MusicPlan) -> None:
         _t(track, "outputchannelindex", ch)
 
 
-def export_xmeml(plan: Plan, music: MusicPlan, library_root: Path, out: Path) -> None:
+def export_xmeml(plan: Plan, music: MusicPlan, library_root: Path, out: Path,
+                 path_of: Callable[[str], Path] | None = None) -> None:
+    """path_of (optional): rel_path -> the original as this machine reads it; without it
+    the clips are taken below library_root."""
     fps = plan.fps
     root = ET.Element("xmeml", version="4")
     seq = ET.SubElement(root, "sequence", id="sequence-1")
@@ -262,7 +266,7 @@ def export_xmeml(plan: Plan, music: MusicPlan, library_root: Path, out: Path) ->
     _t(fmt, "height", OUT_HEIGHT)
     _t(fmt, "pixelaspectratio", "square")
     if plan.items:
-        _video_track(video, plan, library_root)
+        _video_track(video, plan, library_root, path_of)
     audio = ET.SubElement(media, "audio")
     _t(audio, "numOutputChannels", 2)
     sc = ET.SubElement(ET.SubElement(audio, "format"), "samplecharacteristics")

@@ -18,9 +18,9 @@ from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
 
-from . import music, render, review, verify, xmlexport
+from . import music, render, review, sources, verify, xmlexport
 from .catalog import Catalog, scan_library
-from .catalogsync import (CatalogSyncError, publish_catalog, source_root, sync_catalog,
+from .catalogsync import (CatalogSyncError, publish_catalog, sync_catalog,
                           write_library_root)
 from .config import Settings, load_settings
 from .ffmpeg import Cancelled, FFmpeg, FFmpegError
@@ -383,8 +383,8 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
     say("Đang xuất file XML cho Premiere ...")
     t0 = time.perf_counter()
     try:
-        xmlexport.export_xmeml(plan, mp, source_root(settings.shared_dir, settings.library_root),
-                               xml_path)
+        xmlexport.export_xmeml(plan, mp, sources.footage_root(settings), xml_path,
+                               path_of=sources.resolver(settings))
     except Exception as e:  # noqa: BLE001 - the MP4 and report are still valid
         say(f"Cảnh báo: không xuất được file XML cho Premiere ({e}). Video và báo cáo vẫn dùng được.")
     timings["Xuất XML"] = time.perf_counter() - t0
