@@ -144,8 +144,8 @@ def _fake_plan_file(tmp_path: Path, shortfall: float = 0.0, music_short: float =
 
     items = [PlanItem(f"c{i}", f"Zermatt/z{i}.mov", f"Zermatt/z{i}.mov.mp4", 0.5, 10.5,
                       Fraction(30000, 1001), 1.0, "Zermatt", 0.0, 0.0) for i in range(3)]
-    for it in items:  # placeholder clone files (every ffmpeg step is faked)
-        c = tmp_path / "clones" / it.clone_rel
+    for it in items:  # placeholder originals on the "NAS" (every ffmpeg step is faked)
+        c = tmp_path / "lib" / it.rel_path
         c.parent.mkdir(parents=True, exist_ok=True)
         c.write_bytes(b"x")
     total = timeline_length(items)
@@ -237,6 +237,33 @@ def test_render_success_writes_outputs_and_usage(fake_render, tmp_path):
                                     "verify", "xml"]
     used = SharedStore(tmp_path / "shared", "x").last_used()
     assert set(used) == {"c0", "c1", "c2"}
+
+
+def test_render_fetches_the_originals_and_removes_them_after_pass(fake_render, tmp_path):
+    from pianoflow.cli import main
+
+    cfg = _cfg(tmp_path)
+    plan = _fake_plan_file(tmp_path)
+    cache = tmp_path / "output" / "_nguon-tam" / "Phim"
+    fake_render["ok"] = False
+    assert main(["render", str(plan), "--config", cfg]) == 1
+    assert sorted(p.name for p in cache.iterdir()) == ["c0.mov", "c1.mov", "c2.mov"]  # kept
+    fake_render["ok"] = True
+    assert main(["render", str(plan), "--config", cfg]) == 0
+    assert not cache.exists()
+    assert (tmp_path / "lib" / "Zermatt" / "z0.mov").is_file()   # the NAS is only read
+
+
+def test_render_stops_when_an_original_is_missing(fake_render, tmp_path, capsys):
+    from pianoflow.cli import main
+
+    cfg = _cfg(tmp_path)
+    plan = _fake_plan_file(tmp_path)
+    (tmp_path / "lib" / "Zermatt" / "z1.mov").unlink()
+    assert main(["render", str(plan), "--config", cfg]) == 1
+    assert "Không thấy 1 file gốc trên NAS" in capsys.readouterr().out
+    assert fake_render["calls"] == []
+    assert not (tmp_path / "output" / "_nguon-tam" / "Phim" / "c0.mov").exists()
 
 
 def test_render_refuses_video_shortfall_unless_allowed(fake_render, tmp_path, capsys):

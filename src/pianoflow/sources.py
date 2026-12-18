@@ -7,6 +7,7 @@ originals are copied into a folder of this machine, one short file name per clip
 """
 from __future__ import annotations
 
+import shutil
 from pathlib import Path, PurePath
 from typing import Callable
 
@@ -58,3 +59,12 @@ def cache_dir(settings, name: str) -> Path:
     """Folder holding the local copies of one video's originals."""
     root = settings.source_cache or Path(settings.output_root) / CACHE_SUBDIR
     return Path(root) / name
+
+
+def remove_cache(settings, name: str) -> None:
+    """Delete the local copies of one video (after it passed). Only that video's folder,
+    directly below the cache folder, is ever removed."""
+    d = cache_dir(settings, name)
+    if not name or d.name != name or not d.is_dir():
+        return
+    shutil.rmtree(d, ignore_errors=True)

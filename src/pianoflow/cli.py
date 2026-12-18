@@ -18,7 +18,7 @@ from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
 
-from . import music, render, review, sources, verify, xmlexport
+from . import fetch, music, render, review, sources, verify, xmlexport
 from .catalog import Catalog, scan_library
 from .catalogsync import (CatalogSyncError, publish_catalog, sync_catalog,
                           write_library_root)
@@ -141,7 +141,7 @@ def cmd_publish(args) -> int:
 
 
 def cmd_sync(args) -> int:
-    """Render machine: fetch the catalog snapshot published by the clone server."""
+    """Render machine: fetch the catalog snapshot published by the server."""
     settings = _settings(args)
     changed = sync_catalog(settings.shared_dir, settings.cache_db)
     say("Đã lấy danh mục clip mới từ máy chủ." if changed
@@ -294,7 +294,6 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
             "chạy lại lệnh plan.")
         return EXIT_SHORT
 
-    clone_root = Path(settings.clone_root)
     lut = Path(req.lut) if req.lut else None
     if lut is not None and not lut.is_file():
         raise CliError(f"Không tìm thấy file LUT: {lut}")
@@ -317,12 +316,29 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
     if timings is None:
         timings = {}
     t_all = time.perf_counter()
+    cache = sources.cache_dir(settings, req.name)
     try:
+        # 0. originals: copy what this video uses from the NAS to this machine
+        say("Đang tải nguồn từ NAS về máy này ...")
+        t0 = time.perf_counter()
+        nas_of = sources.resolver(settings)
+        try:
+            got = fetch.fetch(
+                fetch.jobs(plan, cache, lambda it: nas_of(it.rel_path), _catalog_sizes(settings)),
+                reserve={out_dir: int(render.DISK_FACTOR * render.estimate_output_bytes(plan.total_s))},
+                on_progress=_Progress(), cancel=cancel)
+        except fetch.FetchError as e:
+            say(f"Lỗi: {e}")
+            return EXIT_ERR
+        say(f"  Nguồn: chép {got.copied} file ({got.bytes_copied / 1e9:.1f} GB), dùng lại "
+            f"{got.reused} file đã có trên máy.")
+        timings["Tải nguồn"] = time.perf_counter() - t0
+
         # 1. backend + colour self-test (abort before the long render on a colour error)
         if args.backend == "auto":
-            first = clone_root / plan.items[0].clone_rel
+            first = cache / sources.local_name(plan.items[0])
             if not first.is_file():
-                raise CliError(f"Không đọc được file clone: {first}")
+                raise CliError(f"Không đọc được file nguồn: {first}")
             backend = render.detect_backend(ff, first)
         else:
             backend = args.backend
@@ -334,7 +350,7 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
         say("Đang tự kiểm tra màu ...")
         t0 = time.perf_counter()
         try:
-            deltas = verify.color_selftest(ff, plan, clone_root, lut, backend, work / "selftest")
+            deltas = verify.color_selftest(ff, plan, cache, lut, backend, work / "selftest")
             verify.assert_color_ok(deltas)
         except verify.VerifyError as e:
             say(f"Lỗi: {e}")
@@ -361,7 +377,7 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
         timings["Dựng nhạc"] = time.perf_counter() - t0
         t0 = time.perf_counter()
         say(f"Đang dựng video {_fmt_hms(plan.total_s)} ({len(plan.items)} clip) ...")
-        render.render_plan(ff, plan, clone_root, lut, audio, out_mp4, work, backend,
+        render.render_plan(ff, plan, cache, lut, audio, out_mp4, work, backend,
                            on_progress=_Progress(), cancel=cancel, timings=timings)
         timings["Dựng video (gồm ghép)"] = time.perf_counter() - t0
     except (KeyboardInterrupt, Cancelled):
@@ -374,7 +390,7 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
     # 3. verification (never fatal to the program: a failure is written to the report)
     say("Đang kiểm tra thành phẩm (thời lượng, khung hình, đoạn đen, VMAF) ...")
     t0 = time.perf_counter()
-    report = _verify(ff, plan, clone_root, lut, backend, work, out_mp4, deltas, timings)
+    report = _verify(ff, plan, cache, lut, backend, work, out_mp4, deltas, timings)
     timings["Kiểm tra (tổng)"] = time.perf_counter() - t0
     say("Đang ghi báo cáo ...")
     verify.write_report(report, report_path)
@@ -401,6 +417,7 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
     if getattr(args, "no_usage", False):  # tools/dryrun_3h.py: engine test, never published
         say("Không ghi lịch sử dùng clip (chạy thử engine).")
         shutil.rmtree(work, ignore_errors=True)
+        sources.remove_cache(settings, req.name)
         say(f"KẾT QUẢ: ĐẠT. Thành phẩm trong {out_dir}")
         return EXIT_OK
     try:
@@ -410,8 +427,20 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
         say(f"Cảnh báo: không ghi được lịch sử dùng clip vào {settings.shared_dir} ({e}). "
             "Video vẫn ĐẠT; báo người quản lý để các video sau không chọn lại các clip này.")
     shutil.rmtree(work, ignore_errors=True)
+    sources.remove_cache(settings, req.name)
     say(f"KẾT QUẢ: ĐẠT. Thành phẩm trong {out_dir}")
     return EXIT_OK
+
+
+def _catalog_sizes(settings) -> dict[str, int]:
+    """Size of every clip as the catalog of this machine has it ({} without a catalog)."""
+    if not Path(settings.cache_db).is_file():
+        return {}
+    cat = Catalog(settings.cache_db)
+    try:
+        return {r.clip_id: r.size for r in cat.all()}
+    finally:
+        cat.close()
 
 
 def _report_passed(path: Path) -> bool:
@@ -422,7 +451,7 @@ def _report_passed(path: Path) -> bool:
         return False
 
 
-def _verify(ff, plan, clone_root, lut, backend, work, out_mp4, deltas,
+def _verify(ff, plan, src_root, lut, backend, work, out_mp4, deltas,
             timings: dict[str, float] | None = None) -> verify.VerifyReport:
     timings = timings if timings is not None else {}
     notes: list[str] = []
@@ -430,7 +459,7 @@ def _verify(ff, plan, clone_root, lut, backend, work, out_mp4, deltas,
     say("Đang dựng bản tham chiếu VMAF ...")
     t0 = time.perf_counter()
     try:
-        ref = verify.render_vmaf_reference(ff, plan, clone_root, lut, backend, work / "vmaf")
+        ref = verify.render_vmaf_reference(ff, plan, src_root, lut, backend, work / "vmaf")
     except (verify.VerifyError, FFmpegError) as e:
         notes.append(f"Không dựng được bản tham chiếu VMAF: {e}")
     timings["Bản tham chiếu VMAF"] = time.perf_counter() - t0
