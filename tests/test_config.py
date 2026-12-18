@@ -25,8 +25,8 @@ def test_load_settings_resolves_relative_paths_and_defaults(tmp_path):
     assert s.weights == Weights()
     assert s.weights.min_tech_score == 40.0
     assert s.source_cache is None
-    toml.write_text(toml.read_text(encoding="utf-8") + 'source_cache = "E:/nguon"
-', encoding="utf-8")
+    toml.write_text(toml.read_text(encoding="utf-8") + 'source_cache = "E:/nguon"\n',
+                    encoding="utf-8")
     assert load_settings(toml).source_cache == Path("E:/nguon")
 
 
