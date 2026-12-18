@@ -11,10 +11,16 @@ driver mới, và trình duyệt Edge hoặc Chrome (Windows có sẵn Edge).
 
 3. Bấm đúp  "PianoFlow Dung video.bat"  để mở ứng dụng.
 
-4. Lần đầu, ứng dụng mở phần Cài đặt. Khai hai thứ rồi bấm Lưu:
-     - Thư mục dữ liệu của máy chủ: thư mục mà máy chủ clone chia sẻ qua mạng,
+4. Lần đầu, ứng dụng mở phần Cài đặt. Khai các ô sau rồi bấm Lưu:
+     - Thư mục dữ liệu của máy chủ: thư mục mà máy chủ chia sẻ qua mạng,
        ví dụ  \\MAY-CHU\PianoFlow
      - Thư mục xuất video: nên nằm trên ổ SSD, còn trống ít nhất 130 GB cho video 3 giờ.
+     - Thư mục footage trên NAS (theo máy này): thư mục footage như MÁY NÀY nhìn thấy.
+       Ổ mạng có thể khác chữ cái với máy chủ (máy chủ là Y:, máy này là W: chẳng hạn).
+       Video được dựng từ file gốc trong thư mục này, nên ô này phải đúng.
+     - Thư mục chứa nguồn tạm: nơi app chép file gốc về trước khi dựng. Để trống thì
+       app dùng thư mục _nguon-tam trong thư mục xuất video. Cần ổ nhanh, còn trống
+       khoảng 60-140 GB cho mỗi giờ footage (footage ProRes nặng nhất).
 
 5. Ở màn hình "Dựng video": đặt tên, chọn thời lượng, chọn thư mục nhạc trên máy mình,
    chọn LUT nếu cần, tích các chủ đề, rồi bấm "Lập timeline".
@@ -58,6 +64,18 @@ driver mới, và trình duyệt Edge hoặc Chrome (Windows có sẵn Edge).
         Tool đặt phần đẹp lên đầu và tự lập lại các lượt trộn phía sau cho đủ thời lượng.
    Nhạc đặt trong file phần đẹp không được dùng; nhạc vẫn xếp ở phần Nhạc của ứng dụng.
 
+   TẢI NGUỒN (tự chạy khi bấm "Dựng video"):
+   Video được dựng từ FILE GỐC, không qua bản nén trung gian nào. Trước khi dựng, app
+   chép các file gốc của video từ NAS về thư mục chứa nguồn tạm của máy này và hiện
+   số GB đã chép, tốc độ, thời gian còn lại. Một clip dùng lại ở nhiều lượt trộn chỉ
+   tải một lần. App kiểm tra trước khi chép: NAS mở được không, có file nào bị thiếu
+   hay đã đổi không, ổ đĩa có đủ chỗ không; thiếu gì thì dừng ngay và nói rõ.
+   Bị ngắt giữa chừng (mất mạng, bấm Dừng): bấm "Dựng video" lại, app chỉ chép phần
+   còn thiếu. Dựng xong và ĐẠT thì app tự xóa nguồn tạm của video đó; chưa đạt thì
+   giữ lại để lần sau không phải tải lại. App không bao giờ ghi hay xóa gì trên NAS.
+   Footage ProRes dựng chậm hơn footage H.264 (khoảng 2 lần thời lượng video mỗi giờ
+   trên máy RTX 5060), vì ProRes phải giải mã bằng CPU.
+
 7. Khi xong, ứng dụng báo ĐẠT hoặc báo lỗi. Bấm "Mở thư mục video" để lấy file .mp4.
    Trong thư mục đó còn có file báo cáo và file .xml để mở timeline trong Premiere hoặc
    DaVinci Resolve (file .xml đang được hoàn thiện, chưa nên dựa vào).
@@ -65,6 +83,9 @@ driver mới, và trình duyệt Edge hoặc Chrome (Windows có sẵn Edge).
 Dừng giữa chừng: bấm Dừng. Vào "Video đã dựng", bấm "Duyệt" ở video đó rồi bấm "Dựng video"
 là làm tiếp từ chỗ đã xong.
 Danh sách chủ đề trống: máy chủ chưa chạy xong lượt nào, hoặc địa chỉ máy chủ sai.
+Báo "Không truy cập được thư mục footage trên NAS": mở lại ổ mạng, hoặc sửa ô "Thư mục
+footage trên NAS" trong Cài đặt cho đúng với máy này.
+Máy chủ và mọi máy render phải dùng cùng một bản PianoFlow (từ bản 0.7.0).
 
 Nếu bấm đúp mà không thấy cửa sổ nào hiện ra: xem file  pianoflow_app_loi.log  trong thư mục
 này và gửi cho người hỗ trợ.

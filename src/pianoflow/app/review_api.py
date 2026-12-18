@@ -401,10 +401,14 @@ class ReviewMixin:
             item = plan.items[int(data.get("index", -1))]
         except (IndexError, TypeError, ValueError):
             raise UserError("Clip không còn trong timeline.") from None
-        clone = Path(settings.clone_root) / item.clone_rel
-        if not clone.is_file():
-            raise UserError(f"Không đọc được file clone: {clone}")
-        os.startfile(str(clone))  # noqa: S606 - a clone file of this tool, opened in the player
+        # the copy on this machine once the video has been fetched, else the original on the NAS
+        src = sources.cache_dir(settings, name) / sources.local_name(item)
+        if not src.is_file():
+            src = sources.resolver(settings)(item.rel_path)
+        if not src.is_file():
+            raise UserError(f"Không đọc được file nguồn: {src}. Kiểm tra ổ mạng và ô “Thư mục "
+                            "footage trên NAS” trong phần Cài đặt.")
+        os.startfile(str(src))  # noqa: S606 - a footage file of the library, opened in the player
         return {}
 
     def _render_start(self, data: dict) -> dict:
@@ -465,7 +469,8 @@ class ReviewMixin:
         return None
 
     def _thumb(self, clip_id: str) -> bytes | None:
-        """Small still of a clip, taken from its clone once and kept in the app folder."""
+        """Small still of a clip, taken once from its original on the NAS (one frame is
+        read) and kept in the app folder."""
         f = home() / "cache" / "thumbs" / f"{clip_id}.jpg"
         try:
             return f.read_bytes()
@@ -478,9 +483,9 @@ class ReviewMixin:
                 rec = cat.get(clip_id)
             finally:
                 cat.close()
-            if rec is None or not rec.clone_rel:
+            if rec is None:
                 return None
-            clone = Path(settings.clone_root) / rec.clone_rel
+            clone = sources.resolver(settings)(rec.rel_path)
             f.parent.mkdir(parents=True, exist_ok=True)
             tmp = f.with_name(f"{clip_id}.{threading.get_ident()}.tmp.jpg")
             at = max(0.0, min(rec.duration / 2, rec.duration - 1.0))

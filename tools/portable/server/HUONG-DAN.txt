@@ -1,39 +1,43 @@
-PIANOFLOW - MÁY CHỦ (bản cho máy chủ clone, chỉ cài trên MỘT máy)
-==================================================================
+PIANOFLOW - MÁY CHỦ (chỉ cài trên MỘT máy)
+==========================================
 
-Máy chủ là máy duy nhất đọc footage gốc trên NAS. Nó tạo bản clone nhẹ của từng clip, chấm
-điểm, rồi gửi danh sách clip cho các máy render. Không cần cài gì thêm. Máy cần: Windows
-10/11 64-bit, card NVIDIA có driver mới, ổ đĩa nhanh và lớn (toàn bộ thư viện cần khoảng
-1,2 TB), và mở được ổ mạng chứa footage.
+Máy chủ quét thư viện footage trên NAS, chấm điểm từng clip, rồi gửi danh sách clip cho các
+máy render. Nó KHÔNG còn nén lại footage: mỗi máy render tự chép file gốc của video mình
+dựng từ NAS về ổ của máy đó. Không cần cài gì thêm. Máy cần: Windows 10/11 64-bit và mở
+được ổ mạng chứa footage. Thư mục dữ liệu của máy chủ rất nhẹ (chỉ chứa danh mục clip và
+đánh giá của nhóm), không cần ổ lớn.
 
 1. Giải nén ra một thư mục có đường dẫn ngắn, ví dụ D:\PianoFlowServer.
 
-2. Bấm đúp  kiem-tra-may.bat  một lần để chắc card của máy dùng được.
+2. Bấm đúp  kiem-tra-may.bat  một lần để chắc máy chạy được ffmpeg đi kèm.
 
 3. Bấm đúp  "PianoFlow May chu.bat"  để mở ứng dụng.
 
 4. Lần đầu, ứng dụng mở phần Cài đặt. Khai rồi bấm Lưu:
      - Thư mục footage gốc trên NAS, ví dụ  Y:\4K Piano
-     - Thư mục dữ liệu của máy chủ, ví dụ  E:\PianoFlow  (trên ổ NVMe lớn)
-     - Giới hạn tốc độ đọc NAS (mặc định 20 MB/giây)
+     - Thư mục dữ liệu của máy chủ, ví dụ  E:\PianoFlow
 
 5. CHIA SẺ thư mục dữ liệu đó qua mạng cho các máy render (chuột phải thư mục > Properties
-   > Sharing). Các máy render cần quyền đọc thư mục "clones" và quyền đọc + ghi thư mục
-   "shared". Địa chỉ chia sẻ (ví dụ \\MAY-CHU\PianoFlow) là thứ các bạn edit khai trong
-   phần Cài đặt của máy mình.
+   > Sharing). Các máy render cần quyền đọc + ghi thư mục "shared". Địa chỉ chia sẻ (ví dụ
+   \\MAY-CHU\PianoFlow) là thứ các bạn edit khai trong phần Cài đặt của máy mình.
 
-6. Bật công tắc "Tự động ban đêm". Mỗi đêm từ 22h đến 7h máy chủ tự làm việc.
-   Muốn chạy thử ngay thì bấm "Chạy ngay" (sẽ đọc NAS trong giờ làm việc).
+6. Ở trang Tổng quan, tích các thư mục footage cần chuẩn bị rồi bấm "Chạy ngay".
+   Máy chủ quét các thư mục đó, chấm điểm clip mới, và gửi danh sách clip.
+   Clip chấm điểm xong là các máy render dùng được ngay.
+   Muốn máy tự làm mỗi đêm (từ 22h đến 7h) thì bật công tắc "Tự động ban đêm".
 
 LƯU Ý
+  - Mọi máy render cũng phải mở được thư mục footage trên NAS (chỉ cần quyền đọc), vì video
+    được dựng từ file gốc. Ổ mạng trên máy render có thể mang chữ cái khác máy chủ.
+  - Máy chủ và các máy render phải dùng cùng một bản PianoFlow (từ bản 0.7.0). Máy render
+    bản cũ sẽ không thấy clip mới.
   - Có thể đóng cửa sổ bằng dấu X: máy chủ vẫn chạy nền. Mở lại file .bat để xem.
     Chỉ bấm "Thoát" khi muốn dừng hẳn.
-  - Máy phải bật qua đêm và không được ngủ (tắt chế độ Sleep trong Windows).
-  - Sau khi khởi động lại máy, phải mở lại ứng dụng thì nó mới tự chạy ban đêm.
-  - Clone toàn bộ thư viện (khoảng 8.800 clip) mất nhiều đêm. Các máy render dùng được
-    ngay những chủ đề đã clone xong sau mỗi lượt.
-  - Nếu một lượt bị dừng giữa chừng, vài clip có thể bị đánh dấu lỗi sai: bấm
-    "Thử lại các clip lỗi" ở ô "Clone lỗi".
+  - Dùng "Tự động ban đêm" thì máy phải bật qua đêm và không được ngủ (tắt chế độ Sleep
+    trong Windows). Sau khi khởi động lại máy, phải mở lại ứng dụng.
+  - Chấm điểm chỉ đọc vài khung hình của mỗi clip nên NAS gần như không bị ảnh hưởng.
+  - Thư mục con "clones" trong thư mục dữ liệu (bản nén footage của các bản trước) không
+    còn được dùng. Có thể xóa tay để lấy lại ổ đĩa sau khi mọi máy đã lên bản mới.
 
 Nếu bấm đúp mà không thấy cửa sổ nào hiện ra: xem file  pianoflow_app_loi.log  trong thư mục
 này và gửi cho người hỗ trợ.

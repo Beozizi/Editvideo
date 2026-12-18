@@ -29,7 +29,7 @@ from .review import refresh
 from .spec import AUDIO_EXT, DISSOLVE_S, VIDEO_EXT
 
 MIN_ITEM_S = 2 * DISSOLVE_S + 0.5   # the render needs a body between two dissolves
-TAIL_SAFETY_S = 0.1                 # never ask for the very last frames of a clone
+TAIL_SAFETY_S = 0.1                 # never ask for the very last frames of a clip
 PROBLEMS_MAX = 25
 
 

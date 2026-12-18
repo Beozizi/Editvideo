@@ -45,7 +45,7 @@
         <div class="note warn" id="setup-note" style="display:none">Lần đầu dùng: hãy mở <b>Cài đặt</b> và khai thư mục của máy chủ và thư mục xuất video.</div>
         <div class="stats">
           <div class="stat"><div class="label">Thư mục sẵn sàng</div><div class="value" id="st-topics">–</div>
-            <div class="foot">Đã có bản clone</div><div class="sub">Chọn ở bảng bên dưới</div></div>
+            <div class="foot">Đã quét và chấm điểm</div><div class="sub">Chọn ở bảng bên dưới</div></div>
           <div class="stat"><div class="label">Clip sẵn sàng</div><div class="value" id="st-clips">–</div>
             <div class="foot">Dùng được để dựng</div><div class="sub">Tất cả thư mục</div></div>
           <div class="stat"><div class="label">Tổng footage</div><div class="value" id="st-footage">–</div>
@@ -226,14 +226,19 @@
             <div class="field"><label for="s-server">Thư mục dữ liệu của máy chủ</label>
               <div class="with-btn"><input class="input" id="s-server" placeholder="\\MAY-CHU\PianoFlow" autocomplete="off">
                 <button class="btn" id="pick-server">Chọn…</button></div>
-              <span class="hint">Thư mục mà máy chủ clone chia sẻ qua mạng. Nếu mỗi thư mục footage được clone vào một thư mục con riêng (Alps, Bavaria, ...), hãy chọn thư mục chung chứa chúng: app gom tất cả lại.</span></div>
+              <span class="hint">Thư mục mà máy chủ chia sẻ qua mạng. Nếu mỗi thư mục footage được máy chủ làm vào một thư mục con riêng (Alps, Bavaria, ...), hãy chọn thư mục chung chứa chúng: app gom tất cả lại.</span></div>
             <div class="field"><label for="s-output">Thư mục xuất video</label>
               <div class="with-btn"><input class="input" id="s-output" placeholder="D:\PianoFlow\Video" autocomplete="off">
                 <button class="btn" id="pick-output">Chọn…</button></div>
               <span class="hint">Nên là ổ SSD, còn trống ít nhất 130 GB cho một video 3 giờ.</span></div>
-            <div class="field"><label for="s-library">Thư mục footage gốc trên NAS</label>
-              <input class="input" id="s-library" placeholder="Y:/4K Piano" autocomplete="off">
-              <span class="hint">Chỉ dùng cho file XML (mở lại timeline trong Premiere / DaVinci Resolve).</span></div>
+            <div class="field"><label for="s-library">Thư mục footage trên NAS (theo máy này)</label>
+              <div class="with-btn"><input class="input" id="s-library" placeholder="W:\4K Piano" autocomplete="off">
+                <button class="btn" id="pick-library">Chọn…</button></div>
+              <span class="hint">Video được dựng từ file gốc trong thư mục này. Chọn đúng thư mục footage như máy này nhìn thấy (ổ mạng có thể khác chữ cái với máy chủ, ví dụ máy chủ là Y: còn máy này là W:).</span></div>
+            <div class="field"><label for="s-cache">Thư mục chứa nguồn tạm</label>
+              <div class="with-btn"><input class="input" id="s-cache" placeholder="Để trống: thư mục _nguon-tam trong thư mục xuất video" autocomplete="off">
+                <button class="btn" id="pick-cache">Chọn…</button></div>
+              <span class="hint">Khi bấm Dựng video, app chép file gốc của video từ NAS về đây rồi mới dựng; dựng xong và ĐẠT thì tự xóa. Cần ổ nhanh, còn trống khoảng 60–140 GB cho mỗi giờ footage (footage ProRes nặng nhất).</span></div>
             <button class="btn primary" id="save-settings">Lưu cài đặt</button>
           </div>
         </div>
@@ -303,7 +308,7 @@ function renderTopics() {
   const empty = $("#topic-empty");
   empty.style.display = rows.length ? "none" : "";
   empty.textContent = topics.length ? "Không có thư mục nào khớp." :
-    "Chưa có thư mục nào. Máy chủ cần clone xong ít nhất một thư mục, rồi bấm “Cập nhật danh sách clip”.";
+    "Chưa có thư mục nào. Máy chủ cần chạy xong ít nhất một lượt, rồi bấm “Cập nhật danh sách clip”.";
   renderSummary();
 }
 
@@ -346,7 +351,8 @@ function render(s) {
     settingsLoaded = true;
     $("#s-server").value = s.settings.server_dir.replaceAll("/", "\\");
     $("#s-output").value = s.settings.output_root.replaceAll("/", "\\");
-    $("#s-library").value = s.settings.library_root;
+    $("#s-library").value = s.settings.library_root.replaceAll("/", "\\");
+    $("#s-cache").value = (s.settings.source_cache || "").replaceAll("/", "\\");
   }
   if (!formLoaded) {
     formLoaded = true;
@@ -425,6 +431,8 @@ function wire() {
   $("#pick-lut").onclick = () => pickInto($("#f-lut"), "file");
   $("#pick-server").onclick = () => pickInto($("#s-server"), "folder");
   $("#pick-output").onclick = () => pickInto($("#s-output"), "folder");
+  $("#pick-library").onclick = () => pickInto($("#s-library"), "folder");
+  $("#pick-cache").onclick = () => pickInto($("#s-cache"), "folder");
   $("#start").onclick = () => startPlan(false);
   $("#job-review").onclick = () => openReview(lastState.last_name);
   wireReview();
@@ -440,7 +448,8 @@ function wire() {
   };
   $("#save-settings").onclick = async () => {
     const r = await act(() => api("settings", { server_dir: $("#s-server").value,
-      output_root: $("#s-output").value, library_root: $("#s-library").value }));
+      output_root: $("#s-output").value, library_root: $("#s-library").value,
+      source_cache: $("#s-cache").value }));
     if (!r) return;
     if (r.warning) toast("Đã lưu cài đặt, nhưng: " + r.warning, "fail");
     else { toast("Đã lưu cài đặt và lấy danh sách clip."); showView("make"); }

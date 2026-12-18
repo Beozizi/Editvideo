@@ -1,4 +1,4 @@
-"""Catalog distribution: the clone server publishes a snapshot, render machines pull it.
+"""Catalog distribution: the server publishes a snapshot, render machines pull it.
 
 The server keeps the live catalog (cache_db). ``publish_catalog`` writes a consistent
 single-file copy into the shared folder; ``sync_catalog`` on a render machine copies that
@@ -33,14 +33,14 @@ LIBRARY_NOTE = "thu-vien.txt"
 
 
 def write_library_root(shared_dir: Path, library_root: Path) -> None:
-    """Clone server: tell the render machines which folder the clip paths are relative to."""
+    """Server: tell the render machines which folder the clip paths are relative to."""
     d = Path(shared_dir) / PUBLISH_SUBDIR
     d.mkdir(parents=True, exist_ok=True)
     (d / LIBRARY_NOTE).write_text(str(library_root), encoding="utf-8")
 
 
 def source_root(shared_dir: Path, fallback: Path) -> Path:
-    """Folder of the original clips as the clone server last published it; the render
+    """Folder of the original clips as the server last published it; the render
     machine's own setting when the server has not said (older server version)."""
     try:
         text = (Path(shared_dir) / PUBLISH_SUBDIR / LIBRARY_NOTE).read_text(encoding="utf-8").strip()
@@ -102,8 +102,8 @@ def _read_stamp(cache_db: Path) -> dict:
 
 
 def find_stores(shared_dir: Path) -> list[tuple[str, Path]]:
-    """Clone stores a render machine reads: the configured data folder itself (name "")
-    and every folder directly inside it that is a clone store of its own. Editors clone
+    """Catalog stores a render machine reads: the configured data folder itself (name "")
+    and every folder directly inside it that is a store of its own. Editors prepare
     one footage folder at a time, each into its own folder below a common one."""
     shared_dir = Path(shared_dir)
     root = shared_dir.parent
@@ -121,7 +121,7 @@ def _file_key(row: dict) -> tuple[str, int]:
 
 
 def _merged_rows(stores: list[tuple[str, Path]], shared_name: str) -> list[dict]:
-    """Rows of all stores as one catalog. Clips of a sub-store get absolute clone and
+    """Rows of all stores as one catalog. Clips of a sub-store get absolute (legacy) clone and
     source paths (joining them to the configured roots leaves them unchanged). The same
     file in two stores is kept once, a scored copy first."""
     rows: list[dict] = []
@@ -161,7 +161,7 @@ def _merged_rows(stores: list[tuple[str, Path]], shared_name: str) -> list[dict]
 
 def sync_catalog(shared_dir: Path, cache_db: Path) -> bool:
     """Copy the published snapshot over the local catalog when it changed; with several
-    clone stores in the data folder (see find_stores) the local catalog holds all of them.
+    stores in the data folder (see find_stores) the local catalog holds all of them.
 
     Returns True when a new copy was taken, False when the local copy is already current.
     """

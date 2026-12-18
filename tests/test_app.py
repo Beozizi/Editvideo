@@ -177,7 +177,8 @@ def test_render_app_first_run_then_settings_gives_topics(render_app, tmp_path):
     server = _published_catalog(tmp_path)
     out = app.post("settings", {"server_dir": str(server), "output_root": str(tmp_path / "out"),
                                 "library_root": ""})
-    assert out == {}
+    # nothing is refused, but the footage folder of this machine is not there: told at once
+    assert list(out) == ["warning"] and "chưa mở được thư mục footage" in out["warning"]
     s = load_settings(home / "config.toml")
     assert s.clone_root == server / "clones" and s.shared_dir == server / "shared"
     assert s.cache_db == home / "cache" / "pianoflow.db" and s.library_root.name == "4K Piano"
@@ -425,6 +426,79 @@ def test_start_asks_before_replacing_an_existing_timeline(render_app, tmp_path):
     form = {"name": "V1", "topics": ["Alps"], "duration": "0:01:30", "music": str(music_dir)}
     assert app.post("start", form) == {"exists": True}
     assert app.job.snapshot()["running"] is False
+
+
+def test_render_settings_keep_the_source_folder_and_the_local_footage_folder(render_app, tmp_path):
+    from pathlib import Path
+
+    app, home = render_app
+    server = _published_catalog(tmp_path)
+    base = {"server_dir": str(server), "output_root": str(tmp_path / "out"),
+            "library_root": "W:/4K Piano"}
+    app.post("settings", {**base, "source_cache": str(tmp_path / "ssd")})
+    s = load_settings(home / "config.toml")
+    assert s.source_cache == tmp_path / "ssd" and s.library_root == Path("W:/4K Piano")
+    view = app.state()["settings"]
+    assert view["source_cache"] == norm_path(str(tmp_path / "ssd"))
+    assert view["library_root"] == "W:/4K Piano"
+    app.post("settings", {**base, "source_cache": ""})
+    assert load_settings(home / "config.toml").source_cache is None
+    assert app.state()["settings"]["source_cache"] == ""
+
+
+def test_thumb_and_clip_preview_read_the_original(render_app, tmp_path, monkeypatch):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from pianoflow.app import review_api
+
+    app, home = render_app
+    _review_setup(app, tmp_path)
+    raw = (home / "config.toml").read_text(encoding="utf-8")
+    nas = tmp_path / "nas" / "4K Piano"
+    lines = [f'library_root = "{nas.as_posix()}"' if ln.startswith("library_root") else ln
+             for ln in raw.splitlines()]
+    (home / "config.toml").write_text(chr(10).join(lines) + chr(10), encoding="utf-8")
+    seen = []
+
+    def fake_run(cmd, **k):
+        seen.append(Path(cmd[cmd.index("-i") + 1]))
+        Path(cmd[-1]).write_bytes(b"jpg")
+        return SimpleNamespace(returncode=0)
+
+    monkeypatch.setattr(review_api.subprocess, "run", fake_run)
+    assert app.get("/thumb/id0.jpg")[0] == b"jpg"
+    assert seen == [nas / "Alps" / "c0.mov"]
+
+    opened = []
+    monkeypatch.setattr(review_api.os, "startfile", lambda p: opened.append(Path(p)), raising=False)
+    with pytest.raises(UserError, match="Không đọc được file nguồn"):
+        app.post("plan_open_clip", {"name": "V1", "index": 0})
+    plan = json.loads((tmp_path / "out" / "_kehoach" / "V1.json").read_text(encoding="utf-8"))
+    first = plan["items"][0]
+    src = nas / first["rel_path"]
+    src.parent.mkdir(parents=True)
+    src.write_bytes(b"nas")
+    app.post("plan_open_clip", {"name": "V1", "index": 0})
+    local = tmp_path / "out" / "_nguon-tam" / "V1" / (first["clip_id"] + ".mov")
+    local.parent.mkdir(parents=True)
+    local.write_bytes(b"local")
+    app.post("plan_open_clip", {"name": "V1", "index": 0})
+    assert opened == [src, local]     # the local copy is preferred once it exists
+
+
+def test_no_user_text_mentions_clones():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    files = [*(root / "src" / "pianoflow" / "app" / "static").glob("*.*"),
+             *(root / "tools" / "portable").rglob("*.txt"),
+             *(root / "tools" / "portable").rglob("*.bat")]
+    assert len(files) > 6
+    # the one allowed mention: the name of the old folder a manager may delete by hand
+    hits = [f.name for f in files
+            if "clone" in f.read_text(encoding="utf-8", errors="replace").replace('"clones"', "").lower()]
+    assert hits == []
 
 
 def test_extra_get_routes(render_app, tmp_path):

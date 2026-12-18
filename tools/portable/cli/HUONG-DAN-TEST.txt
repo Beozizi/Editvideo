@@ -24,27 +24,26 @@ BƯỚC 2 - SỬA FILE config.toml
 Mở config.toml bằng Notepad và sửa các đường dẫn theo ghi chú trong file.
 Trong giai đoạn này có hai vai trò máy:
 
-  MÁY CLONE (1 máy): là máy duy nhất đọc footage gốc trên NAS. Chạy scan, clone, score
-                     và plan (lập kế hoạch video).
-  MÁY RENDER:        chỉ chạy render. Đọc bản clone từ máy clone qua mạng.
+  MÁY CHỦ (1 máy):   quét và chấm điểm footage trên NAS. Chạy scan, score và plan
+                     (lập kế hoạch video).
+  MÁY RENDER:        chạy render. Tự chép file gốc của video từ NAS về máy rồi dựng,
+                     nên library_root trong config.toml phải đúng với máy đó.
 
 Lưu ý quan trọng: file kế hoạch ghi đường dẫn đầy đủ tới nhạc và file LUT theo cách
-MÁY CLONE nhìn thấy. Vì vậy nhạc và LUT phải nằm ở cùng một đường dẫn trên máy clone và
+MÁY CHỦ nhìn thấy. Vì vậy nhạc và LUT phải nằm ở cùng một đường dẫn trên máy chủ và
 máy render (ví dụ cùng là ổ mạng Y:\Nhac\Piano), nếu không máy render sẽ báo không tìm
 thấy file.
 
-Muốn test nhanh trên MỘT máy thì cho máy đó làm cả hai vai trò: để nguyên clone_root,
+Muốn test nhanh trên MỘT máy thì cho máy đó làm cả hai vai trò: để nguyên các dòng
 shared_dir, cache_db, output_root như mặc định.
 
 
-BƯỚC 3 - TRÊN MÁY CLONE
-------------------------
-  pianoflow scan
-  pianoflow clone --limit 200
+BƯỚC 3 - TRÊN MÁY CHỦ
+----------------------
+  pianoflow scan --only "TÊN THƯ MỤC CHỦ ĐỀ"
   pianoflow score
 
-"--limit 200" chỉ clone 200 clip để test nhanh; bỏ đi thì clone toàn bộ thư viện (rất lâu).
-Clone toàn bộ nên chạy ban đêm:  pianoflow clone --night-only
+"--only" chỉ quét một thư mục để test nhanh; bỏ đi thì quét toàn bộ thư viện.
 
 Lập kế hoạch một video (ví dụ 20 phút để test):
 
@@ -53,7 +52,7 @@ Lập kế hoạch một video (ví dụ 20 phút để test):
 
   --topics : tên thư mục con cấp 1 trong thư viện footage, nhiều chủ đề cách nhau dấu phẩy
   --lut    : (tùy chọn) file LUT .cube
-  Nếu báo "thiếu" footage: clone thêm clip, thêm chủ đề, hoặc giảm --duration.
+  Footage ít hơn thời lượng thì tool tự chiếu lại footage theo từng lượt trộn.
 
 
 BƯỚC 4 - TRÊN MÁY RENDER
@@ -75,8 +74,8 @@ LỖI ĐÃ BIẾT TRONG BẢN NÀY
    Các mục khác trong báo cáo vẫn tin được.
 2. Bước "Đang ghép các đoạn và âm thanh" rất chậm trên ổ HDD (khoảng 35 phút cho video
    3 giờ). Hãy để output_root trên ổ SSD.
-3. Nếu lệnh clone bị dừng giữa chừng, vài clip có thể bị đánh dấu lỗi sai. Chạy:
-   pianoflow clone --retry-failed
+3. Lệnh render chép file gốc từ NAS về thư mục output\_nguon-tam trước khi dựng; cần ổ còn
+   trống khoảng 60-140 GB cho mỗi giờ footage. Dựng xong và ĐẠT thì thư mục đó tự xóa.
 
 
 CẦN GỬI LẠI SAU KHI TEST

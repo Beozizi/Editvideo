@@ -1,6 +1,6 @@
 """PianoFlow - Dựng video: the app editors use on a render machine.
 
-Fill in one form and press "Lập timeline": the app fetches the clip list from the clone
+Fill in one form and press "Lập timeline": the app fetches the clip list from the
 server and lays out clips and music. The editor reviews that timeline (order of the clips,
 order of the tracks, every join between two tracks), then presses "Dựng video" to render
 and check it. Start with ``python -m pianoflow.app.render_app``.
@@ -13,6 +13,7 @@ import threading
 import time
 from pathlib import Path
 
+from .. import sources
 from ..catalogsync import CatalogSyncError, sync_catalog, topic_stats
 from ..cli import parse_duration
 from ..config import load_settings
@@ -57,12 +58,14 @@ class RenderApp(ReviewMixin):
         server_dir = clone_root.rsplit("/", 1)[0] if clone_root.endswith("/clones") else clone_root
         return {"server_dir": server_dir if self.configured() else "",
                 "output_root": norm_path(raw.get("output_root", "")) if self.configured() else "",
-                "library_root": norm_path(raw.get("library_root", "")) or "Y:/4K Piano"}
+                "library_root": norm_path(raw.get("library_root", "")) or "Y:/4K Piano",
+                "source_cache": norm_path(raw.get("source_cache", ""))}
 
     def _save_settings(self, data: dict) -> dict:
         server_dir = norm_path(data.get("server_dir", ""))
         output_root = norm_path(data.get("output_root", ""))
         library_root = norm_path(data.get("library_root", "")) or "Y:/4K Piano"
+        source_cache = norm_path(data.get("source_cache", ""))
         if not server_dir:
             raise UserError("Chưa nhập thư mục dữ liệu của máy chủ.")
         if not output_root:
@@ -73,20 +76,37 @@ class RenderApp(ReviewMixin):
             Path(output_root).mkdir(parents=True, exist_ok=True)
         except OSError as e:
             raise UserError(f"Không tạo được thư mục xuất video {output_root}: {e}") from e
+        if source_cache:
+            try:
+                Path(source_cache).mkdir(parents=True, exist_ok=True)
+            except OSError as e:
+                raise UserError(f"Không tạo được thư mục chứa nguồn tạm {source_cache}: {e}") from e
         raw = self._raw()
-        write_config(config_path(), {
+        paths = {
             "ffmpeg_dir": norm_path(raw.get("ffmpeg_dir", "")) or "ffmpeg",
             "library_root": library_root,
             "clone_root": server_dir + "/clones",
             "shared_dir": server_dir + "/shared",
             "cache_db": norm_path(raw.get("cache_db", "")) or "cache/pianoflow.db",
             "output_root": output_root,
-        }, nas_read_limit=raw.get("nas_read_limit_mbps"), machine_name=raw.get("machine_name"))
+        }
+        if source_cache:  # empty: the default folder below the output folder
+            paths["source_cache"] = source_cache
+        write_config(config_path(), paths, nas_read_limit=raw.get("nas_read_limit_mbps"),
+                     machine_name=raw.get("machine_name"))
         self._videos = (0.0, [])
         try:
             self._sync()
         except UserError as e:
             return {"warning": str(e)}
+        try:
+            footage = sources.footage_root(load_settings(config_path()))
+            if not footage.is_dir():
+                return {"warning": f"máy này chưa mở được thư mục footage {footage}. Kiểm tra ổ "
+                                   "mạng và ô “Thư mục footage trên NAS”; nếu sai, video sẽ "
+                                   "không tải được nguồn."}
+        except OSError:
+            pass
         return {}
 
     def _sync(self) -> bool:

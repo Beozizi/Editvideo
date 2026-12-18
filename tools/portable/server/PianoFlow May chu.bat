@@ -1,5 +1,5 @@
 @echo off
-rem Opens the PianoFlow clone-server app. Uses the bundled Python and ffmpeg.
+rem Opens the PianoFlow server app. Uses the bundled Python and ffmpeg.
 cd /d "%~dp0"
 set "PIANOFLOW_HOME=%~dp0."
 set "PYTHONHOME="

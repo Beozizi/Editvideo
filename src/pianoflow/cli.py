@@ -132,7 +132,7 @@ def cmd_score(args) -> int:
 # ------------------------------------------------------------------ publish / sync
 
 def cmd_publish(args) -> int:
-    """Clone server: put a snapshot of the catalog in the shared folder for render machines."""
+    """Server: put a snapshot of the catalog in the shared folder for render machines."""
     settings = _settings(args)
     dst = publish_catalog(settings.cache_db, settings.shared_dir)
     write_library_root(settings.shared_dir, settings.library_root)

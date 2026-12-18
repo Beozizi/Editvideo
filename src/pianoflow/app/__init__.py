@@ -1,3 +1,3 @@
-"""Desktop apps (local web UI): one for the clone server, one for render machines."""
+"""Desktop apps (local web UI): one for the server, one for render machines."""
 
-APP_VERSION = "0.6.0"
+APP_VERSION = "0.7.0"
