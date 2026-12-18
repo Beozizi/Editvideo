@@ -276,7 +276,7 @@ function wire() {
   $("#pick-data").onclick = () => pickInto($("#s-data"), "folder");
   $("#save-settings").onclick = async () => {
     const r = await act(() => api("settings", { library_root: $("#s-library").value,
-      data_dir: $("#s-data").value, nas_limit: $("#s-limit").value }));
+      data_dir: $("#s-data").value }));
     if (!r) return;
     if (r.warning) toast(r.warning, "fail");
     else { toast("Đã lưu cài đặt."); showView("home"); }

@@ -133,3 +133,33 @@ def test_scan_only_chosen_folders_and_drop_folders_that_left_the_library(ff, mak
     assert sorted((r.rel_path, r.topic) for r in cat.all()) == [
         ("Hallgrimskirkja/b.mp4", "Hallgrimskirkja"), ("a.mp4", "Iceland")]
     cat.close()
+
+
+def test_scan_keeps_the_catalog_when_a_folder_could_not_be_read(ff, make_clip, tmp_path, monkeypatch):
+    # review I4: one unreadable folder must not drop its clips (and their scores)
+    import shutil
+
+    import pianoflow.catalog as c
+
+    top = tmp_path / "lib"
+    for rel in ("A/a.mp4", "B/b.mp4"):
+        (top / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(make_clip(Path(rel).stem, 1), top / rel)
+    cat = Catalog(tmp_path / "pf.db")
+    assert scan_library(ff, top, cat, [].append).added == 2
+    real = Path.iterdir
+
+    def flaky(self):
+        if self.name == "B":
+            raise OSError("mạng rớt")
+        return real(self)
+
+    monkeypatch.setattr(Path, "iterdir", flaky)
+    logs = []
+    st = scan_library(ff, top, cat, logs.append)
+    assert st.removed == 0 and len(cat.all()) == 2
+    assert any("Không đọc được thư mục" in ln for ln in logs)
+    monkeypatch.setattr(Path, "iterdir", real)
+    (top / "B" / "b.mp4").unlink()
+    assert scan_library(ff, top, cat, [].append).removed == 1
+    cat.close()

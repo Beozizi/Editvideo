@@ -20,8 +20,10 @@ _STAMP = re.compile(r"\d{4}(-\d{2}){5}")
 _DROP = {"4k", "utc", "hd", "uhd", "fps"}
 
 
-def iter_source_files(root: Path, only: set[str] | None = None) -> Iterator[Path]:
-    """only: names of the first-level folders to walk (None = all of them)."""
+def iter_source_files(root: Path, only: set[str] | None = None,
+                      errors: list[Path] | None = None) -> Iterator[Path]:
+    """only: names of the first-level folders to walk (None = all of them).
+    errors: gets every folder below root that could not be listed."""
     root = Path(root)
 
     def walk(d: Path, depth: int) -> Iterator[Path]:
@@ -29,6 +31,8 @@ def iter_source_files(root: Path, only: set[str] | None = None) -> Iterator[Path
         try:
             entries = sorted(d.iterdir(), key=lambda p: p.name.lower())
         except OSError:
+            if errors is not None:
+                errors.append(d)
             return
         for p in entries:
             name = p.name
@@ -234,7 +238,8 @@ def scan_library(ff: FFmpeg, root: Path, catalog: Catalog,
     root = Path(root)
     stats = ScanStats()
     seen: set[str] = set()
-    for path, topic in iter_library(root, only):
+    unread: list[Path] = []
+    for path, topic in iter_library(root, only, unread):
         rel = path.relative_to(root).as_posix()
         cid = clip_id_for(rel)
         seen.add(cid)
@@ -267,7 +272,13 @@ def scan_library(ff: FFmpeg, root: Path, catalog: Catalog,
             stats.updated += 1
     # only after a complete walk (a stopped scan must not look like "files are gone"), and
     # never when nothing at all was found: that is a network problem, not an empty library
-    if seen:
+    if unread:
+        # a folder that could not be listed is a network hiccup, not deleted footage: its
+        # clips (and their scores) stay, and nothing is dropped in this run
+        log(f"Không đọc được thư mục {unread[0]}"
+            + (f" (và {len(unread) - 1} thư mục khác)" if len(unread) > 1 else "")
+            + ". Lượt này không bỏ clip nào khỏi danh mục; hãy chạy lại khi NAS ổn định.")
+    elif seen:
         stats.removed = catalog.remove_missing(seen, only)
         # The same file may already be in the catalog under another path: it was scanned
         # earlier with a different library folder (e.g. the folder "Iceland" itself, now its
@@ -304,7 +315,8 @@ def list_folders(root: Path) -> tuple[list[str], bool]:
     return dirs, loose
 
 
-def iter_library(root: Path, only: set[str] | None = None) -> Iterator[tuple[Path, str]]:
+def iter_library(root: Path, only: set[str] | None = None,
+                 errors: list[Path] | None = None) -> Iterator[tuple[Path, str]]:
     """(clip path, topic) for every clip of the library.
 
     Each first-level folder is a topic (with everything below it). Clips lying directly in
@@ -312,9 +324,10 @@ def iter_library(root: Path, only: set[str] | None = None) -> Iterator[tuple[Pat
     "Iceland" often holds most of its clips loose plus a few sub-folders (real case: 295
     loose clips and one sub-folder of 11).
     only: topics to walk (None = all); the loose clips count as topic ``loose_topic(root)``.
+    errors: gets every folder below root that could not be listed.
     """
     root = Path(root)
-    for path in iter_source_files(root, only):
+    for path in iter_source_files(root, only, errors):
         yield path, topic_of(path, root)
     topic = loose_topic(root)
     if only is not None and topic not in only:

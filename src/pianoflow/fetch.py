@@ -14,10 +14,9 @@ from pathlib import Path
 from typing import Callable
 
 from .ffmpeg import Cancelled
-from .sources import local_name
+from .sources import PART_SUFFIX, local_name
 
 MARGIN_BYTES = 10 * 10**9   # kept free on the drive of the local copies
-PART_SUFFIX = ".part"
 _MISSING_SHOWN = 5
 
 
@@ -150,6 +149,18 @@ def fetch(job_list: list[FetchJob], *, reserve: dict[Path, int] | None = None,
             f"Không đủ dung lượng trên ổ chứa nguồn tạm ({cache}): cần {_gb(need)} GB (nguồn "
             f"còn phải chép {_gb(total)} GB, cộng chỗ cho video xuất và dự phòng), còn "
             f"{_gb(free)} GB. Dọn ổ hoặc đổi “Thư mục chứa nguồn tạm” trong phần Cài đặt.")
+    # the output video on another drive: refuse now, not after a long copy
+    for folder, n in (reserve or {}).items():
+        if _drive(folder) == _drive(cache):
+            continue
+        try:
+            there = shutil.disk_usage(_existing(folder)).free
+        except OSError:
+            continue  # the render checks its own folder again
+        if there < n:
+            raise FetchError(
+                f"Không đủ dung lượng trên ổ xuất video ({folder}): cần {_gb(n)} GB, còn "
+                f"{_gb(there)} GB. Dọn ổ hoặc đổi “Thư mục xuất video” trong phần Cài đặt.")
     try:
         cache.mkdir(parents=True, exist_ok=True)
     except OSError as e:

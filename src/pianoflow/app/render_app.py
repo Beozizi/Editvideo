@@ -14,7 +14,7 @@ import time
 from pathlib import Path
 
 from .. import sources
-from ..catalogsync import CatalogSyncError, sync_catalog, topic_stats
+from ..catalogsync import CatalogSyncError, source_root, sync_catalog, topic_stats
 from ..cli import parse_duration
 from ..config import load_settings
 from ..names import validate_video_name
@@ -27,6 +27,12 @@ PORT = 47821
 IDLE_EXIT_S = 120.0          # no page open and nothing running -> the app closes itself
 VIDEO_LIST_MAX = 50
 _REQUIRED = ("clone_root", "shared_dir", "output_root")
+
+
+def _inside(path: str, other: str, same_only: bool = False) -> bool:
+    """path is other, or (unless same_only) lies below it. Both are norm_path texts."""
+    a, b = path.rstrip("/").lower(), other.rstrip("/").lower()
+    return a == b or (not same_only and a.startswith(b + "/"))
 
 
 class RenderApp(ReviewMixin):
@@ -64,7 +70,9 @@ class RenderApp(ReviewMixin):
     def _save_settings(self, data: dict) -> dict:
         server_dir = norm_path(data.get("server_dir", ""))
         output_root = norm_path(data.get("output_root", ""))
-        library_root = norm_path(data.get("library_root", "")) or "Y:/4K Piano"
+        library_root = norm_path(data.get("library_root", ""))
+        if not library_root:  # blank: the folder the server scanned, as the server sees it
+            library_root = norm_path(str(source_root(Path(server_dir) / "shared", Path("Y:/4K Piano"))))
         source_cache = norm_path(data.get("source_cache", ""))
         if not server_dir:
             raise UserError("Chưa nhập thư mục dữ liệu của máy chủ.")
@@ -77,6 +85,13 @@ class RenderApp(ReviewMixin):
         except OSError as e:
             raise UserError(f"Không tạo được thư mục xuất video {output_root}: {e}") from e
         if source_cache:
+            # copies are deleted after a video passed: the folder must be one of its own
+            taken = {"thư mục xuất video": output_root, "thư mục footage": library_root,
+                     "thư mục dữ liệu của máy chủ": server_dir}
+            for what, other in taken.items():
+                if other and _inside(source_cache, other, same_only=what == "thư mục xuất video"):
+                    raise UserError(f"Thư mục chứa nguồn tạm không được là {what} (hoặc nằm "
+                                    f"trong đó): {source_cache}. Hãy chọn một thư mục riêng.")
             try:
                 Path(source_cache).mkdir(parents=True, exist_ok=True)
             except OSError as e:

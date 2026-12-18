@@ -691,3 +691,39 @@ def test_whole_timeline_import_is_one_round_and_keeps_enough_music(render_app, t
     assert [it["id"] for it in v["items"]] == [it.clip_id for it in plan.items]
     assert [(s["label"], s["at"]) for s in v["sections"]][-1] == ("Lượt 1", 0)
     assert v["beauty_count"] == 0 and v["music"]["short_s"] == 0
+
+
+def test_pages_only_use_elements_that_exist():
+    # review C1: a removed input left its reader behind and killed the Save button
+    import re
+    from pathlib import Path
+
+    static = Path(__file__).resolve().parents[1] / "src" / "pianoflow" / "app" / "static"
+    for page in ("server.html", "render.html"):
+        text = (static / page).read_text(encoding="utf-8")
+        ids = set(re.findall(r'id="([^"]+)"', text))
+        used = set(re.findall(r'[$][(]"#([A-Za-z0-9_-]+)"[)]', text))
+        assert used - ids == set(), page
+
+
+def test_render_settings_refuse_a_source_folder_that_holds_other_things(render_app, tmp_path):
+    # review C2
+    app, home = render_app
+    server = _published_catalog(tmp_path)
+    lib = tmp_path / "nas" / "4K Piano"
+    lib.mkdir(parents=True)
+    base = {"server_dir": str(server), "output_root": str(tmp_path / "out"), "library_root": str(lib)}
+    for bad in (tmp_path / "out", lib, lib / "Alps", server):
+        with pytest.raises(UserError, match="Thư mục chứa nguồn tạm"):
+            app.post("settings", {**base, "source_cache": str(bad)})
+    assert app.post("settings", {**base, "source_cache": str(tmp_path / "out" / "nguon")}) == {}
+
+
+def test_render_settings_blank_footage_folder_means_the_servers_folder(render_app, tmp_path):
+    # review I2
+    app, home = render_app
+    server = _published_catalog(tmp_path)
+    (server / "shared" / "danh-muc" / "thu-vien.txt").write_text("Z:/Kho footage", encoding="utf-8")
+    app.post("settings", {"server_dir": str(server), "output_root": str(tmp_path / "out"),
+                          "library_root": ""})
+    assert load_settings(home / "config.toml").library_root.as_posix() == "Z:/Kho footage"

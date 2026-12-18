@@ -52,3 +52,37 @@ def test_resolver_uses_the_server_note_and_the_local_folder(tmp_path):
     path_of = sources.resolver(s)
     assert path_of("Bavaria/a.mp4") == Path("W:/4K Piano/Bavaria/a.mp4")
     assert sources.footage_root(s) == LOCAL
+
+
+def test_nas_path_maps_the_server_folder_onto_a_differently_named_local_folder():
+    # review I1: the local folder need not carry the server folder's name
+    assert nas_path("Y:/4K Piano/Bavaria/b.mov", SERVER, Path("W:/Footage")) == Path("W:/Footage/Bavaria/b.mov")
+    assert nas_path("Bavaria/b.mov", SERVER, Path("W:/Footage")) == Path("W:/Footage/Bavaria/b.mov")
+    assert nas_path("Y:/4K Piano/Alps/b.mov", SERVER, Path("W:/")) == Path("W:/Alps/b.mov")
+    # a topic folder named like the local folder is not the library
+    assert nas_path("Piano/a.mov", Path("Y:/Footage"), Path("W:/Piano")) == Path("W:/Piano/Piano/a.mov")
+    # the local folder is the parent of what the server scanned
+    england = Path("Y:/4K Piano/England")
+    assert nas_path("c.mp4", england, LOCAL) == Path("W:/4K Piano/England/c.mp4")
+    assert nas_path("Y:/4K Piano/Alps/x.mov", england, LOCAL) == Path("W:/4K Piano/Alps/x.mov")
+
+
+def test_remove_cache_deletes_only_the_copies_of_this_video(tmp_path):
+    # review C2: the folder may be one the editor pointed at by mistake
+    s = SimpleNamespace(source_cache=tmp_path / "ssd", output_root=tmp_path / "out")
+    d = tmp_path / "ssd" / "Video 1"
+    (d / "keep").mkdir(parents=True)
+    for name in ("ab12.mov", "cd34.mp4.part", "Video 1.mp4", "keep/x.mov"):
+        (d / name).write_bytes(b"x")
+    items = [_item("ab12", "T/a.MOV"), _item("cd34", "T/b.mp4")]
+    sources.remove_cache(s, "Video 1", items)
+    assert sorted(p.name for p in d.iterdir()) == ["Video 1.mp4", "keep"]
+    assert (d / "keep" / "x.mov").is_file()
+    (d / "Video 1.mp4").unlink()
+    (d / "keep" / "x.mov").unlink()
+    (d / "keep").rmdir()
+    (d / "ab12.mov").write_bytes(b"x")
+    sources.remove_cache(s, "Video 1", items)
+    assert not d.exists() and (tmp_path / "ssd").is_dir()
+    sources.remove_cache(s, "", items)      # no name: nothing happens
+    assert (tmp_path / "ssd").is_dir()

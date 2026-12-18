@@ -97,11 +97,13 @@ def test_not_enough_space_is_refused_before_copying(nas, tmp_path, monkeypatch):
     assert fetch.fetch(_jobs(nas, cache), reserve={out: 1000}).copied == 3
 
 
-def test_reserve_on_another_drive_is_not_counted(nas, tmp_path, monkeypatch):
+def test_reserve_on_another_drive_is_counted_against_that_drive_only(nas, tmp_path, monkeypatch):
+    (tmp_path / "elsewhere").mkdir()
     monkeypatch.setattr(fetch.shutil, "disk_usage",
-                        lambda p: Usage(0, 0, fetch.MARGIN_BYTES + 8070))
+                        lambda p: Usage(0, 0, 10**13 if "elsewhere" in str(p)
+                                        else fetch.MARGIN_BYTES + 8070))
     monkeypatch.setattr(fetch, "_drive", lambda p: "Q:" if "elsewhere" in str(p) else "C:")
-    st = fetch.fetch(_jobs(nas, tmp_path / "cache"), reserve={Path("elsewhere"): 10**12})
+    st = fetch.fetch(_jobs(nas, tmp_path / "cache"), reserve={tmp_path / "elsewhere": 10**12})
     assert st.copied == 3
 
 
@@ -118,3 +120,16 @@ def test_cancel_mid_copy_leaves_no_partial_file(nas, tmp_path):
                     progress_every_s=0.0)
     assert not list(cache.glob("*.part"))
     assert not (cache / "id1.mp4").exists()   # stopped inside the first files
+
+
+def test_output_drive_is_checked_before_copying_when_it_is_another_drive(nas, tmp_path, monkeypatch):
+    # review I3: a full output drive must not be found out after a long copy
+    cache = tmp_path / "cache"
+    (tmp_path / "outdrive").mkdir()
+    monkeypatch.setattr(fetch, "_drive", lambda p: "E:" if "outdrive" in str(p) else "D:")
+    monkeypatch.setattr(fetch.shutil, "disk_usage",
+                        lambda p: Usage(0, 0, 999 if "outdrive" in str(p) else 10**15))
+    with pytest.raises(FetchError, match="Không đủ dung lượng trên ổ xuất video"):
+        fetch.fetch(_jobs(nas, cache), reserve={tmp_path / "outdrive" / "V": 1000})
+    assert not cache.exists() or not list(cache.iterdir())
+    assert fetch.fetch(_jobs(nas, cache), reserve={tmp_path / "outdrive" / "V": 999}).copied == 3

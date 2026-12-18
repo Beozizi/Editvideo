@@ -421,7 +421,7 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
     if getattr(args, "no_usage", False):  # tools/dryrun_3h.py: engine test, never published
         say("Không ghi lịch sử dùng clip (chạy thử engine).")
         shutil.rmtree(work, ignore_errors=True)
-        sources.remove_cache(settings, req.name)
+        sources.remove_cache(settings, req.name, plan.items)
         say(f"KẾT QUẢ: ĐẠT. Thành phẩm trong {out_dir}")
         return EXIT_OK
     try:
@@ -431,7 +431,7 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
         say(f"Cảnh báo: không ghi được lịch sử dùng clip vào {settings.shared_dir} ({e}). "
             "Video vẫn ĐẠT; báo người quản lý để các video sau không chọn lại các clip này.")
     shutil.rmtree(work, ignore_errors=True)
-    sources.remove_cache(settings, req.name)
+    sources.remove_cache(settings, req.name, plan.items)
     say(f"KẾT QUẢ: ĐẠT. Thành phẩm trong {out_dir}")
     return EXIT_OK
 
