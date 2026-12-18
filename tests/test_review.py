@@ -256,3 +256,79 @@ def test_bed_and_join_preview_follow_the_cuts(ff, tmp_path):
     butt = Track(a, 15.0, -20.0, cut_tail=3.0, xfade=0.0)
     assert abs(music.build_join_preview(ff, butt, tb, prev, lead_s=4.0) - 4.0) < 1e-6
     assert abs(_dur(ff, prev) - 8.0) < 0.1
+
+
+# ------------------------------------------------------------------ beauty part and rounds
+
+def looped(n=8, duration=600.0) -> Plan:
+    p = make_plan(n=n, duration=duration)
+    assert len(p.rounds) >= 3
+    return p
+
+
+def slices(plan):
+    b = [*plan.rounds, len(plan.items)]
+    return list(zip(b, b[1:]))
+
+
+def test_refresh_keeps_beauty_and_rounds():
+    from dataclasses import replace
+
+    p = looped()
+    q = review.refresh(replace(p, items=list(reversed(p.items))))
+    assert (q.beauty_count, q.rounds, q.opening_count) == (p.beauty_count, p.rounds, p.beauty_count)
+    moved = review.move_items(p, [len(p.items) - 1], 0)
+    assert (moved.beauty_count, moved.rounds) == (p.beauty_count, p.rounds)
+
+
+def test_shuffle_without_selection_shuffles_inside_each_round():
+    p = looped()
+    q = review.shuffle_items(p, [], seed=5)
+    assert ids(q)[:p.beauty_count] == ids(p)[:p.beauty_count] and ids(q) != ids(p)
+    for a, b in slices(p):
+        assert sorted(ids(q)[a:b]) == sorted(ids(p)[a:b])
+    pairs = list(zip(ids(q), ids(q)[1:]))
+    assert all(x != y for x, y in pairs)
+
+
+def test_replace_is_refused_only_inside_the_same_round():
+    p = looped()
+    recs = {r.clip_id: r for r in (rec(f"c{i:02d}") for i in range(8))}
+    a, b = slices(p)[0]                      # round 1 leaves out the beauty clips
+    beauty_clip = ids(p)[0]
+    q = review.replace_item(p, a, rec(beauty_clip), 0.5, recs)
+    assert q.items[a].clip_id == beauty_clip
+    with pytest.raises(review.EditError, match="lượt"):
+        review.replace_item(p, a, rec(ids(p)[a + 1]), 0.5, recs)
+    with pytest.raises(review.EditError, match="phần đẹp"):
+        review.replace_item(p, 0, rec(ids(p)[p.beauty_count - 1] if p.beauty_count > 1
+                                      else ids(p)[0]), 0.5, recs)
+    assert review.section_ids(p, a) == set(ids(p)[a:b])
+    assert review.section_ids(p, 0) == set(ids(p)[:p.beauty_count])
+
+
+def test_view_marks_sections_and_repeats_inside_the_video():
+    from dataclasses import replace
+
+    p = looped()
+    mp = music.recount(MusicPlan(tracks(8), 0.0, 0.0), review.music_need(p))
+    v = review.view(p, mp, [])
+    labels = [s["label"] for s in v["sections"]]
+    assert labels == ["Phần đẹp"] + [f"Lượt {k + 1}" for k in range(len(p.rounds))]
+    assert [s["at"] for s in v["sections"]] == [0, *p.rounds]
+    assert abs(sum(s["len_s"] for s in v["sections"]) - p.total_s) < 1e-6
+    assert v["beauty_count"] == p.beauty_count and v["beauty_source"] == "auto"
+    assert abs(v["beauty_s"] - v["items"][p.beauty_count]["start"]) < 1e-9
+    assert v["repeats"] == 0
+    twice = review.refresh(replace(p, items=[*p.items[:2], *p.items[:2], *p.items[2:]]))
+    v2 = review.view(twice, mp, [])
+    assert v2["items"][2]["repeat"] == "video này" and v2["repeats"] >= 1
+
+
+def test_plan_without_rounds_has_only_the_beauty_section():
+    p = make_plan()                           # 150 s from 181 s of footage: all "opening"
+    mp = music.recount(MusicPlan(tracks(3), 0.0, 0.0), review.music_need(p))
+    assert p.rounds == []
+    assert [s["label"] for s in review.view(p, mp, [])["sections"]] == ["Phần đẹp"]
+    with pytest.raises(review.EditError):
+        review.shuffle_items(p, [], seed=1)

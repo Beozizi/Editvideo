@@ -497,3 +497,42 @@ def test_server_app_lists_folders_and_runs_only_the_ticked_ones(server_app, tmp_
     assert calls[0] == ["scan", "--only", "Iceland", "--only", "Waterfalls"]
     assert calls[1] == ["clone", "--only", "Iceland", "--only", "Waterfalls"]
     assert [c[0] for c in calls[2:]] == ["score", "publish"]
+
+
+def _looped_setup(app, tmp_path, duration=600.0):
+    """Like _review_setup, but 'V1' is longer than its footage: beauty part + rounds."""
+    from datetime import timezone
+    from pathlib import Path
+
+    from pianoflow import music, review
+    from pianoflow.config import Weights
+    from pianoflow.planner import PlanRequest, build_plan
+
+    out, _ = _review_setup(app, tmp_path)
+    cat = Catalog(tmp_path / "server" / "cache" / "pianoflow.db")
+    recs = cat.all()
+    cat.close()
+    req = PlanRequest(name="V1", topics=["Alps"], theme_text="", duration_s=duration)
+    plan = build_plan(req, recs, {}, {}, Weights(), datetime(2026, 12, 6, tzinfo=timezone.utc))
+    tracks = [music.Track(Path(f"t{i}.mp3"), 60.0, -20.0) for i in range(3)]
+    mp = music.fill(music.MusicPlan(tracks, 0.0, 0.0), review.music_need(plan), 1)
+    app._write_plan(out / "_kehoach" / "V1.json", plan, mp)
+    return out, plan
+
+
+def test_review_candidates_are_the_clips_missing_from_the_round(render_app, tmp_path):
+    app, _home = render_app
+    _out, plan = _looped_setup(app, tmp_path)
+    assert len(plan.rounds) >= 3
+    first, full = plan.rounds[0], plan.rounds[1]
+    cands = app.post("plan_candidates", {"name": "V1", "index": first})
+    beauty = {it.clip_id for it in plan.items[:plan.beauty_count]}
+    assert {c["id"] for c in cands["clips"]} == beauty and cands["note"] == ""
+    none = app.post("plan_candidates", {"name": "V1", "index": full})
+    assert none["clips"] == [] and "đã có đủ mọi clip" in none["note"]
+    pick = cands["clips"][0]["id"]
+    r = app.post("plan_edit", {"name": "V1", "op": "replace", "index": first, "clip": pick})
+    assert r["view"]["items"][first]["id"] == pick
+    assert [s["at"] for s in r["view"]["sections"]] == [0, *plan.rounds]
+    with pytest.raises(UserError, match="không dùng được"):
+        app.post("plan_edit", {"name": "V1", "op": "replace", "index": full, "clip": pick})

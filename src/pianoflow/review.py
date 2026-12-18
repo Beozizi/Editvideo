@@ -13,7 +13,7 @@ from pathlib import PureWindowsPath
 
 from . import music
 from .catalog import ClipRecord
-from .planner import Plan, _count_starting_before, _usable, item_for, timeline_length, video_means
+from .planner import Plan, _usable, item_for, timeline_length, video_means
 from .spec import AUDIO_PAD_S, DISSOLVE_S, OPENING_S
 
 Usage = tuple[str, list[str], datetime]  # video name, clip ids in order, when
@@ -21,6 +21,7 @@ Usage = tuple[str, list[str], datetime]  # video name, clip ids in order, when
 MIN_PLAYED_S = 5.0     # a track must keep at least this much after its cuts
 MAX_XFADE_S = 30.0
 SHUFFLE_TRIES = 12
+THIS_VIDEO = "video này"  # a neighbour pair repeated inside the video itself
 _EPS = 1e-9
 
 
@@ -55,14 +56,47 @@ def repeated_at(order: list[str], pairs: dict[tuple[str, str], str]) -> dict[int
     return {i: pairs[(a, b)] for i, (a, b) in enumerate(zip(order, order[1:])) if (a, b) in pairs}
 
 
+def repeated_inside(order: list[str]) -> set[int]:
+    """Indices i whose neighbour pair (order[i], order[i + 1]) already occurs earlier in
+    this same video (the footage is shown in several rounds), or shows one clip twice."""
+    seen: set[tuple[str, str]] = set()
+    out: set[int] = set()
+    for i, pair in enumerate(zip(order, order[1:])):
+        if pair in seen or pair[0] == pair[1]:
+            out.add(i)
+        seen.add(pair)
+    return out
+
+
+# ------------------------------------------------------------------ sections
+
+def section_bounds(plan: Plan) -> list[tuple[int, int]]:
+    """Item ranges of the beauty part (first, may be empty) and of every round."""
+    n = len(plan.items)
+    cuts = [0, *(min(max(0, r), n) for r in plan.rounds), n] if plan.rounds         else [0, min(plan.beauty_count, n) if plan.beauty_count else n, n]
+    out = [(cuts[0], cuts[1])]
+    out += [(a, b) for a, b in zip(cuts[1:], cuts[2:]) if b > a]
+    return out
+
+
+def section_ids(plan: Plan, index: int) -> set[str]:
+    """Clips of the section (beauty part or round) item ``index`` is in."""
+    for a, b in section_bounds(plan):
+        if a <= index < b:
+            return {it.clip_id for it in plan.items[a:b]}
+    return set()
+
+
 # ------------------------------------------------------------------ clip order
 
 def refresh(plan: Plan) -> Plan:
     """Totals after the item list changed."""
     total = timeline_length(plan.items)
     short = max(0.0, float(plan.request.duration_s) - total)
+    # the beauty part and the rounds are positions: an edit moves clips, not the borders
+    beauty = min(plan.beauty_count, len(plan.items))
     return replace(plan, total_s=total, shortfall_s=0.0 if short <= 1e-6 else short,
-                   opening_count=_count_starting_before(plan.items, OPENING_S))
+                   opening_count=beauty, beauty_count=beauty)
 
 
 def _positions(indices, n: int) -> list[int]:
@@ -98,29 +132,37 @@ def move_items(plan: Plan, indices, to: int) -> Plan:
 
 def shuffle_items(plan: Plan, indices, seed: int,
                   pairs: dict[tuple[str, str], str] | None = None) -> Plan:
-    """Shuffle the chosen clips among their own positions (no selection: everything after
-    the opening). Of a few shuffles, the one repeating the fewest neighbour pairs of earlier
-    videos is kept."""
+    """Shuffle the chosen clips among their own positions (no selection: every round on its
+    own; the beauty part stays). Of a few shuffles, the one repeating the fewest neighbour
+    pairs, of earlier videos or of this one, is kept."""
     n = len(plan.items)
-    idx = _positions(indices, n) if indices else list(range(plan.opening_count, n))
-    if len(idx) < 2:
-        raise EditError("Cần ít nhất 2 clip để xáo.")
+    if indices:
+        groups = [_positions(indices, n)]
+    else:
+        groups = [list(range(a, b)) for a, b in section_bounds(plan)[1:]]
+    groups = [g for g in groups if len(g) >= 2]
+    if not groups:
+        raise EditError("Cần ít nhất 2 clip để xáo." if indices else
+                        "Không có lượt trộn nào để xáo. Hãy chọn các clip cần xáo.")
     pairs = pairs or {}
-    best = None
-    for k in range(SHUFFLE_TRIES):
-        block = [plan.items[i] for i in idx]
-        random.Random(seed * 1000003 + k).shuffle(block)
-        items = list(plan.items)
-        for i, it in zip(idx, block):
-            items[i] = it
-        same = all(a is b for a, b in zip(items, plan.items))
-        repeats = len(repeated_at([it.clip_id for it in items], pairs))
-        key = (same, repeats)
-        if best is None or key < best[0]:
-            best = (key, items)
-        if key == (False, 0):
-            break
-    return refresh(replace(plan, items=best[1]))
+    items = list(plan.items)
+    for g, idx in enumerate(groups):
+        best = None
+        for k in range(SHUFFLE_TRIES):
+            block = [items[i] for i in idx]
+            random.Random((seed + g) * 1000003 + k).shuffle(block)
+            trial = list(items)
+            for i, it in zip(idx, block):
+                trial[i] = it
+            same = all(a is b for a, b in zip(trial, items))
+            order = [it.clip_id for it in trial]
+            key = (same, len(repeated_inside(order)), len(repeated_at(order, pairs)))
+            if best is None or key < best[0]:
+                best = (key, trial)
+            if key == (False, 0, 0):
+                break
+        items = best[1]
+    return refresh(replace(plan, items=items))
 
 
 def replace_item(plan: Plan, index: int, rec: ClipRecord, score: float,
@@ -131,8 +173,9 @@ def replace_item(plan: Plan, index: int, rec: ClipRecord, score: float,
     n = len(plan.items)
     if not 0 <= index < n:
         raise EditError("Clip cần đổi không còn trong timeline. Hãy tải lại màn hình.")
-    if any(it.clip_id == rec.clip_id for it in plan.items):
-        raise EditError("Clip này đã có trong video (không lặp clip).")
+    if rec.clip_id in section_ids(plan, index):
+        raise EditError("Clip này đã có trong phần đẹp." if index < plan.beauty_count else
+                        "Clip này đã có trong lượt này (mỗi lượt dùng một clip một lần).")
     old = plan.items[index]
     length = min(old.src_out - old.src_in, _usable(rec))
     others = [recs[it.clip_id] for i, it in enumerate(plan.items)
@@ -228,6 +271,8 @@ def view(plan: Plan, mp: music.MusicPlan, history: list[Usage]) -> dict:
     used = used_in(history)
     order = [it.clip_id for it in plan.items]
     repeats = repeated_at(order, pairs)
+    for i in repeated_inside(order):
+        repeats.setdefault(i, THIS_VIDEO)
     items, t = [], 0.0
     for i, it in enumerate(plan.items):
         length = it.src_out - it.src_in
@@ -236,6 +281,11 @@ def view(plan: Plan, mp: music.MusicPlan, history: list[Usage]) -> dict:
                       "fps": round(float(it.src_fps), 3), "used": used.get(it.clip_id, []),
                       "repeat": repeats.get(i, "")})
         t += length - DISSOLVE_S
+    sections = []
+    for k, (a, b) in enumerate(section_bounds(plan)):
+        end = items[b]["start"] if b < len(items) else plan.total_s
+        sections.append({"at": a, "label": "Phần đẹp" if k == 0 else f"Lượt {k}",
+                         "len_s": end - (items[a]["start"] if a < len(items) else end)})
     need = music_need(plan)
     starts = music.track_starts(mp.tracks)
     tracks = []
@@ -251,6 +301,8 @@ def view(plan: Plan, mp: music.MusicPlan, history: list[Usage]) -> dict:
             "total_s": plan.total_s, "want_s": float(plan.request.duration_s),
             "shortfall_s": plan.shortfall_s, "opening_count": plan.opening_count,
             "opening_s": float(OPENING_S), "items": items, "repeats": len(repeats),
+            "beauty_count": plan.beauty_count, "beauty_source": plan.beauty_source,
+            "beauty_s": sections[0]["len_s"], "sections": sections,
             "music": {"tracks": tracks, "total_s": total, "need_s": need,
                       "short_s": max(0.0, need - total),
                       "pool": [{"i": k, "name": p.path.name, "duration": p.duration}

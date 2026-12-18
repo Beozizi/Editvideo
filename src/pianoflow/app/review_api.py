@@ -235,7 +235,8 @@ class ReviewMixin:
         # the video length may have changed (a shorter replacement clip)
         return plan, music.recount(mp, review.music_need(plan)), selected
 
-    def _eligible_unused(self, settings: Settings, plan: Plan) -> list:
+    def _eligible_unused(self, settings: Settings, plan: Plan, index: int) -> list:
+        """Clips that may replace item ``index``: not yet in its beauty part or round."""
         cat = Catalog(settings.cache_db)
         try:
             clips = cat.by_topics(plan.request.topics)
@@ -245,7 +246,7 @@ class ReviewMixin:
             ratings = SharedStore(settings.shared_dir, settings.machine_name).ratings()
         except OSError:
             ratings = {}
-        have = {it.clip_id for it in plan.items}
+        have = review.section_ids(plan, index)
         return [r for r in eligible_clips(plan.request.topics, clips, ratings, settings.weights)
                 if r.clip_id not in have]
 
@@ -253,18 +254,26 @@ class ReviewMixin:
         name = _name(data)
         settings, plan, _mp, _ = self._read_plan(name)
         used = review.used_in(self._history(settings, name))
-        rows = self._eligible_unused(settings, plan)
+        try:
+            index = int(data.get("index", 0))
+        except (TypeError, ValueError):
+            index = 0
+        rows = self._eligible_unused(settings, plan, index)
         rows.sort(key=lambda r: (len(used.get(r.clip_id, [])), -(r.tech_score or 0.0), r.clip_id))
-        return {"total": len(rows), "clips": [
+        note = ""
+        if not rows and index >= plan.beauty_count:
+            note = "Lượt này đã có đủ mọi clip của footage, không còn clip nào để đổi."
+        return {"total": len(rows), "note": note, "clips": [
             {"id": r.clip_id, "file": Path(r.rel_path.replace("\\", "/")).name, "topic": r.topic,
              "usable": _usable(r), "used": used.get(r.clip_id, [])}
             for r in rows[:CANDIDATES_MAX]]}
 
     def _replace(self, settings: Settings, plan: Plan, index: int, clip_id: str) -> Plan:
-        rec = next((r for r in self._eligible_unused(settings, plan) if r.clip_id == clip_id), None)
+        rec = next((r for r in self._eligible_unused(settings, plan, index)
+                    if r.clip_id == clip_id), None)
         if rec is None:
-            raise UserError("Clip thay thế không dùng được (đã có trong video hoặc không còn "
-                            "trong danh sách clip).")
+            raise UserError("Clip thay thế không dùng được (đã có trong phần này của video "
+                            "hoặc không còn trong danh sách clip).")
         cat = Catalog(settings.cache_db)
         try:
             recs = {it.clip_id: cat.get(it.clip_id) for it in plan.items}
