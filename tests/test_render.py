@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 
 from pianoflow.planner import Plan, PlanItem, PlanRequest, timeline_length
+from pianoflow.sources import local_name
 from pianoflow.spec import DISSOLVE_S, SEGMENT_TARGET_S
 
 NTSC = Fraction(30000, 1001)
@@ -51,7 +52,7 @@ def test_split_segments_conserves_duration_and_cuts_in_body(tmp_path):
     for s in segs:
         assert all(p.dissolve_in for p in s.pieces[1:])
     assert segs[0].pieces[0].dissolve_in is False
-    assert segs[0].pieces[0].clone_path == tmp_path / "T/c000.mov.mp4"
+    assert segs[0].pieces[0].path == tmp_path / "id0.mov"
 
 
 def test_split_segments_caps_pieces_per_segment(tmp_path):
@@ -193,16 +194,6 @@ def test_estimate_output_bytes():
     assert estimate_output_bytes(100.0) == int(100 * 45e6 / 8 * 1.05)
 
 
-def test_measure_read_speed(tmp_path):
-    from pianoflow.render import measure_read_speed
-
-    a = tmp_path / "a.bin"
-    a.write_bytes(b"x" * (3 * 2**20))
-    mbps = measure_read_speed([tmp_path / "missing.bin", a], max_bytes=2**20)
-    assert mbps > 0
-    assert measure_read_speed([tmp_path / "missing.bin"]) == 0.0
-
-
 # ---------------------------------------------------------------- render_plan (no GPU)
 
 DU = namedtuple("DU", "total used free")
@@ -219,23 +210,19 @@ def test_disk_precheck(monkeypatch, tmp_path):
     plan = _big_plan()
     assert plan.total_s > 10000
     monkeypatch.setattr(r.shutil, "disk_usage", lambda p: DU(10**12, 10**12 - 10 * 10**9, 10 * 10**9))
-    called = []
-    monkeypatch.setattr(r, "measure_read_speed", lambda *a, **k: called.append(1) or 500.0)
     with pytest.raises(r.RenderError) as ei:
         r.render_plan(None, plan, tmp_path / "clones", None, tmp_path / "a.m4a",
                       tmp_path / "out" / "v.mp4", tmp_path / "work", "vulkan")
     assert "GB" in str(ei.value) and "Không đủ dung lượng" in str(ei.value)
-    assert not called
 
 
-def test_read_speed_warning(monkeypatch, tmp_path):
+def test_progress_runs_from_start_to_end(monkeypatch, tmp_path):
     import pianoflow.render as r
 
     plan = _plan([_item(i, 8.0) for i in range(5)])
     monkeypatch.setattr(r.shutil, "disk_usage", lambda p: DU(10**13, 0, 10**13))
-    monkeypatch.setattr(r, "measure_read_speed", lambda *a, **k: 20.0)
     for it in plan.items:
-        p = tmp_path / "clones" / it.clone_rel
+        p = tmp_path / "clones" / local_name(it)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"x")
     rendered, concatenated = [], []
@@ -251,7 +238,6 @@ def test_read_speed_warning(monkeypatch, tmp_path):
     r.render_plan(None, plan, tmp_path / "clones", None, tmp_path / "a.m4a",
                   tmp_path / "out" / "v.mp4", tmp_path / "work", "vulkan",
                   on_progress=lambda f, m: msgs.append((f, m)))
-    assert any("chậm" in m for _, m in msgs)
     assert rendered == list(range(len(r.split_segments(plan, tmp_path / "clones")))) and concatenated
     fr = [f for f, _ in msgs]
     assert fr == sorted(fr) and fr[-1] == pytest.approx(1.0)
@@ -262,13 +248,12 @@ def test_missing_clone_error_message(monkeypatch, tmp_path):
 
     plan = _plan([_item(i, 8.0) for i in range(3)])
     monkeypatch.setattr(r.shutil, "disk_usage", lambda p: DU(10**13, 0, 10**13))
-    monkeypatch.setattr(r, "measure_read_speed", lambda *a, **k: 500.0)
     with pytest.raises(r.RenderError) as ei:
         r.render_plan(None, plan, tmp_path / "clones", None, tmp_path / "a.m4a",
                       tmp_path / "out" / "v.mp4", tmp_path / "work", "vulkan")
     msg = str(ei.value)
-    assert msg.startswith("Không đọc được file clone: ")
-    assert "c000.mov.mp4" in msg and "chạy lại để tiếp tục" in msg
+    assert msg.startswith("Không đọc được file nguồn: ")
+    assert "id0.mov" in msg and "tải lại nguồn" in msg
 
 
 def test_concat_list_escapes_apostrophe(tmp_path):
@@ -305,7 +290,7 @@ def _e2e_setup(make_clip, tmp_path):
     for i, (name, folder, fps) in enumerate(specs):
         src = make_clip(name, 8, fps=fps, size="640x360")
         rel = f"{folder}/{name}.mov.mp4"
-        dst = clone_root / rel
+        dst = clone_root / f"id{i}.mov"
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src), str(dst))
         length = 7.0 if i < 6 else 4.0  # 6×7 + 4 − 6×1 = 40 s
@@ -379,8 +364,8 @@ def test_resume_after_missing_clone(ff, make_clip, make_tone, tmp_path):
     work = tmp_path / "work"
     segs = split_segments(plan, clone_root, target_s=15)
     assert len(segs) == 3
-    early = {p.clone_path for s in segs[:2] for p in s.pieces}
-    victim = next(p.clone_path for p in segs[2].pieces if p.clone_path not in early)
+    early = {p.path for s in segs[:2] for p in s.pieces}
+    victim = next(p.path for p in segs[2].pieces if p.path not in early)
     hidden = victim.with_name(victim.name + ".hidden")
     victim.rename(hidden)
     with pytest.raises(RenderError) as ei:
@@ -485,7 +470,7 @@ def test_split_segments_cap_impossible_raises(tmp_path):
 
 def _prep_clones(plan, root):
     for it in plan.items:
-        p = root / it.clone_rel
+        p = root / local_name(it)
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_bytes(b"x")
 
@@ -497,7 +482,6 @@ def test_resume_ignores_missing_clone_of_finished_segment(monkeypatch, tmp_path)
     root = tmp_path / "clones"
     _prep_clones(plan, root)
     monkeypatch.setattr(r.shutil, "disk_usage", lambda p: DU(10**13, 0, 10**13))
-    monkeypatch.setattr(r, "measure_read_speed", lambda *a, **k: 500.0)
     segs = r.split_segments(plan, root)
     assert len(segs) >= 2
     rendered = []
@@ -516,8 +500,8 @@ def test_resume_ignores_missing_clone_of_finished_segment(monkeypatch, tmp_path)
                   tmp_path / "work", "vulkan")
     assert rendered == list(range(len(segs)))
     # clone used only by segment 0 disappears; segment 0 is done -> resume must not stop
-    later = {p.clone_path for s in segs[1:] for p in s.pieces}
-    only0 = next(p.clone_path for p in segs[0].pieces if p.clone_path not in later)
+    later = {p.path for s in segs[1:] for p in s.pieces}
+    only0 = next(p.path for p in segs[0].pieces if p.path not in later)
     only0.unlink()
     rendered.clear()
     (tmp_path / "work" / "seg_0001.mp4").unlink()
@@ -533,7 +517,7 @@ def test_short_segment_with_vanished_clone_reports_clone(monkeypatch, tmp_path):
     root = tmp_path / "clones"
     _prep_clones(plan, root)
     seg = r.split_segments(plan, root)[0]
-    victim = seg.pieces[1].clone_path
+    victim = seg.pieces[1].path
 
     class FakeFF:
         def run(self, args, **kw):  # share drops mid-run: ffmpeg sees EOF, exits 0
@@ -542,9 +526,10 @@ def test_short_segment_with_vanished_clone_reports_clone(monkeypatch, tmp_path):
             return ""
 
     monkeypatch.setattr(r, "count_frames", lambda ff, path: 10)
+    monkeypatch.setattr(r, "probe_source", lambda ff, path: r.SourceInfo())
     with pytest.raises(r.RenderError) as ei:
         r._render_segment(FakeFF(), seg, plan, None, "vulkan", tmp_path / "seg_0000.mp4")
-    assert str(ei.value).startswith("Không đọc được file clone: ") and str(victim) in str(ei.value)
+    assert str(ei.value).startswith("Không đọc được file nguồn: ") and str(victim) in str(ei.value)
     assert not (tmp_path / "seg_0000.mp4").exists()
 
 
@@ -570,16 +555,16 @@ def test_untagged_and_p3_clones_render(ff, make_tone, tmp_path, ffprobe_json, ba
     from pianoflow.render import render_plan
 
     root = tmp_path / "clones"
-    _make_tagged_clip(ff, root / "U" / "untagged.mp4", None)
-    _make_tagged_clip(ff, root / "P" / "p3.mp4", {"primaries": "smpte432",
+    _make_tagged_clip(ff, root / "u.mp4", None)
+    _make_tagged_clip(ff, root / "p.mp4", {"primaries": "smpte432",
                                                   "transfer": "iec61966-2-1",
                                                   "matrix": "bt709"})
-    v0 = next(s for s in ffprobe_json(root / "U" / "untagged.mp4")["streams"])
+    v0 = next(s for s in ffprobe_json(root / "u.mp4")["streams"])
     assert v0.get("color_primaries") in (None, "unknown")
-    v1 = next(s for s in ffprobe_json(root / "P" / "p3.mp4")["streams"])
+    v1 = next(s for s in ffprobe_json(root / "p.mp4")["streams"])
     assert v1.get("color_primaries") == "smpte432"
-    items = [PlanItem("u", "U/untagged", "U/untagged.mp4", 0.5, 4.5, NTSC, 1.0, "U", 0.0, 0.0),
-             PlanItem("p", "P/p3", "P/p3.mp4", 0.5, 4.5, NTSC, 1.0, "P", 0.0, 0.0)]
+    items = [PlanItem("u", "U/untagged.mp4", "", 0.5, 4.5, NTSC, 1.0, "U", 0.0, 0.0),
+             PlanItem("p", "P/p3.mp4", "", 0.5, 4.5, NTSC, 1.0, "P", 0.0, 0.0)]
     plan = _plan(items)
     out = tmp_path / "out" / f"{backend}.mp4"
     render_plan(ff, plan, root, None, make_tone("m", 10), out, tmp_path / "w", backend)
@@ -733,8 +718,8 @@ def test_wide_source_rendered_without_squeeze(ff, make_tone, tmp_path, backend):
     from pianoflow.verify import _run_ff, _uv_avg
 
     root = tmp_path / "clones"
-    _make_bars_clip(ff, root / "W" / "wide.mp4")
-    items = [PlanItem(f"w{i}", "W/wide", "W/wide.mp4", 0.5, 5.0, NTSC, 1.0, "W", 0.0, 0.0)
+    _make_bars_clip(ff, root / "w.mp4")
+    items = [PlanItem("w", "W/wide.mp4", "", 0.5, 5.0, NTSC, 1.0, "W", 0.0, 0.0)
              for i in range(2)]
     plan = _plan(items)
     out = tmp_path / "out" / f"{backend}.mp4"
@@ -769,3 +754,118 @@ def test_moov_reserve_covers_measured_index_size():
     import pianoflow.render as r
     assert r.moov_reserve_bytes(15000, 600.0) > 3 * 419466  # measured on a 10 min output
     assert r.moov_reserve_bytes(323676, 10800.0) < 40 * 2**20
+
+
+# ---------------------------------------------------------------- originals: GPU or CPU decode
+
+@pytest.mark.parametrize("codec,pix,expected", [
+    ("h264", "yuv420p", True), ("h264", "yuvj420p", True), ("h264", "yuv420p10le", False),
+    ("h264", "yuv422p", False), ("hevc", "yuv420p10le", True), ("hevc", "yuv422p10le", False),
+    ("prores", "yuv422p10le", False), ("prores", "yuv444p10le", False), ("", "", False)])
+def test_gpu_decodable(codec, pix, expected):
+    from pianoflow.render import gpu_decodable
+
+    assert gpu_decodable(codec, pix) is expected
+
+
+@pytest.mark.parametrize("backend", ["vulkan", "cuda_cpu"])
+def test_segment_args_cpu_input_gets_no_hwaccel_and_all_threads(tmp_path, backend):
+    import pianoflow.render as r
+
+    plan = _plan([_item(i, 8.0) for i in range(2)])
+    seg = r.split_segments(plan, tmp_path)[0]
+    cpu, gpu = seg.pieces[0].path, seg.pieces[1].path
+    info = {cpu: r.SourceInfo(gpu=False, full_range=True), gpu: r.SourceInfo()}
+    args = r.segment_args(seg, plan, None, backend, tmp_path / "o.mp4", info=info)
+    first, second = args.index(str(cpu)), args.index(str(gpu))
+    assert "-hwaccel" not in args[:first] and "-threads" not in args[:first]
+    assert "-hwaccel" in args[first:second]
+    assert ("-threads" in args[first:second]) is (backend == "vulkan")
+    graph = args[args.index("-filter_complex") + 1]
+    if backend == "cuda_cpu":
+        p0, p1 = graph.split(";")[0], graph.split(";")[1]
+        assert "scale_cuda" not in p0 and "rangein=full" in p0 and f"zscale=w={r.OUT_WIDTH}" in p0
+        assert "scale_cuda" in p1 and "rangein=limited" in p1
+    # without info every input is decoded on the GPU, as before
+    assert r.segment_args(seg, plan, None, backend, tmp_path / "o.mp4").count("-hwaccel") == 2
+
+
+def test_segment_is_rendered_again_on_the_cpu_when_the_gpu_refuses_a_source(monkeypatch, tmp_path):
+    import pianoflow.render as r
+    from pianoflow.ffmpeg import FFmpegError
+
+    plan = _plan([_item(i, 8.0) for i in range(2)])
+    root = tmp_path / "clones"
+    _prep_clones(plan, root)
+    seg = r.split_segments(plan, root)[0]
+    runs = []
+
+    class FakeFF:
+        def run(self, args, **kw):
+            runs.append(args.count("-hwaccel"))
+            if len(runs) == 1:
+                raise FFmpegError("ffmpeg lỗi", "Failed setup for format vulkan")
+            Path(args[-1]).write_bytes(b"ok")
+            return ""
+
+    monkeypatch.setattr(r, "probe_source", lambda ff, path: r.SourceInfo())
+    monkeypatch.setattr(r, "count_frames", lambda ff, path: round(seg.duration_s * NTSC))
+    r._render_segment(FakeFF(), seg, plan, None, "vulkan", tmp_path / "seg_0000.mp4")
+    assert runs == [2, 0] and (tmp_path / "seg_0000.mp4").read_bytes() == b"ok"
+
+    runs.clear()
+
+    class AlwaysFails:
+        def run(self, args, **kw):
+            runs.append(args.count("-hwaccel"))
+            raise FFmpegError("ffmpeg lỗi", "boom")
+
+    with pytest.raises(r.RenderError, match="Lỗi khi dựng đoạn 1"):
+        r._render_segment(AlwaysFails(), seg, plan, None, "vulkan", tmp_path / "seg_0001.mp4")
+    assert runs == [2, 0]
+
+
+def _make_original(ff, path: Path, kind: str, seconds: float = 6) -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    enc = {"prores": ["-c:v", "prores_ks", "-profile:v", "2", "-pix_fmt", "yuv422p10le"],
+           "h264": ["-c:v", "libx264", "-pix_fmt", "yuv420p"],
+           "h264_10": ["-c:v", "libx264", "-pix_fmt", "yuv420p10le"],
+           "h264_full": ["-c:v", "libx264", "-pix_fmt", "yuvj420p", "-color_range", "pc"]}[kind]
+    ff.run(["-f", "lavfi", "-i", f"testsrc2=s=640x360:r=30000/1001:d={seconds}", *enc,
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+            "-an", str(path)])
+    return path
+
+
+@pytest.mark.gpu
+def test_probe_source_tells_gpu_from_cpu_files(ff, tmp_path):
+    from pianoflow.render import probe_source
+
+    assert probe_source(ff, _make_original(ff, tmp_path / "a.mov", "prores")).gpu is False
+    assert probe_source(ff, _make_original(ff, tmp_path / "b.mp4", "h264_10")).gpu is False
+    got = probe_source(ff, _make_original(ff, tmp_path / "c.mp4", "h264_full"))
+    assert got.gpu is True and got.full_range is True
+    got = probe_source(ff, _make_original(ff, tmp_path / "d.mp4", "h264"))
+    assert got.gpu is True and got.full_range is False
+    assert probe_source(ff, tmp_path / "missing.mp4").gpu is False
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("backend", ["vulkan", "cuda_cpu"])
+def test_prores_and_h264_originals_render_in_one_video(ff, make_tone, tmp_path, backend):
+    from pianoflow.render import count_frames, render_plan
+
+    root = tmp_path / "nguon"
+    kinds = ["prores", "h264", "h264_10", "h264_full", "prores"]
+    items = []
+    for i, kind in enumerate(kinds):
+        ext = ".mov" if kind == "prores" else ".mp4"
+        _make_original(ff, root / f"k{i}{ext}", kind)
+        items.append(PlanItem(f"k{i}", f"T/clip {i}{ext}", "", 0.5, 5.5, NTSC, 1.0, "T", 0.0, 0.0))
+    plan = _plan(items)   # 5 x 5 s - 4 x 1 s = 21 s
+    out = tmp_path / "out" / f"{backend}.mp4"
+    render_plan(ff, plan, root, None, make_tone("m", 25), out, tmp_path / "w", backend,
+                segment_target_s=8)
+    assert count_frames(ff, out) == round(plan.total_s * NTSC)
+    p = ff.probe(out)
+    assert (p.width, p.height, p.codec) == (3840, 2160, "hevc")

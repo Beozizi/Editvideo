@@ -29,8 +29,10 @@ from .render import (
     phase_step,
     piece_filter,
     probe_color_tags,
+    probe_source,
     segment_args,
 )
+from .sources import local_name
 from .spec import (
     BLACK_MAX_S,
     COLOR_UV_TOL,
@@ -260,52 +262,56 @@ def _uv_avg(stderr: str) -> tuple[float, float]:
 _STATS = "format=yuv420p10le,signalstats,metadata=print"
 
 
-def _gpu_frame_uv(ff: FFmpeg, plan: Plan, idx: int, clone: Path, t: float, lut: Path | None,
+def _gpu_frame_uv(ff: FFmpeg, plan: Plan, idx: int, src: Path, t: float, lut: Path | None,
                   backend: Backend) -> tuple[float, float]:
     item = replace(plan.items[idx], norm_brightness=0.0, norm_temperature_k=0.0)
-    piece = SegPiece(idx, clone, t, t + 1.0, False)
+    piece = SegPiece(idx, src, t, t + 1.0, False)
     fps = Fraction(plan.fps)
+    si = probe_source(ff, src)
     if backend == "vulkan":
-        pre = ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk", "-threads", "1",
-               "-hwaccel", "vulkan", "-hwaccel_output_format", "vulkan"]
+        pre = ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"]
+        if si.gpu:
+            pre += ["-threads", "1", "-hwaccel", "vulkan", "-hwaccel_output_format", "vulkan"]
         tail = "hwdownload,format=p010le"
-        tags = None
     else:
-        pre = ["-init_hw_device", "cuda=cu", "-filter_hw_device", "cu",
-               "-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
+        pre = ["-init_hw_device", "cuda=cu", "-filter_hw_device", "cu"]
+        if si.gpu:
+            pre += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
         tail = None
-        tags = probe_color_tags(ff, clone)
-    chain = "setpts=PTS-STARTPTS," + piece_filter(piece, item, fps, lut, backend, tags)
+    chain = "setpts=PTS-STARTPTS," + piece_filter(piece, item, fps, lut, backend, si.tags,
+                                                  gpu=si.gpu, full_range=si.full_range)
     if tail:
         chain += "," + tail
-    err = _run_ff(ff, [*pre, "-ss", f"{t:.6f}", "-i", clone, "-vf", f"{chain},{_STATS}",
+    err = _run_ff(ff, [*pre, "-ss", f"{t:.6f}", "-i", src, "-vf", f"{chain},{_STATS}",
                        "-frames:v", "1", "-an", "-f", "null", "-"], timeout=180)
     return _uv_avg(err)
 
 
-def _cpu_frame_uv(ff: FFmpeg, clone: Path, t: float, lut: Path | None) -> tuple[float, float]:
-    tg = probe_color_tags(ff, clone)
+def _cpu_frame_uv(ff: FFmpeg, src: Path, t: float, lut: Path | None) -> tuple[float, float]:
+    si = probe_source(ff, src)
+    tg = si.tags
     chain = [f"crop=w={CROP_W_EXPR}:h={CROP_H_EXPR}",  # same 16:9 centre crop as the render
              f"zscale=w={OUT_WIDTH}:h={OUT_HEIGHT}:primariesin={tg.primaries}"
-             f":transferin={tg.transfer}:matrixin={tg.matrix}:rangein=limited"
+             f":transferin={tg.transfer}:matrixin={tg.matrix}"
+             f":rangein={'full' if si.full_range else 'limited'}"
              ":primaries=709:transfer=709:matrix=709:range=limited:filter=bilinear"]
     if lut is not None:
         chain.append(f"lut3d=file={filter_path(lut)}:interp=tetrahedral")
-    err = _run_ff(ff, ["-ss", f"{t:.6f}", "-i", clone, "-vf",
+    err = _run_ff(ff, ["-ss", f"{t:.6f}", "-i", src, "-vf",
                        ",".join(chain) + "," + _STATS, "-frames:v", "1", "-an", "-f", "null", "-"],
                   timeout=180)
     return _uv_avg(err)
 
 
-def color_selftest(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | None,
+def color_selftest(ff: FFmpeg, plan: Plan, src_root: Path, lut: Path | None,
                    backend: Backend, workdir: Path, n: int = 5) -> list[float]:
     """max(|dU|,|dV|) (10-bit) between the GPU filter and a CPU zscale+lut3d reference,
     for up to n plan items spread across the timeline (frame at the middle of each item).
 
-    Ruling R18: only clones tagged BT.709 (or untagged, which means BT.709) are sampled;
+    Ruling R18: only sources tagged BT.709 (or untagged, which means BT.709) are sampled;
     libplacebo and zscale gamut-map wide-gamut (e.g. P3) sources differently, so those
     would fail the 2.0 tolerance without any real error. Returns [] when the plan has no
-    BT.709/untagged clone (the caller reports the self-test as skipped)."""
+    BT.709/untagged source (the caller reports the self-test as skipped)."""
     items = plan.items
     if not items or n <= 0:
         return []
@@ -314,12 +320,12 @@ def color_selftest(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | None,
     tag_cache: dict[Path, bool] = {}
 
     def eligible(i: int) -> bool:
-        clone = Path(clone_root) / items[i].clone_rel
-        if clone not in tag_cache:
-            if not clone.is_file():
-                raise VerifyError(f"Không đọc được file clone: {clone}")
-            tag_cache[clone] = probe_color_tags(ff, clone) == ColorTags()
-        return tag_cache[clone]
+        src = Path(src_root) / local_name(items[i])
+        if src not in tag_cache:
+            if not src.is_file():
+                raise VerifyError(f"Không đọc được file nguồn: {src}")
+            tag_cache[src] = probe_color_tags(ff, src) == ColorTags()
+        return tag_cache[src]
 
     chosen: list[int] = []
     for tgt in targets:
@@ -336,10 +342,10 @@ def color_selftest(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | None,
     out: list[float] = []
     for i in sorted(chosen):
         it = items[i]
-        clone = Path(clone_root) / it.clone_rel
+        src = Path(src_root) / local_name(it)
         t = it.src_in + (it.src_out - it.src_in) / 2
-        gu, gv = _gpu_frame_uv(ff, plan, i, clone, t, lut, backend)
-        cu, cv = _cpu_frame_uv(ff, clone, t, lut)
+        gu, gv = _gpu_frame_uv(ff, plan, i, src, t, lut, backend)
+        cu, cv = _cpu_frame_uv(ff, src, t, lut)
         out.append(max(abs(gu - cu), abs(gv - cv)))
     return out
 
@@ -387,7 +393,7 @@ def _reference_window(plan: Plan, start_s: float, seconds: float) -> tuple[float
     return start, idx, continuation_in(items[idx], t0, f, fps)
 
 
-def _reference_segment(plan: Plan, clone_root: Path, start: float, idx: int, cut: float,
+def _reference_segment(plan: Plan, src_root: Path, start: float, idx: int, cut: float,
                        seconds: float) -> Segment:
     items = plan.items
     fps = Fraction(plan.fps)
@@ -395,37 +401,36 @@ def _reference_segment(plan: Plan, clone_root: Path, start: float, idx: int, cut
     # piece 0 is a continuation, exactly as at a segment join of the real render
     start_f = round(start * fps)
     src_out0 = cut + continuation_len(items[idx], t0, start_f, fps)
-    pieces = [SegPiece(idx, Path(clone_root) / items[idx].clone_rel, cut, src_out0, False)]
+    pieces = [SegPiece(idx, Path(src_root) / local_name(items[idx]), cut, src_out0, False)]
     end = src_out0 - cut  # output time (relative to start) where piece 0 ends
     j = idx
     # the next item is visible from its dissolve start (end - DISSOLVE_S), not from end
     while end - DISSOLVE_S < seconds + 1e-6 and j + 1 < len(items):
         j += 1
         it = items[j]
-        pieces.append(SegPiece(j, Path(clone_root) / it.clone_rel, it.src_in, it.src_out, True))
+        pieces.append(SegPiece(j, Path(src_root) / local_name(it), it.src_in, it.src_out, True))
         end += (it.src_out - it.src_in) - DISSOLVE_S
     return Segment(0, pieces, float(Fraction(round(min(seconds, end) * fps)) / fps))
 
 
-def render_vmaf_reference(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | None,
+def render_vmaf_reference(ff: FFmpeg, plan: Plan, src_root: Path, lut: Path | None,
                           backend: Backend, workdir: Path, start_s: float = 60.0,
                           seconds: float = 10.0) -> tuple[Path, float]:
     """Near-lossless excerpt [start, start+seconds) of the output timeline, rendered with
     the same graph as the real render. Returns (file, actual start)."""
     start, idx, cut = _reference_window(plan, start_s, seconds)
-    seg = _reference_segment(plan, clone_root, start, idx, cut, seconds)
+    seg = _reference_segment(plan, src_root, start, idx, cut, seconds)
     for p in seg.pieces:
-        if not p.clone_path.is_file():
-            raise VerifyError(f"Không đọc được file clone: {p.clone_path}")
+        if not p.path.is_file():
+            raise VerifyError(f"Không đọc được file nguồn: {p.path}")
     Path(workdir).mkdir(parents=True, exist_ok=True)
     out = Path(workdir) / f"vmaf_ref_{start:.3f}.mp4"
-    tags = ({p.clone_path: probe_color_tags(ff, p.clone_path) for p in seg.pieces}
-            if backend == "cuda_cpu" else None)
+    info = {p.path: probe_source(ff, p.path) for p in seg.pieces}
     if backend == "vulkan":
         enc = ["-c:v", "hevc_vulkan", "-rc_mode", "cqp", "-qp", "4", "-profile:v", "main10"]
     else:
         enc = ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "constqp", "-qp", "4",
                "-profile:v", "main10"]
-    args = segment_args(seg, plan, lut, backend, out, tags, encoder_args=enc)
+    args = segment_args(seg, plan, lut, backend, out, encoder_args=enc, info=info)
     ff.run(args, duration_s=seg.duration_s)
     return out, start

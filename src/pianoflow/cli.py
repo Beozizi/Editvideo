@@ -339,7 +339,11 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
             first = cache / sources.local_name(plan.items[0])
             if not first.is_file():
                 raise CliError(f"Không đọc được file nguồn: {first}")
-            backend = render.detect_backend(ff, first)
+            # the test render needs a source the GPU decodes; a video of ProRes only has none
+            local = list(dict.fromkeys(cache / sources.local_name(it) for it in plan.items))
+            sample = next((f for f in local[:_BACKEND_PROBES] if render.probe_source(ff, f).gpu),
+                          None)
+            backend = render.detect_backend(ff, sample)
         else:
             backend = args.backend
         say(f"Chế độ dựng: {'Vulkan (GPU)' if backend == 'vulkan' else 'CUDA + CPU'}")
@@ -430,6 +434,9 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
     sources.remove_cache(settings, req.name)
     say(f"KẾT QUẢ: ĐẠT. Thành phẩm trong {out_dir}")
     return EXIT_OK
+
+
+_BACKEND_PROBES = 20  # sources looked at to find one for the backend test
 
 
 def _catalog_sizes(settings) -> dict[str, int]:

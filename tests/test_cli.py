@@ -45,7 +45,6 @@ def _music_dir(make_tone, tmp_path: Path, n: int = 3, seconds: float = 25) -> Pa
     return d
 
 
-@pytest.mark.xfail(reason="render still reads clones until the render task of this plan", strict=True)
 @pytest.mark.gpu
 def test_cli_full_flow(ff, make_clip, make_tone, tmp_path, capsys, monkeypatch):
     from pianoflow import planner

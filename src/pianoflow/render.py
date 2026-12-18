@@ -17,21 +17,20 @@ import shutil
 import subprocess
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Callable, Literal
 
 from .ffmpeg import FFmpeg, FFmpegError
 from .planner import Plan, PlanItem, timeline_length
+from .sources import local_name
 from .spec import (
-    CLONE_BITRATE,
     DISSOLVE_S,
     OUT_BITRATE,
     OUT_HEIGHT,
     OUT_MAXRATE,
     OUT_WIDTH,
-    READ_WARN_MBPS,
     SEGMENT_TARGET_S,
 )
 
@@ -39,19 +38,20 @@ log = logging.getLogger(__name__)
 
 Backend = Literal["vulkan", "cuda_cpu"]
 
-# Every input of a segment holds its own hardware decoder (+ surface pool) for the whole
-# ffmpeg run. Measured on RTX 5060 8 GB, 4K HEVC Main10, -threads 1: ~0.65 GB VRAM per
-# input; 35 inputs (a 600 s segment) fail with VK_ERROR_OUT_OF_DEVICE_MEMORY. Cap the
-# pieces per segment so a segment needs ~3.5 GB on top of the desktop.
+# Every input of a segment holds its own decoder (a hardware one with its surface pool, or
+# a software one with its frame threads) for the whole ffmpeg run. Measured on RTX 5060
+# 8 GB, 4K HEVC Main10, -threads 1: ~0.65 GB VRAM per input; 35 inputs (a 600 s segment)
+# fail with VK_ERROR_OUT_OF_DEVICE_MEMORY. Cap the pieces per segment so a segment needs
+# ~3.5 GB on top of the desktop.
 MAX_PIECES_PER_SEGMENT = 4
 # Extra source time read past each piece's end: xfade discards input-0 frames after the
 # dissolve, and the output is capped with -frames:v, so a small surplus is harmless while
-# a deficit of one frame would shorten the segment. Clones keep TRIM_TAIL_S behind src_out.
+# a deficit of one frame would shorten the segment. The plan keeps TRIM_TAIL_S behind src_out.
 INPUT_MARGIN_FRAMES = 3
 CONCAT_PROGRESS_SHARE = 0.03
 OUTPUT_OVERHEAD = 1.05
 DISK_FACTOR = 2.2  # segments + final file side by side
-RENDER_VERSION = 3  # v3: R17 white-balance sign, R19 no cuda_cpu normalisation; bump when segment encoding changes so stale segments are not reused
+RENDER_VERSION = 4  # v4: picture read from the original files, not from clones; bump when segment encoding changes so stale segments are not reused
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _EPS = 1e-6
@@ -64,7 +64,7 @@ class RenderError(RuntimeError):
 @dataclass
 class SegPiece:
     item_index: int
-    clone_path: Path
+    path: Path          # the clip's original, as copied to this machine
     src_in: float
     src_out: float
     dissolve_in: bool
@@ -170,7 +170,7 @@ def continuation_len(item: PlanItem, start_s: float, cut_f: int, fps: Fraction) 
 
 # ------------------------------------------------------------------------ splitting
 
-def split_segments(plan: Plan, clone_root: Path, target_s: float = SEGMENT_TARGET_S,
+def split_segments(plan: Plan, src_root: Path, target_s: float = SEGMENT_TARGET_S,
                    max_pieces: int = MAX_PIECES_PER_SEGMENT) -> list[Segment]:
     """Cut the timeline into segments of >= target_s (or <= max_pieces inputs).
 
@@ -234,7 +234,7 @@ def split_segments(plan: Plan, clone_root: Path, target_s: float = SEGMENT_TARGE
                 raise ValueError(f"Không chia được đoạn quanh clip {i + 1}: các clip quá ngắn "
                                  f"(cần dài hơn {2 * D:g} s) để giữ tối đa {max_pieces} clip/đoạn.")
         it = items[i]
-        path = Path(clone_root) / it.clone_rel
+        path = Path(src_root) / local_name(it)
         if cand is not None:
             lo_hi = body(i, seg_start_f)
             if lo_hi is not None:
@@ -287,19 +287,53 @@ class ColorTags:
                          matrix if matrix in _Z_MATRIX else "bt709")
 
 
-def probe_color_tags(ff: FFmpeg, path: Path) -> ColorTags:
+@dataclass(frozen=True)
+class SourceInfo:
+    """What the render needs to know about one source file."""
+    tags: ColorTags = ColorTags()
+    gpu: bool = True          # the GPU decodes it; False: decode on the CPU
+    full_range: bool = False  # full-range (PC) levels
+
+
+# Originals come as H.264, HEVC or ProRes. Hardware decoders take 4:2:0 only, and no 10-bit
+# H.264 (measured: hwaccel refuses it and ffmpeg falls back to one slow CPU thread).
+_GPU_PIX = {"h264": {"yuv420p", "yuvj420p"},
+            "hevc": {"yuv420p", "yuvj420p", "yuv420p10le"}}
+
+
+def gpu_decodable(codec: str, pix_fmt: str) -> bool:
+    return pix_fmt in _GPU_PIX.get(codec, ())
+
+
+def _probe_stream(ff: FFmpeg, path: Path) -> dict:
     try:
         r = subprocess.run(
             [str(ff.ffprobe), "-v", "error", "-select_streams", "v:0", "-show_entries",
-             "stream=color_primaries,color_transfer,color_space", "-of", "json", str(path)],
+             "stream=codec_name,pix_fmt,color_range,color_primaries,color_transfer,color_space",
+             "-of", "json", str(path)],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             creationflags=_NO_WINDOW, timeout=60,
         )
-        st = (json.loads(r.stdout or "{}").get("streams") or [{}])[0]
+        return (json.loads(r.stdout or "{}").get("streams") or [{}])[0]
     except (OSError, subprocess.TimeoutExpired, ValueError):
-        st = {}
+        return {}
+
+
+def probe_color_tags(ff: FFmpeg, path: Path) -> ColorTags:
+    st = _probe_stream(ff, path)
     return ColorTags.from_probe(st.get("color_primaries"), st.get("color_transfer"),
                                 st.get("color_space"))
+
+
+def probe_source(ff: FFmpeg, path: Path) -> SourceInfo:
+    """A file that cannot be probed is decoded on the CPU (always possible when readable)."""
+    st = _probe_stream(ff, path)
+    pix = st.get("pix_fmt") or ""
+    return SourceInfo(
+        tags=ColorTags.from_probe(st.get("color_primaries"), st.get("color_transfer"),
+                                  st.get("color_space")),
+        gpu=gpu_decodable(st.get("codec_name") or "", pix),
+        full_range=st.get("color_range") == "pc" or pix.startswith("yuvj"))
 
 
 # ------------------------------------------------------------------------ filters
@@ -317,11 +351,13 @@ CROP_H_EXPR = r"min(ih\,iw*9/16)"
 
 
 def piece_filter(piece: SegPiece, item: PlanItem, fps: Fraction, lut: Path | None,
-                 backend: Backend, src_tags: ColorTags | None = None) -> str:
+                 backend: Backend, src_tags: ColorTags | None = None, *, gpu: bool = True,
+                 full_range: bool = False) -> str:
     """Per-piece colour/scale/fps chain. Input side trim is done with -ss/-t.
 
-    src_tags (cuda_cpu only): the clone's colour tags; libplacebo reads them from the
-    frames itself and treats untagged input as BT.709.
+    src_tags, full_range (cuda_cpu only): the source's colour tags and levels; libplacebo
+    reads them from the frames itself and treats untagged input as BT.709.
+    gpu: the input arrives as hardware frames; False: software frames (CPU decode).
     """
     fps = Fraction(fps)
     if backend == "vulkan":
@@ -340,16 +376,20 @@ def piece_filter(piece: SegPiece, item: PlanItem, fps: Fraction, lut: Path | Non
         tags = src_tags or ColorTags()
         rate = (f"framerate=fps={_frac_str(fps)}" if _needs_mixer(item.src_fps, fps)
                 else f"fps={_frac_str(fps)}")
-        # crop works on CUDA frames (sets the frame crop; scale_cuda honours it, measured)
-        chain = [f"crop=w={CROP_W_EXPR}:h={CROP_H_EXPR}",
-                 f"scale_cuda=w={OUT_WIDTH}:h={OUT_HEIGHT}:format=p010le", "hwdownload",
-                 "format=p010le",
-                 # explicit input props: untagged clones would make zscale fail with
-                 # "no path between colorspaces"; untagged = BT.709, P3 is gamut-mapped
-                 f"zscale=primariesin={tags.primaries}:transferin={tags.transfer}"
-                 f":matrixin={tags.matrix}:rangein=limited"
-                 ":primaries=709:transfer=709:matrix=709:range=limited",
-                 "format=yuv420p10le", rate,
+        # explicit input props: untagged sources would make zscale fail with
+        # "no path between colorspaces"; untagged = BT.709, P3 is gamut-mapped
+        colour = (f"primariesin={tags.primaries}:transferin={tags.transfer}"
+                  f":matrixin={tags.matrix}:rangein={'full' if full_range else 'limited'}"
+                  ":primaries=709:transfer=709:matrix=709:range=limited")
+        if gpu:
+            # crop works on CUDA frames (sets the frame crop; scale_cuda honours it, measured)
+            head = [f"crop=w={CROP_W_EXPR}:h={CROP_H_EXPR}",
+                    f"scale_cuda=w={OUT_WIDTH}:h={OUT_HEIGHT}:format=p010le", "hwdownload",
+                    "format=p010le", f"zscale={colour}"]
+        else:  # software frames (ProRes, 4:2:2, 10-bit H.264): scale and convert in one step
+            head = [f"crop=w={CROP_W_EXPR}:h={CROP_H_EXPR}",
+                    f"zscale=w={OUT_WIDTH}:h={OUT_HEIGHT}:filter=bicubic:{colour}"]
+        chain = [*head, "format=yuv420p10le", rate,
                  f"settb={fps.denominator}/{fps.numerator}"]  # xfade needs equal timebases
         # Ruling R19: no per-clip normalisation on this fallback. ffmpeg's eq/colortemperature
         # do not match libplacebo (brightness +0.08 -> +68 vs +38 luma; colortemperature also
@@ -363,31 +403,41 @@ def piece_filter(piece: SegPiece, item: PlanItem, fps: Fraction, lut: Path | Non
 
 def segment_args(seg: Segment, plan: Plan, lut: Path | None, backend: Backend,
                  out: Path, tags: dict[Path, ColorTags] | None = None,
-                 encoder_args: list[str] | None = None) -> list[str]:
-    """encoder_args replaces the whole encoder/rate-control block (e.g. near-lossless)."""
+                 encoder_args: list[str] | None = None,
+                 info: dict[Path, SourceInfo] | None = None) -> list[str]:
+    """encoder_args replaces the whole encoder/rate-control block (e.g. near-lossless).
+
+    info: per source file, how to decode it and its colour description (takes the place
+    of tags). A file without an entry is decoded on the GPU."""
     fps = Fraction(plan.fps)
     margin = INPUT_MARGIN_FRAMES / float(fps)
     n_frames = round(seg.duration_s * fps)
+    info = info or {}
     args: list[str] = []
     if backend == "vulkan":
         args += ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"]
     else:
         args += ["-init_hw_device", "cuda=cu", "-filter_hw_device", "cu"]
     for p in seg.pieces:
-        if backend == "vulkan":
+        if p.path in info and not info[p.path].gpu:
+            pass  # CPU decode with all threads: one thread gives 6-9 fps on 4K ProRes (measured)
+        elif backend == "vulkan":
             # -threads 1: one decode context per input keeps the surface pool small
             args += ["-threads", "1", "-hwaccel", "vulkan", "-hwaccel_output_format", "vulkan"]
         else:
             args += ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda"]
         args += ["-ss", f"{p.src_in:.6f}", "-t", f"{_piece_len(p) + margin:.6f}",
-                 "-i", str(p.clone_path)]
+                 "-i", str(p.path)]
 
     xfade = "xfade_vulkan" if backend == "vulkan" else "xfade"
     parts: list[str] = []
     n = len(seg.pieces)
     for k, p in enumerate(seg.pieces):
+        si = info.get(p.path)
         f = piece_filter(p, plan.items[p.item_index], fps, lut, backend,
-                         (tags or {}).get(p.clone_path))
+                         si.tags if si else (tags or {}).get(p.path),
+                         gpu=si.gpu if si else True,
+                         full_range=si.full_range if si else False)
         if k + 1 < n and not seg.pieces[k + 1].dissolve_in:
             f += f",trim=duration={_piece_len(p):.6f}"  # hard cut: drop the input margin
         # zero-based pts: after -ss the first frame sits at ~+2 ms and libplacebo/fps would
@@ -432,8 +482,11 @@ def segment_args(seg: Segment, plan: Plan, lut: Path | None, backend: Backend,
 
 # ------------------------------------------------------------------------ backend / IO
 
-def detect_backend(ff: FFmpeg, sample: Path) -> Backend:
-    """1-second Vulkan test render (decode -> libplacebo -> xfade_vulkan -> hevc_vulkan)."""
+def detect_backend(ff: FFmpeg, sample: Path | None) -> Backend:
+    """1-second Vulkan test render (decode -> libplacebo -> xfade_vulkan -> hevc_vulkan).
+
+    sample: a source the GPU can decode; None (the video has none) tests the filters and
+    the encoder on a generated picture."""
     missing = [n for n, ok in (("libplacebo", ff.has_filter("libplacebo")),
                                ("xfade_vulkan", ff.has_filter("xfade_vulkan")),
                                ("hevc_vulkan", ff.has_encoder("hevc_vulkan"))) if not ok]
@@ -441,7 +494,10 @@ def detect_backend(ff: FFmpeg, sample: Path) -> Backend:
         log.warning("Bản ffmpeg thiếu %s — chuyển sang chế độ CUDA + CPU (chậm hơn).",
                     ", ".join(missing))
         return "cuda_cpu"
-    hw = ["-hwaccel", "vulkan", "-hwaccel_output_format", "vulkan", "-t", "1", "-i", str(sample)]
+    if sample is None:
+        hw = ["-f", "lavfi", "-t", "1", "-i", f"color=c=gray:s={OUT_WIDTH}x{OUT_HEIGHT}:r=30"]
+    else:
+        hw = ["-hwaccel", "vulkan", "-hwaccel_output_format", "vulkan", "-t", "1", "-i", str(sample)]
     pl = f"libplacebo=w={OUT_WIDTH}:h={OUT_HEIGHT}:fps=30:format=p010le"
     graph = f"[0:v]{pl}[a];[1:v]{pl}[b];[a][b]xfade_vulkan=transition=fade:duration=0.5:offset=0.2[v]"
     try:
@@ -457,29 +513,6 @@ def detect_backend(ff: FFmpeg, sample: Path) -> Backend:
 
 def estimate_output_bytes(duration_s: float) -> int:
     return int(duration_s * _rate(OUT_MAXRATE) / 8 * OUTPUT_OVERHEAD)
-
-
-def measure_read_speed(paths: list[Path], max_bytes: int = 256 * 2**20) -> float:
-    """MB/s (1 MB = 10^6 bytes) reading up to max_bytes sequentially; 0.0 if nothing read."""
-    chunk = 8 * 2**20
-    total = 0
-    t0 = time.perf_counter()
-    for p in paths:
-        if total >= max_bytes:
-            break
-        try:
-            with open(p, "rb", buffering=0) as fh:
-                while total < max_bytes:
-                    b = fh.read(min(chunk, max_bytes - total))
-                    if not b:
-                        break
-                    total += len(b)
-        except OSError:
-            continue
-    elapsed = time.perf_counter() - t0
-    if total == 0:
-        return 0.0
-    return total / 1e6 / max(elapsed, 1e-6)
 
 
 def _probe_int(ff: FFmpeg, path: Path, opts: list[str], entry: str, timeout: float) -> int:
@@ -520,15 +553,15 @@ def write_concat_list(paths: list[Path], dst: Path) -> None:
     dst.write_text("\n".join(lines) + "\n", encoding="utf-8")
 
 
-def _missing_clone(path: Path) -> RenderError:
-    return RenderError(f"Không đọc được file clone: {path}. "
-                       "Kiểm tra máy chủ clone rồi chạy lại để tiếp tục.")
+def _missing_source(path: Path) -> RenderError:
+    return RenderError(f"Không đọc được file nguồn: {path}. "
+                       "Bấm dựng lại để tải lại nguồn và tiếp tục.")
 
 
-def _check_clones(seg: Segment) -> None:
+def _check_sources(seg: Segment) -> None:
     for p in seg.pieces:
-        if not p.clone_path.is_file():
-            raise _missing_clone(p.clone_path)
+        if not p.path.is_file():
+            raise _missing_source(p.path)
 
 
 def _unlink(p: Path) -> None:
@@ -541,27 +574,39 @@ def _unlink(p: Path) -> None:
 def _render_segment(ff: FFmpeg, seg: Segment, plan: Plan, lut: Path | None, backend: Backend,
                     out: Path, *, on_progress: Callable[[float], None] | None = None,
                     cancel: threading.Event | None = None,
-                    tags_cache: dict[Path, ColorTags] | None = None) -> None:
+                    info_cache: dict[Path, SourceInfo] | None = None) -> None:
     part = out.with_name(out.stem + ".part.mp4")
     _unlink(part)
     expected = round(seg.duration_s * Fraction(plan.fps))
-    tags: dict[Path, ColorTags] | None = None
-    if backend == "cuda_cpu":
-        cache = tags_cache if tags_cache is not None else {}
-        for p in seg.pieces:
-            if p.clone_path not in cache:
-                cache[p.clone_path] = probe_color_tags(ff, p.clone_path)
-        tags = cache
+    info = info_cache if info_cache is not None else {}
+    for p in seg.pieces:
+        if p.path not in info:
+            info[p.path] = probe_source(ff, p.path)
     try:
         try:
-            ff.run(segment_args(seg, plan, lut, backend, part, tags), duration_s=seg.duration_s,
-                   on_progress=on_progress, cancel=cancel)
+            try:
+                ff.run(segment_args(seg, plan, lut, backend, part, info=info),
+                       duration_s=seg.duration_s, on_progress=on_progress, cancel=cancel)
+            except FFmpegError as e:
+                _check_sources(seg)
+                if not any(info[p.path].gpu for p in seg.pieces):
+                    raise
+                # a file this GPU cannot decode after all (other card, odd profile): the
+                # CPU decodes anything, so try the segment once more without the GPU decoder
+                log.warning("Đoạn %d: GPU không giải mã được nguồn (%s) — dựng lại đoạn này "
+                            "với giải mã bằng CPU.", seg.index + 1,
+                            ((e.stderr_tail or str(e)).strip().splitlines() or [str(e)])[-1])
+                for p in seg.pieces:
+                    info[p.path] = replace(info[p.path], gpu=False)
+                _unlink(part)
+                ff.run(segment_args(seg, plan, lut, backend, part, info=info),
+                       duration_s=seg.duration_s, on_progress=on_progress, cancel=cancel)
         except FFmpegError as e:
-            _check_clones(seg)
+            _check_sources(seg)
             raise RenderError(f"Lỗi khi dựng đoạn {seg.index + 1}: {e}\n{e.stderr_tail}") from e
         got = count_frames(ff, part)
         if got != expected:
-            _check_clones(seg)  # a share that drops mid-run looks like an early EOF
+            _check_sources(seg)  # a local disk that drops mid-run looks like an early EOF
             raise RenderError(f"Đoạn {seg.index + 1} có {got} khung hình, cần {expected}.")
         os.replace(part, out)
     finally:
@@ -627,7 +672,7 @@ def _seg_path(workdir: Path, index: int) -> Path:
 
 # ------------------------------------------------------------------------ main entry
 
-def render_plan(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | None, audio: Path,
+def render_plan(ff: FFmpeg, plan: Plan, src_root: Path, lut: Path | None, audio: Path,
                 out_mp4: Path, workdir: Path, backend: Backend, *,
                 on_progress: Callable[[float, str], None] | None = None,
                 cancel: threading.Event | None = None,
@@ -651,19 +696,9 @@ def render_plan(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | None, audi
         raise RenderError(f"Không đủ dung lượng: cần {need / 1e9:.1f} GB, "
                           f"còn {have / 1e9:.1f} GB")
 
-    segs = split_segments(plan, clone_root, segment_target_s, max_pieces)
+    segs = split_segments(plan, src_root, segment_target_s, max_pieces)
     if not segs:
         raise RenderError("Kế hoạch không có clip nào để dựng.")
-
-    # 2. clone read speed (warning only)
-    clone_paths = list(dict.fromkeys(Path(clone_root) / it.clone_rel for it in plan.items))
-    speed = measure_read_speed(clone_paths)
-    if 0 < speed < READ_WARN_MBPS:
-        clone_bytes = sum(it.src_out - it.src_in for it in plan.items) * _rate(CLONE_BITRATE) / 8
-        minutes = clone_bytes / (speed * 1e6) / 60
-        report(0.0, f"Cảnh báo: tốc độ đọc file clone chậm ({speed:.0f} MB/s, dưới "
-                    f"{READ_WARN_MBPS} MB/s). Thời gian dựng ước tính ít nhất "
-                    f"{math.ceil(minutes)} phút.")
 
     # stale segments from a different plan/LUT/backend must not be reused
     workdir.mkdir(parents=True, exist_ok=True)
@@ -681,7 +716,7 @@ def render_plan(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | None, audi
     # 3. segments
     t_seg = time.perf_counter()
     video_share = 1.0 - CONCAT_PROGRESS_SHARE
-    tags_cache: dict[Path, ColorTags] = {}
+    info_cache: dict[Path, SourceInfo] = {}
     done_s = 0.0
     n = len(segs)
     paths: list[Path] = []
@@ -695,14 +730,14 @@ def render_plan(ff: FFmpeg, plan: Plan, clone_root: Path, lut: Path | None, audi
         if out.is_file() and ff is not None and count_frames(ff, out) == expected:
             report(base, f"Bỏ qua đoạn {seg.index + 1}/{n} (đã dựng xong)")
         else:
-            _check_clones(seg)  # only segments that still need rendering
+            _check_sources(seg)  # only segments that still need rendering
             seg_d = seg.duration_s
 
             def prog(f: float, base=base, seg_d=seg_d, label=label) -> None:
                 report(base + f * seg_d / total * video_share if total > 0 else 0.0, label)
 
             _render_segment(ff, seg, plan, lut, backend, out, on_progress=prog, cancel=cancel,
-                            tags_cache=tags_cache)
+                            info_cache=info_cache)
         done_s += seg.duration_s
 
     timings["Dựng các đoạn"] = time.perf_counter() - t_seg

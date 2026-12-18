@@ -42,7 +42,7 @@ def _clone_setup(make_clip, tmp_path, n: int = 3, seconds: float = 6, length: fl
     for i in range(n):
         src = make_clip(f"c{i}", seconds, pattern="testsrc2" if i % 2 == 0 else "smptehdbars")
         rel = f"Alps/c{i}.mov.mp4"
-        dst = clone_root / rel
+        dst = clone_root / f"id{i}.mov"
         dst.parent.mkdir(parents=True, exist_ok=True)
         shutil.move(str(src), str(dst))
         # non-zero normalisation must be ignored by the self-test
@@ -296,8 +296,7 @@ def _tag_plan(tmp_path, tags_by_name):
     items = []
     for i, name in enumerate(tags_by_name):
         rel = f"T/{name}.mp4"
-        (tmp_path / "T").mkdir(exist_ok=True)
-        (tmp_path / rel).write_bytes(b"x")
+        (tmp_path / f"{name}.mp4").write_bytes(b"x")
         items.append(PlanItem(name, rel, rel, 0.5, 8.5, Fraction(30000, 1001), 1.0, "T", 0.0, 0.0))
     return Plan(PlanRequest("t", ["T"], ""), Fraction(30000, 1001), items,
                 total_s=timeline_length(items))

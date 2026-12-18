@@ -1,9 +1,9 @@
-"""ENGINE TEST ONLY: a long render (default 3 h) straight from the catalog's clones.
+"""ENGINE TEST ONLY: a long render (default 3 h) straight from the catalog's clips.
 
     python tools/dryrun_3h.py --config CFG --hours 3 [--lut PATH] --music DIR --name NAME
                               [--backend auto|vulkan|cuda_cpu] [--overwrite]
 
-The plan cycles through every cloned clip as many times as needed (repeats get a
+The plan cycles through every scored clip as many times as needed (repeats get a
 distinct clip_id suffix "#rN") and the music folder is looped likewise (hard joins
 between tracks). Such a video repeats footage and MUST NOT be published. The plan is
 written to <output_root>/<NAME>/<NAME>_dryrun_plan.json and rendered through the same
@@ -41,10 +41,10 @@ BANNER = ("=" * 78 + "\n"
 def build_cycled_plan(recs, name: str, target_s: float, lut: str | None,
                       music_dir: str) -> Plan:
     """Cycle through recs (stable order) until the timeline reaches target_s exactly."""
-    recs = sorted((r for r in recs if r.clone_rel and _usable(r) >= MIN_CLIP_S),
+    recs = sorted((r for r in recs if r.tech_score is not None and _usable(r) >= MIN_CLIP_S),
                   key=lambda r: r.rel_path)
     if not recs:
-        raise SystemExit("Không có clip nào đã clone (chạy scan + clone trước).")
+        raise SystemExit("Không có clip nào đã chấm điểm (chạy scan + score trước).")
     chosen: list[tuple[object, int]] = []
     lengths: list[float] = []
     length = DISSOLVE_S  # sum(usable - D) + D identity (see planner)
@@ -76,7 +76,7 @@ def build_cycled_plan(recs, name: str, target_s: float, lut: str | None,
         b, t = normalisation(r, vl, vu, vv)
         items.append(PlanItem(
             clip_id=r.clip_id if k == 0 else f"{r.clip_id}#r{k}", rel_path=r.rel_path,
-            clone_rel=r.clone_rel, src_in=TRIM_HEAD_S, src_out=TRIM_HEAD_S + ln, src_fps=r.fps,
+            clone_rel=r.clone_rel or "", src_in=TRIM_HEAD_S, src_out=TRIM_HEAD_S + ln, src_fps=r.fps,
             score=1.0, topic=r.topic, norm_brightness=b, norm_temperature_k=t))
     total = timeline_length(items)
     req = PlanRequest(name=name, topics=sorted({r.topic for r in recs}),
