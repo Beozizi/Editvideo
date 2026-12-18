@@ -165,8 +165,29 @@ def plan_music(tracks: list[Track], duration_s: float, seed: int) -> MusicPlan:
         if chosen and bed_length(chosen) >= duration_s:
             break
         chosen.append(t)
-    total = bed_length(chosen)
-    return MusicPlan(chosen, total, max(0.0, duration_s - total), order[len(chosen):])
+    return fill(MusicPlan(chosen, 0.0, 0.0, order[len(chosen):]), duration_s, seed)
+
+
+def fill(plan: MusicPlan, need_s: float, seed: int) -> MusicPlan:
+    """Lengthen the bed to need_s: first with the unused tracks of the pool, then by playing
+    the tracks again, every pass in a new order and never one track twice in a row (unless
+    it is the only one). A long video has more hours than a music folder."""
+    tracks, pool = list(plan.tracks), list(plan.pool)
+    while pool and bed_length(tracks) < need_s:
+        tracks.append(pool.pop(0))
+    distinct = list({t.path: t for t in tracks if effective(t) > 0}.values())
+    passes = 0
+    while distinct and bed_length(tracks) < need_s:
+        passes += 1
+        order = list(distinct)
+        random.Random(seed + passes).shuffle(order)
+        if len(order) > 1 and order[0].path == tracks[-1].path:
+            order.append(order.pop(0))
+        for t in order:
+            if bed_length(tracks) >= need_s:
+                break
+            tracks.append(t)
+    return recount(MusicPlan(tracks, 0.0, 0.0, pool), need_s)
 
 
 def prepare_music(ff: FFmpeg, music_dir: Path, duration_s: float, seed: int,

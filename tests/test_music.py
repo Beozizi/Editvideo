@@ -2,7 +2,8 @@ import re
 import subprocess
 
 from pianoflow.music import (
-    Track, build_audio, list_tracks, measure_track, plan_music, prepare_music,
+    MusicPlan, Track, bed_length, build_audio, fill, list_tracks, measure_track, plan_music,
+    prepare_music, recount,
 )
 
 
@@ -13,15 +14,39 @@ def _probe_duration(ff, path) -> float:
     return float(out.strip())
 
 
-def test_plan_music_no_repeat_and_shortfall(tmp_path):
+def _t(tmp_path, name, dur=100.0):
+    return Track(tmp_path / f"{name}.mp3", dur, -20.0)
+
+
+def test_music_loops_when_the_folder_is_short(tmp_path):
     tracks = [Track(tmp_path / f"t{i}.mp3", 300.0, -20.0) for i in range(10)]
     plan = plan_music(tracks, 10800.0, seed=1)
-    assert plan.shortfall_s > 0
-    assert len({t.path for t in plan.tracks}) == len(plan.tracks) == 10
-    assert abs(plan.total_s - (3000 - 3.0 * 9)) < 1e-6
-    assert abs(plan.shortfall_s - (10800 - plan.total_s)) < 1e-6
-    # deterministic per seed
+    assert plan.shortfall_s == 0 and bed_length(plan.tracks) >= 10800.0 and plan.pool == []
+    assert abs(plan.total_s - bed_length(plan.tracks)) < 1e-6
+    names = [t.path.name for t in plan.tracks]
+    assert names[:10] != names[10:20] and sorted(names[:10]) == sorted(names[10:20])
+    assert all(x != y for x, y in zip(names, names[1:]))
+    # no more than is needed, and deterministic per seed
+    assert bed_length(plan.tracks[:-1]) < 10800.0
     assert [t.path for t in plan_music(tracks, 10800.0, 1).tracks] == [t.path for t in plan.tracks]
+
+
+def test_single_track_repeats(tmp_path):
+    plan = plan_music([_t(tmp_path, "a")], 450.0, seed=1)
+    assert plan.shortfall_s == 0 and len(plan.tracks) >= 5
+
+
+def test_no_music_stays_short(tmp_path):
+    plan = plan_music([], 450.0, seed=1)
+    assert plan.tracks == [] and plan.shortfall_s == 450.0
+
+
+def test_fill_uses_the_pool_before_repeating(tmp_path):
+    a, b = _t(tmp_path, "a"), _t(tmp_path, "b")
+    short = recount(MusicPlan([a], 0.0, 0.0, [b]), 350.0)
+    got = fill(short, 350.0, seed=3)
+    assert got.shortfall_s == 0 and got.tracks[:2] == [a, b] and got.pool == []
+    assert fill(got, 350.0, seed=3).tracks == got.tracks  # long enough: unchanged
 
 
 def test_plan_music_stops_when_covered(tmp_path):
