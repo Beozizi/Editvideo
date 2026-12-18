@@ -536,3 +536,85 @@ def test_review_candidates_are_the_clips_missing_from_the_round(render_app, tmp_
     assert [s["at"] for s in r["view"]["sections"]] == [0, *plan.rounds]
     with pytest.raises(UserError, match="không dùng được"):
         app.post("plan_edit", {"name": "V1", "op": "replace", "index": full, "clip": pick})
+
+
+def _as_premiere(xml, back):
+    import xml.etree.ElementTree as ET
+
+    from tests.test_premiere import premierize
+
+    tree = ET.parse(xml)
+    premierize(tree.getroot())
+    tree.write(back, encoding="utf-8", xml_declaration=True)
+    return str(back)
+
+
+def test_beauty_part_goes_to_premiere_and_back(render_app, tmp_path, monkeypatch):
+    from pathlib import Path
+
+    from pianoflow import premiere
+    from pianoflow.app import review_api
+
+    app, _home = render_app
+    out, plan = _looped_setup(app, tmp_path)
+    n = plan.beauty_count
+    assert n >= 2
+    monkeypatch.setattr(review_api.subprocess, "Popen", lambda cmd, **kw: None)
+    app.post("plan_edit", {"name": "V1", "op": "move", "indices": [n - 1], "to": 0})
+    xml = app.post("plan_export_beauty", {"name": "V1"})["path"]
+    assert xml.endswith("V1_phan-dep.xml")
+    tl = premiere.read_timeline(Path(_as_premiere(xml, tmp_path / "dep.xml")))
+    assert len(tl.video) == n and tl.music == []
+    app.post("plan_edit", {"name": "V1", "op": "undo"})
+
+    r = app.post("plan_import_beauty", {"name": "V1", "path": str(tmp_path / "dep.xml")})
+    v = r["view"]
+    head = [it["id"] for it in v["items"][:n]]
+    assert head == [plan.items[n - 1].clip_id, *(it.clip_id for it in plan.items[:n - 1])]
+    assert v["beauty_source"] == "premiere" and v["beauty_count"] == n
+    assert [s["label"] for s in v["sections"]][:2] == ["Phần đẹp", "Lượt 1"]
+    assert abs(v["total_s"] - v["want_s"]) < 0.1 and v["shortfall_s"] == 0
+    assert v["music"]["short_s"] == 0 and v["can_undo"] is True
+    first = v["sections"][1]["at"], v["sections"][2]["at"]
+    assert not set(head) & {it["id"] for it in v["items"][first[0]:first[1]]}
+    assert r["summary"].startswith(f"Phần đẹp {n} clip")
+    back = app.post("plan_edit", {"name": "V1", "op": "undo"})["view"]
+    assert back["beauty_source"] == "auto"
+    assert [it["id"] for it in back["items"]] == [it.clip_id for it in plan.items]
+    with pytest.raises(UserError, match="Chưa chọn file XML"):
+        app.post("plan_import_beauty", {"name": "V1", "path": str(tmp_path / "nope.xml")})
+
+
+def test_beauty_part_longer_than_the_video(render_app, tmp_path, monkeypatch):
+    from dataclasses import replace
+    from pathlib import Path
+
+    from pianoflow import music
+    from pianoflow.app import review_api
+
+    app, _home = render_app
+    out, plan = _looped_setup(app, tmp_path)
+    monkeypatch.setattr(review_api.subprocess, "Popen", lambda cmd, **kw: None)
+    xml = app.post("plan_export_beauty", {"name": "V1"})["path"]
+    back = _as_premiere(xml, tmp_path / "dep.xml")
+    short = replace(plan, request=replace(plan.request, duration_s=30.0))
+    mp = music.MusicPlan([music.Track(Path("t0.mp3"), 60.0, -20.0)], 60.0, 0.0)
+    app._write_plan(out / "_kehoach" / "V1.json", short, mp)
+    r = app.post("plan_import_beauty", {"name": "V1", "path": back})
+    assert [s["label"] for s in r["view"]["sections"]] == ["Phần đẹp"]
+    assert len(r["view"]["items"]) == plan.beauty_count and r["view"]["shortfall_s"] == 0
+    assert any("dài hơn thời lượng video" in n for n in r["notes"])
+
+
+def test_whole_timeline_import_is_one_round_and_keeps_enough_music(render_app, tmp_path, monkeypatch):
+    from pianoflow.app import review_api
+
+    app, _home = render_app
+    out, plan = _looped_setup(app, tmp_path)
+    monkeypatch.setattr(review_api.subprocess, "Popen", lambda cmd, **kw: None)
+    xml = app.post("plan_export_xml", {"name": "V1"})["path"]
+    r = app.post("plan_import", {"name": "V1", "path": _as_premiere(xml, tmp_path / "all.xml")})
+    v = r["view"]
+    assert [it["id"] for it in v["items"]] == [it.clip_id for it in plan.items]
+    assert [(s["label"], s["at"]) for s in v["sections"]][-1] == ("Lượt 1", 0)
+    assert v["beauty_count"] == 0 and v["music"]["short_s"] == 0

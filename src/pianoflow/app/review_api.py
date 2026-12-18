@@ -9,6 +9,9 @@ import re
 import subprocess
 import threading
 import time
+import zlib
+from dataclasses import replace
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .. import music, premiere, review, xmlexport
@@ -17,7 +20,7 @@ from ..catalogsync import source_root
 from ..config import Settings, load_settings
 from ..ffmpeg import FFmpeg, FFmpegError
 from ..names import validate_video_name
-from ..planner import Plan, _usable, eligible_clips
+from ..planner import BEAUTY_PREMIERE, Plan, _usable, eligible_clips, rebuild_rounds
 from ..shared import SharedStore
 from .core import UserError, config_path, error_text, home, norm_path, run_cli
 
@@ -32,6 +35,10 @@ _JOIN_RE = re.compile(r"/media/join/([0-9a-f]{16})\.m4a")
 
 def plan_file(settings: Settings, name: str) -> Path:
     return Path(settings.output_root) / "_kehoach" / f"{name}.json"
+
+
+def _music_seed(name: str) -> int:
+    return zlib.crc32(name.encode("utf-8"))  # the same rule as the plan command
 
 
 def _name(data: dict) -> str:
@@ -123,6 +130,10 @@ class ReviewMixin:
             return self._export_xml(data)
         if action == "plan_import":
             return self._import_premiere(data)
+        if action == "plan_export_beauty":
+            return self._export_beauty(data)
+        if action == "plan_import_beauty":
+            return self._import_beauty(data)
         return None
 
     # ---------------------------------------------------------------- Premiere round trip
@@ -167,9 +178,13 @@ class ReviewMixin:
             except premiere.ImportProblems as e:
                 raise UserError("Chưa dựng được từ file Premiere này. Hãy sửa trong Premiere "
                                 f"rồi xuất lại:\n{e}") from e
+            # a timeline made by hand is one block: no beauty part, one round
+            new_plan = replace(new_plan, beauty_source=BEAUTY_PREMIERE,
+                               rounds=[0] if new_plan.items else [])
+            need = review.music_need(new_plan)
             if not new_mp.tracks:
-                new_mp = mp
-            new_mp = music.recount(new_mp, review.music_need(new_plan))
+                new_mp = music.fill(music.recount(mp, need), need, _music_seed(name))
+            new_mp = music.recount(new_mp, need)
             stack = self._undo.setdefault(name, [])
             stack.append(text)
             del stack[:-UNDO_KEEP]
@@ -177,6 +192,79 @@ class ReviewMixin:
         return {"view": self._view(settings, name, new_plan, new_mp),
                 "notes": [*tl.notes, *notes, *more],
                 "summary": f"{len(new_plan.items)} clip, {len(new_mp.tracks)} bài nhạc"}
+
+    def _export_beauty(self, data: dict) -> dict:
+        """Write only the beauty part for Premiere; the editor cuts it there."""
+        name = _name(data)
+        settings, plan, _mp, _ = self._read_plan(name)
+        if not plan.beauty_count:
+            raise UserError("Timeline này chưa có phần đẹp (nó được nhập nguyên từ Premiere). "
+                            "Hãy lập lại timeline, hoặc dùng “Xuất XML cho Premiere”.")
+        head = review.refresh(replace(plan, items=plan.items[:plan.beauty_count], rounds=[]))
+        out = Path(settings.output_root) / name / f"{name}_phan-dep.xml"
+        try:
+            xmlexport.export_xmeml(head, music.MusicPlan([], 0.0, 0.0),
+                                   source_root(settings.shared_dir, settings.library_root), out)
+        except (OSError, ValueError) as e:
+            raise UserError(f"Không xuất được file XML: {e}") from e
+        subprocess.Popen(["explorer", "/select,", str(out)], creationflags=_NO_WINDOW)
+        return {"path": str(out)}
+
+    def _import_beauty(self, data: dict) -> dict:
+        """Put the beauty part the editor made in Premiere at the head of the video and lay
+        out the rounds after it anew."""
+        name = _name(data)
+        if self.job.running:
+            raise UserError("Đang có việc chạy, chưa nhập phần đẹp được. Hãy chờ xong hoặc bấm Dừng.")
+        xml = Path(norm_path(data.get("path", "")))
+        if not xml.is_file():
+            raise UserError("Chưa chọn file XML, hoặc file không còn ở đó.")
+        with self._edit_lock:
+            settings, plan, mp, text = self._read_plan(name)
+            cat = Catalog(settings.cache_db)
+            try:
+                clips = cat.all()
+                footage = cat.by_topics(plan.request.topics)
+            finally:
+                cat.close()
+            try:
+                tl = premiere.read_timeline(xml)
+                head, notes = premiere.build_plan(
+                    tl, clips, source_root(settings.shared_dir, settings.library_root), plan.request)
+            except premiere.ImportProblems as e:
+                raise UserError("Chưa dựng được phần đẹp từ file Premiere này. Hãy sửa trong "
+                                f"Premiere rồi xuất lại:\n{e}") from e
+            if not head.items:
+                raise UserError("File Premiere này không có clip hình nào.")
+            if tl.fps != plan.fps:
+                raise UserError(f"Phần đẹp phải giữ tốc độ khung hình của video "
+                                f"({float(plan.fps):.3f} fps); file này là {float(tl.fps):.3f} fps.")
+            notes = [*tl.notes, *notes]
+            if tl.music:
+                notes.append("Nhạc trong file phần đẹp không được dùng; nhạc của video vẫn xếp "
+                             "ở phần Nhạc bên dưới.")
+            try:
+                shared = SharedStore(settings.shared_dir, settings.machine_name)
+                ratings, last_used = shared.ratings(), shared.last_used()
+            except OSError:
+                ratings, last_used = {}, {}
+            pairs = set(review.past_pairs(self._history(settings, name)))
+            base = replace(plan, items=list(head.items), beauty_count=len(head.items),
+                           beauty_source=BEAUTY_PREMIERE, rounds=[])
+            new_plan = rebuild_rounds(base, footage, ratings, last_used, settings.weights,
+                                      datetime.now(timezone.utc), past_pairs=pairs)
+            if not new_plan.rounds:
+                notes.append("Phần đẹp dài hơn thời lượng video nên video chỉ gồm phần đẹp, "
+                             "không có lượt trộn nào.")
+            need = review.music_need(new_plan)
+            new_mp = music.fill(music.recount(mp, need), need, _music_seed(name))
+            stack = self._undo.setdefault(name, [])
+            stack.append(text)
+            del stack[:-UNDO_KEEP]
+            self._write_plan(plan_file(settings, name), new_plan, new_mp)
+        return {"view": self._view(settings, name, new_plan, new_mp), "notes": notes,
+                "summary": f"Phần đẹp {len(head.items)} clip, sau đó {len(new_plan.rounds)} "
+                           "lượt trộn"}
 
     def _edit(self, data: dict) -> dict:
         name = _name(data)
