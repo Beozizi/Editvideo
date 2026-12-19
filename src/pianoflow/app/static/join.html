@@ -1,0 +1,229 @@
+<!doctype html>
+<html lang="vi">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ghép video HM</title>
+<link rel="stylesheet" href="/static/style.css">
+<style>
+  td.order { width: 44px; color: var(--muted-fg); }
+  td .path { display: block; color: var(--muted-fg); font-size: 12px; word-break: break-all; }
+  td .why { display: block; color: var(--muted-fg); font-size: 12px; }
+  td.ops { white-space: nowrap; text-align: right; }
+  .tag.keep { background: var(--ok-soft); }
+</style>
+</head>
+<body data-quit-text="Đóng tool ghép video? Nếu đang ghép dở, việc ghép sẽ dừng lại; lần sau bấm Ghép video để làm tiếp.">
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <span class="brand-mark"><svg viewBox="0 0 24 24"><path d="M4 6h7v12H4zM13 6h7v12h-7zM11 12h2"/></svg></span>
+      <span>Ghép video HM<small>Nối nhiều video thành một</small></span>
+    </div>
+    <div class="nav">
+      <button data-view="join" data-title="Ghép video" class="active"><i data-ic="film"></i> Ghép video</button>
+    </div>
+    <div class="sidebar-spacer"></div>
+    <div class="nav">
+      <button data-view="help" data-title="Hướng dẫn"><i data-ic="help"></i> Hướng dẫn</button>
+    </div>
+    <button class="plain" id="quit"><i data-ic="power"></i> Thoát</button>
+    <div class="who">
+      <span class="who-avatar">PC</span>
+      <span><b id="machine">Máy này</b><span>Tool ghép · bản <span id="ver"></span></span></span>
+    </div>
+  </aside>
+
+  <main class="inset">
+    <div class="topbar"><h1 id="page-title">Ghép video</h1><span class="grow"></span></div>
+    <div class="content">
+
+      <section class="view active" id="view-join">
+        <div class="card" id="job-card" style="display:none">
+          <div class="card-head row-between">
+            <div><h2 id="job-title"></h2><p>Dừng giữa chừng không mất các video đã mã hóa lại.</p></div>
+            <span class="badge" id="job-badge"></span>
+          </div>
+          <div class="card-body">
+            <div class="progress" id="job-bar"><i></i></div>
+            <div class="job-line"><span class="stage" id="job-stage"></span><span class="muted" id="job-meta"></span></div>
+            <div class="note" id="job-message" style="display:none;margin-top:12px;white-space:pre-line"></div>
+            <div class="job-actions">
+              <button class="btn danger" id="job-stop"><i data-ic="stop"></i> Dừng</button>
+              <button class="btn" id="job-open" style="display:none"><i data-ic="folder"></i> Mở thư mục chứa video</button>
+              <button class="btn ghost" id="job-log-toggle">Xem nhật ký</button>
+            </div>
+            <pre class="log" id="job-log"></pre>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head row-between">
+            <div><h2>Các video cần ghép</h2><p>Ghép theo thứ tự từ trên xuống. Video nguồn không bị sửa hay xóa.</p></div>
+            <button class="btn primary" id="add"><i data-ic="plus"></i> Thêm video…</button>
+          </div>
+          <div class="card-body">
+            <div class="table-wrap">
+              <table>
+                <thead><tr><th></th><th>Video</th><th class="num">Thời lượng</th><th class="num">Dung lượng</th><th>Tool sẽ làm gì</th><th></th></tr></thead>
+                <tbody id="rows"></tbody>
+              </table>
+              <div class="empty" id="rows-empty">Chưa có video nào. Bấm “Thêm video…” và chọn từ hai video trở lên.</div>
+            </div>
+            <div class="note fail" id="check-error" style="display:none;margin-top:12px;white-space:pre-line"></div>
+            <div class="facts" id="facts" style="margin-top:14px"></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>Lưu video ghép</h2><p>Nên lưu trên ổ còn trống nhiều: video ghép nặng bằng tổng các video nguồn.</p></div>
+          <div class="card-body">
+            <div class="field"><label for="out">File xuất (.mp4)</label>
+              <div class="with-btn"><input class="input" id="out" placeholder="D:\Video\ten-video-ghep.mp4" autocomplete="off">
+                <button class="btn" id="out-pick">Chọn…</button></div>
+            </div>
+            <button class="btn primary lg block" id="start"><i data-ic="play"></i> Ghép video</button>
+          </div>
+        </div>
+      </section>
+
+      <section class="view" id="view-help">
+        <div class="card"><div class="card-head"><h2>Tool này làm gì</h2></div>
+          <div class="card-body">
+            <ol>
+              <li>Bấm <b>Thêm video…</b>, chọn các video cần nối (ví dụ phần đẹp bạn tự dựng, rồi video tool đã dựng). Dùng nút ↑ ↓ để xếp thứ tự.</li>
+              <li>Xem cột <b>Tool sẽ làm gì</b>: video nào đã đúng định dạng thì được <b>giữ nguyên</b> (chỉ chép, không giảm chất lượng, nhanh). Video khác định dạng được <b>mã hóa lại</b> một lần cho khớp.</li>
+              <li>Chọn nơi lưu, bấm <b>Ghép video</b>.</li>
+            </ol>
+            <p class="muted">Video dài nhất quyết định khung hình và tốc độ khung hình của video ghép, nên video dài (1–10 giờ) do tool dựng sẽ không bị mã hóa lại. Chỗ nối là cắt thẳng, không có hiệu ứng chuyển. Tiếng của từng video được giữ theo video đó; video không có tiếng được thêm tiếng im lặng. Sau khi ghép, tool tự kiểm tra độ dài và giải mã thử qua từng chỗ nối.</p>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+</div>
+
+<div class="modal-back" id="modal"><div class="modal">
+  <h3 id="modal-title"></h3><p id="modal-text"></p>
+  <div class="actions"><button class="btn" id="modal-cancel">Hủy</button><button class="btn primary" id="modal-ok">Đồng ý</button></div>
+</div></div>
+<div class="toast" id="toast"></div>
+<div class="offline" id="offline"><div><b>Ứng dụng đã đóng.</b><br>Hãy mở lại Ghép video HM từ thư mục cài đặt.</div></div>
+
+<script src="/static/common.js"></script>
+<script>
+"use strict";
+let files = [];          // paths, in join order
+let checked = null;      // answer of the last "check" for exactly these files
+let checkSeq = 0;
+let formLoaded = false;
+let running = false;
+
+const gb = (bytes) => (bytes / 1e9).toFixed(bytes >= 1e10 ? 0 : 1) + " GB";
+
+function drawRows() {
+  const info = new Map((checked ? checked.rows : []).map((r) => [r.path, r]));
+  $("#rows-empty").style.display = files.length ? "none" : "";
+  $("#rows").innerHTML = files.map((f, i) => {
+    const r = info.get(f);
+    const name = f.split("/").pop();
+    const what = r ? `<span class="tag ${r.why ? "warn" : "keep"}">${esc(r.action)}</span>` +
+      (r.why ? `<span class="why">${esc(r.why)}</span>` : "") : '<span class="muted">đang đọc…</span>';
+    return `<tr><td class="order">${i + 1}</td>
+      <td><b>${esc(name)}</b><span class="path">${esc(f)}</span></td>
+      <td class="num">${r ? hms(r.duration) : ""}</td><td class="num">${r ? gb(r.size) : ""}</td>
+      <td>${what}</td>
+      <td class="ops"><button class="btn sm" data-up="${i}" ${i ? "" : "disabled"} title="Đưa lên trên">↑</button>
+        <button class="btn sm" data-down="${i}" ${i < files.length - 1 ? "" : "disabled"} title="Đưa xuống dưới">↓</button>
+        <button class="btn sm danger" data-del="${i}" title="Bỏ khỏi danh sách">Bỏ</button></td></tr>`;
+  }).join("");
+  const c = checked;
+  $("#facts").innerHTML = !c ? "" : [
+    ["Video ghép", `${hms(c.total_s)} · khoảng ${c.out_gb} GB`],
+    ["Khung hình", c.target],
+    ["Phải mã hóa lại", c.encode_s > 0 ? `${hms(c.encode_s)} · bằng ${c.backend}` : "không có, chỉ chép"],
+    ["Thời gian ước tính", "khoảng " + hms(c.est_s)],
+    ["Chỗ trống tạm cần thêm", c.work_gb > 0 ? `khoảng ${c.work_gb} GB (xóa sau khi ghép xong)` : "không cần"],
+  ].map(([k, v]) => `<div><span class="muted">${k}</span><br><b>${esc(v)}</b></div>`).join("");
+  $("#start").disabled = running || files.length < 2;
+}
+
+// what will happen to every file; the first answer takes a few seconds (a test encode)
+async function check() {
+  const seq = ++checkSeq;
+  checked = null;
+  $("#check-error").style.display = "none";
+  drawRows();
+  if (files.length < 2) return;
+  try {
+    const r = await api("check", { files });
+    if (seq !== checkSeq) return;
+    checked = r;
+  } catch (e) {
+    if (seq !== checkSeq) return;
+    $("#check-error").textContent = e.message;
+    $("#check-error").style.display = "";
+  }
+  drawRows();
+}
+
+async function start(overwrite) {
+  const r = await act(() => api("start", { files, out: $("#out").value, overwrite: !!overwrite }));
+  if (!r) return;
+  if (r.exists) {
+    const yes = await askConfirm("File này đã có", "Đã có một file trùng tên ở nơi lưu. Ghép sẽ ghi đè lên file đó.",
+      "Ghi đè", "Đổi tên khác");
+    if (yes) start(true);
+    return;
+  }
+  $(".content").scrollTop = 0;
+}
+
+function render(s) {
+  $("#machine").textContent = s.machine;
+  $("#ver").textContent = s.version || "";
+  if (!formLoaded) {
+    formLoaded = true;
+    files = (s.form.files || []).slice();
+    $("#out").value = s.form.out || "";
+    check();
+  }
+  const was = running;
+  running = s.job.running;
+  renderJob(s.job, { okLabel: "Đã ghép xong" });
+  $("#job-open").style.display = !s.job.running && s.job.result === "ok" && s.last_out ? "" : "none";
+  $("#add").disabled = running;
+  if (was !== running) drawRows();
+}
+
+function wire() {
+  wireCommon();
+  $("#add").onclick = async () => {
+    const r = await act(() => api("pick_videos", { initial: files[files.length - 1] || "" }));
+    if (!r || !r.paths.length) return;
+    files = files.concat(r.paths);
+    check();
+  };
+  $("#rows").onclick = (e) => {
+    const b = e.target.closest("button");
+    if (!b || running) return;
+    const swap = (i, j) => { [files[i], files[j]] = [files[j], files[i]]; };
+    if (b.dataset.up) swap(+b.dataset.up, +b.dataset.up - 1);
+    else if (b.dataset.down) swap(+b.dataset.down, +b.dataset.down + 1);
+    else if (b.dataset.del) files.splice(+b.dataset.del, 1);
+    else return;
+    // the order changes nothing about what happens to a file: no new check needed for a move
+    if (b.dataset.del) check(); else drawRows();
+  };
+  $("#out-pick").onclick = async () => {
+    const r = await act(() => api("pick_save", { initial: $("#out").value || files[0] || "" }));
+    if (r && r.path) $("#out").value = r.path;
+  };
+  $("#start").onclick = () => start(false);
+  $("#job-open").onclick = () => act(() => api("open"));
+  startPolling(render);
+}
+wire();
+</script>
+</body>
+</html>

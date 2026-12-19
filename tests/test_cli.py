@@ -691,3 +691,20 @@ def test_score_stores_scores_and_warns_about_clips_it_could_not_read(tmp_path, m
     assert cli.main(["score", "--only", "Bali", "--config", cfg]) in (0, 1)
     assert cli.main(["score", "--only", "Khong co", "--config", cfg]) == 0
     assert "CẢNH BÁO" not in capsys.readouterr().out.split("Cần chấm điểm 0 clip")[-1]
+
+
+def test_plan_without_a_beauty_part(tmp_path, monkeypatch, capsys):
+    from pianoflow import cli, music
+
+    cfg = _cfg(tmp_path)
+    _fake_catalog(tmp_path)
+    monkeypatch.setattr(music, "prepare_music", lambda *a, **k: music.MusicPlan([], 0.0, 0.0))
+    assert cli.main(_plan_args(cfg, tmp_path, "--duration", "0:02:00", "--no-beauty")) in (0, 2)
+    doc = json.loads((tmp_path / "p.json").read_text(encoding="utf-8"))
+    assert doc["request"]["beauty"] is False and doc["beauty_count"] == 0
+    assert doc["beauty_source"] == "none" and doc["rounds"][0] == 0
+    assert "không có phần đẹp" in capsys.readouterr().out
+    # without the switch: version 1, as before
+    assert cli.main(_plan_args(cfg, tmp_path, "--duration", "0:02:00")) in (0, 2)
+    doc = json.loads((tmp_path / "p.json").read_text(encoding="utf-8"))
+    assert doc["request"]["beauty"] is True and doc["beauty_count"] >= 1

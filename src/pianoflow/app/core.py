@@ -260,24 +260,41 @@ if kind == "file":
 elif kind == "xml":
     p = filedialog.askopenfilename(parent=root, initialdir=initial or None,
         title="Chọn file XML xuất từ Premiere", filetypes=[("XML", "*.xml"), ("Tất cả", "*.*")])
+elif kind == "videos":
+    p = "
+".join(filedialog.askopenfilenames(parent=root, initialdir=initial or None,
+        title="Chọn các video cần ghép (giữ Ctrl để chọn nhiều)",
+        filetypes=[("Video", "*.mp4 *.mov *.m4v *.mkv"), ("Tất cả", "*.*")]))
+elif kind == "save":
+    p = filedialog.asksaveasfilename(parent=root, initialdir=initial or None,
+        title="Lưu video ghép thành", defaultextension=".mp4", filetypes=[("MP4", "*.mp4")])
 else:
     p = filedialog.askdirectory(parent=root, initialdir=initial or None, title="Chọn thư mục")
 sys.stdout.buffer.write((p or "").encode("utf-8"))
 '''
 
 
-def pick_path(kind: str, initial: str = "") -> str:
-    """Native Windows chooser (folder, .cube file or .xml file). '' when cancelled or unavailable."""
+def _pick(kind: str, initial: str) -> str:
     start = initial if initial and Path(initial).exists() else ""
     if start and Path(start).is_file():
         start = str(Path(start).parent)
     try:
-        r = subprocess.run([python_exe(), "-s", "-c", _PICK_SCRIPT,
-                            kind if kind in ("file", "xml") else "folder", start],
+        r = subprocess.run([python_exe(), "-s", "-c", _PICK_SCRIPT, kind, start],
                            capture_output=True, timeout=600, creationflags=_NO_WINDOW)
     except (OSError, subprocess.TimeoutExpired):
         return ""
-    return norm_path(r.stdout.decode("utf-8", errors="replace")) if r.returncode == 0 else ""
+    return r.stdout.decode("utf-8", errors="replace") if r.returncode == 0 else ""
+
+
+def pick_path(kind: str, initial: str = "") -> str:
+    """Native Windows chooser (folder, .cube file, .xml file, or "save": the name of a new
+    .mp4). '' when cancelled or unavailable."""
+    return norm_path(_pick(kind if kind in ("file", "xml", "save") else "folder", initial))
+
+
+def pick_videos(initial: str = "") -> list[str]:
+    """Native chooser for several video files at once; [] when cancelled."""
+    return [norm_path(p) for p in _pick("videos", initial).splitlines() if p.strip()]
 
 
 def open_in_explorer(path: Path) -> None:

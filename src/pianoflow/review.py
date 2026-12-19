@@ -369,6 +369,7 @@ def view(plan: Plan, mp: music.MusicPlan, history: list[Usage], pool=None) -> di
             "shortfall_s": plan.shortfall_s, "opening_count": plan.opening_count,
             "opening_s": float(OPENING_S), "items": items, "repeats": len(repeats),
             "beauty_count": plan.beauty_count, "beauty_source": plan.beauty_source,
+            "beauty": plan.request.beauty,
             "beauty_s": sections[0]["len_s"], "sections": sections,
             "balance": balance(plan, pool),
             "music": {"tracks": tracks, "total_s": total, "need_s": need,

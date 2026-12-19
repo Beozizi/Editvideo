@@ -39,6 +39,7 @@ MIN_SRC_HEIGHT = OUT_HEIGHT
 BEAUTY_AUTO = "auto"          # the planner picked the beauty part
 BEAUTY_PREMIERE = "premiere"  # the editor made it in Premiere
 BEAUTY_PICKED = "picked"      # the editor ticked its clips in the app
+BEAUTY_NONE = "none"          # version 2: the video has no beauty part
 ROUND_TRIES = 24              # shuffles tried per round; the one repeating least is kept
 
 
@@ -59,6 +60,9 @@ class PlanRequest:
     duration_s: float = DEFAULT_DURATION_S
     lut: str | None = None
     music_dir: str | None = None
+    # False (version 2): no beauty part; the video is rounds over the footage only, the
+    # editor renders the beauty part apart and joins the two videos afterwards
+    beauty: bool = True
 
 
 @dataclass
@@ -388,6 +392,9 @@ def build_plan(req: PlanRequest, clips: list[ClipRecord], ratings: dict[str, Rat
               for r in eligible}
     ranked = sorted(eligible, key=lambda r: (-scores[r.clip_id], r.clip_id))
     sim = _Sim(eligible, embeddings)
+
+    if not req.beauty:
+        return _with_rounds(req, fps, [], BEAUTY_NONE, eligible, ranked, scores, sim, past, now)
 
     def net(r: ClipRecord) -> float:
         return _usable(r) - DISSOLVE_S

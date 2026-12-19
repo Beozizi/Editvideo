@@ -91,6 +91,18 @@ driver mới, và trình duyệt Edge hoặc Chrome (Windows có sẵn Edge).
    Trong thư mục đó còn có file báo cáo và file .xml để mở timeline trong Premiere hoặc
    DaVinci Resolve (file .xml đang được hoàn thiện, chưa nên dựa vào).
 
+GHÉP VIDEO (tool riêng, mở bằng  "Ghep Video HM.bat"):
+   Nối nhiều video đã dựng xong thành một file, kể cả video dài 1-10 giờ.
+     a. Bấm "Thêm video…", chọn các video cần nối. Dùng nút lên/xuống để xếp thứ tự.
+     b. Cột "Tool sẽ làm gì" cho biết từng video: "Giữ nguyên" nghĩa là chỉ chép, không giảm
+        chất lượng, nhanh; "Mã hóa lại" nghĩa là video đó khác định dạng nên được mã hóa một
+        lần cho khớp. Video dài nhất quyết định khung hình và tốc độ khung hình, vì vậy
+        video dài do tool dựng luôn được giữ nguyên.
+     c. Chọn nơi lưu rồi bấm "Ghép video". Ổ lưu cần trống bằng tổng dung lượng các video.
+   Chỗ nối là cắt thẳng, không có chuyển cảnh. Tiếng của video nào đi theo video đó; video
+   không có tiếng được thêm tiếng im lặng. Video nguồn không bị sửa hay xóa.
+   Bấm Dừng rồi bấm Ghép lại thì các video đã mã hóa lại không phải làm lại.
+
 Dừng giữa chừng: bấm Dừng. Vào "Video đã dựng", bấm "Duyệt" ở video đó rồi bấm "Dựng video"
 là làm tiếp từ chỗ đã xong.
 Danh sách thư mục trống: ô "Thư mục footage trên NAS" trong Cài đặt sai, hoặc ổ mạng chưa

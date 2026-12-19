@@ -7,6 +7,7 @@ and check it. Start with ``python -m pianoflow.app.render_app``.
 """
 from __future__ import annotations
 
+import os
 import socket
 import sys
 import threading
@@ -25,6 +26,7 @@ from .core import (Job, StateFile, UserError, config_path, error_text, fmt_time,
 from .review_api import ReviewMixin, plan_file
 
 PORT = 47821
+PORT_V2 = 47822              # version 2 is an app of its own: both may be open at once
 IDLE_EXIT_S = 120.0          # no page open and nothing running -> the app closes itself
 VIDEO_LIST_MAX = 50
 FOLDERS_TTL_S = 60.0         # the folders of the footage folder are listed again after this
@@ -37,11 +39,23 @@ def _inside(path: str, other: str, same_only: bool = False) -> bool:
     return a == b or (not same_only and a.startswith(b + "/"))
 
 
+def env_variant() -> int:
+    """2 for the package without a beauty part (its launcher sets PIANOFLOW_VARIANT), else 1."""
+    return 2 if os.environ.get("PIANOFLOW_VARIANT", "").strip() == "2" else 1
+
+
+def port_of(variant: int) -> int:
+    return PORT_V2 if variant == 2 else PORT
+
+
 class RenderApp(ReviewMixin):
     app_id = "pianoflow-render"
     page = "render.html"
 
     def __init__(self) -> None:
+        self.variant = env_variant()
+        if self.variant == 2:
+            self.app_id = "pianoflow-render-v2"
         self.job = Job()
         self.memory = StateFile(home() / "app_state.json")
         self.last_seen = time.time()
@@ -229,6 +243,7 @@ class RenderApp(ReviewMixin):
         out = {"app": "render", "machine": socket.gethostname(), "configured": self.configured(),
                "settings": self._settings_view(), "form": self.memory.get("form", {}),
                "job": self.job.snapshot(), "last_name": self.last_name,
+               "variant": self.variant,
                "topics": [], "library_ok": True, "folders_read": False, "videos": []}
         if out["configured"]:
             try:
@@ -357,6 +372,8 @@ class RenderApp(ReviewMixin):
                     "--music", form["music"], "-o", str(plan_path)]
             if form["lut"]:
                 args += ["--lut", form["lut"]]
+            if self.variant == 2:
+                args.append("--no-beauty")
             job.set_stage("Đang xếp clip và đo nhạc ...")
             rc, lines = run_cli(job, args, cfg)
             self._videos = (0.0, [])
@@ -382,7 +399,7 @@ class RenderApp(ReviewMixin):
 
 def main(argv: list[str] | None = None) -> int:
     argv = sys.argv[1:] if argv is None else argv
-    return run_app(RenderApp, PORT, argv)
+    return run_app(RenderApp, port_of(env_variant()), argv)
 
 
 if __name__ == "__main__":

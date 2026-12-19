@@ -496,3 +496,32 @@ def test_pick_beauty_refuses_unknown_clips_and_nothing_ticked_is_the_planners_ch
     auto = pick_beauty(picked, [], clips + [low], {}, {}, W, NOW)
     assert auto.beauty_source == BEAUTY_AUTO
     assert [it.clip_id for it in auto.items] == [it.clip_id for it in plan.items]
+
+
+# ---------------------------------------------------------------- version 2: no beauty part
+
+@pytest.mark.parametrize("n,dur,duration", [(12, 20.0, 900), (7, 33.0, 3600), (40, 11.0, 43200),
+                                            (30, 20.0, 300), (1, 20.0, 120)])
+def test_no_beauty_plan_is_rounds_only_and_even(n, dur, duration):
+    clips = [rec(f"c{i:02d}", dur=dur + i % 3, tech=60 + i, kw=[f"k{i}"]) for i in range(n)]
+    request = replace(req(duration=duration), beauty=False)
+    plan = build_plan(request, clips, {}, {}, W, NOW)
+    assert plan.beauty_count == 0 and plan.opening_count == 0 and plan.beauty_source == "none"
+    assert plan.rounds and plan.rounds[0] == 0
+    assert plan.shortfall_s == 0 and abs(plan.total_s - duration) < 1e-6
+    shown = _shown(plan, clips)
+    assert max(shown) - min(shown) <= 1
+    ids = [it.clip_id for it in plan.items]
+    for a, b in _round_slices(plan)[:-1]:   # every full round shows every clip once
+        assert sorted(ids[a:b]) == sorted(c.clip_id for c in clips)
+    again = Plan.from_json(plan.to_json())
+    assert again.request.beauty is False and again.beauty_source == "none"
+
+
+def test_plan_files_without_the_beauty_switch_keep_their_beauty_part():
+    clips = [rec(f"c{i:02d}", kw=[f"k{i}"], tech=60 + i) for i in range(12)]
+    plan = build_plan(req(duration=900), clips, {}, {}, W, NOW)
+    import json
+    doc = json.loads(plan.to_json())
+    del doc["request"]["beauty"]
+    assert Plan.from_json(json.dumps(doc)).request.beauty is True

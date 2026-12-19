@@ -464,20 +464,25 @@ def segment_args(seg: Segment, plan: Plan, lut: Path | None, backend: Backend,
         out_label = "vout"
     args += ["-filter_complex", ";".join(parts), "-map", f"[{out_label}]", "-an",
              "-r", _frac_str(fps), "-frames:v", str(n_frames)]
-    gop = str(round(2 * fps))
-    if encoder_args is not None:
-        args += list(encoder_args)
-    elif backend == "vulkan":
-        # hevc_vulkan has no -forced-idr; every segment starts with an IDR anyway.
-        args += ["-c:v", "hevc_vulkan", "-rc_mode", "vbr", "-b:v", OUT_BITRATE,
-                 "-maxrate", OUT_MAXRATE, "-profile:v", "main10", "-g", gop]
-    else:
-        args += ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-b:v", OUT_BITRATE,
-                 "-maxrate", OUT_MAXRATE, "-profile:v", "main10", "-g", gop,
-                 "-forced-idr", "1"]
-    args += ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
-             "-color_range", "tv", str(out)]
+    args += list(encoder_args) if encoder_args is not None else output_encoder_args(backend, fps)
+    args += [*OUTPUT_COLOUR_ARGS, str(out)]
     return args
+
+
+OUTPUT_COLOUR_ARGS = ["-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+                      "-color_range", "tv"]
+
+
+def output_encoder_args(backend: Backend, fps: Fraction) -> list[str]:
+    """Encoder and rate control of every video the tool writes. The join tool encodes with
+    the same arguments: two files made with them can be joined without re-encoding."""
+    gop = str(round(2 * fps))
+    if backend == "vulkan":
+        # hevc_vulkan has no -forced-idr; every segment starts with an IDR anyway.
+        return ["-c:v", "hevc_vulkan", "-rc_mode", "vbr", "-b:v", OUT_BITRATE,
+                "-maxrate", OUT_MAXRATE, "-profile:v", "main10", "-g", gop]
+    return ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-b:v", OUT_BITRATE,
+            "-maxrate", OUT_MAXRATE, "-profile:v", "main10", "-g", gop, "-forced-idr", "1"]
 
 
 # ------------------------------------------------------------------------ backend / IO

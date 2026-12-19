@@ -15,8 +15,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PORTABLE = ROOT / "tools" / "portable"
-VERSION = "0.9.3"
-ROLE_TITLES = {"render": "Dung video", "cli": "dong lenh"}
+VERSION = "0.10.0"
+ROLE_TITLES = {"render": "Dung video", "render2": "Dung video V2 (khong phan dep)",
+               "cli": "dong lenh"}
 
 RUNTIME_FILES = ("python.exe", "pythonw.exe", "python3.dll", "python313.dll",
                  "vcruntime140.dll", "vcruntime140_1.dll", "LICENSE.txt")

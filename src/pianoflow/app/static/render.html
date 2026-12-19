@@ -11,7 +11,7 @@
   <aside class="sidebar">
     <div class="brand">
       <span class="brand-mark"><svg viewBox="0 0 24 24"><path d="M5 5v14M10 5v9M14 5v9M19 5v14M5 19h14"/></svg></span>
-      <span>Render Video HM<small>Dựng video</small></span>
+      <span><span id="brand-name">Render Video HM</span><small>Dựng video</small></span>
     </div>
     <button class="btn primary block" id="new-video"><i data-ic="plus"></i> Dựng video mới</button>
     <div class="nav">
@@ -78,6 +78,7 @@
           <div class="card">
             <div class="card-head"><h2>Thông tin video</h2><p>Điền xong bấm Lập timeline. Bạn sẽ duyệt thứ tự clip và nhạc trước khi dựng.</p></div>
             <div class="card-body">
+              <p class="muted" id="v2-note" style="display:none;margin:0 0 14px"><b>Bản 2:</b> video không có phần đẹp ở đầu, chỉ gồm các lượt trộn. Phần đẹp bạn dựng riêng, rồi nối hai video bằng tool “Ghép video HM”. Thời lượng nhập ở đây là độ dài phần tool dựng.</p>
               <div class="field"><label for="f-name">Tên video</label>
                 <input class="input" id="f-name" placeholder="Ví dụ: Thụy Sĩ mùa đông" autocomplete="off">
                 <span class="hint">Cũng là tên thư mục và tên file xuất ra.</span></div>
@@ -147,14 +148,14 @@
                   <button class="btn" id="rv-import"><i data-ic="folder"></i> 2. Nhập file từ Premiere…</button>
                 </div>
               </div>
-              <div class="premiere">
+              <div class="premiere" id="rv-card-pick">
                 <div><b>Nguồn mở đầu video (phần đẹp)</b>
                   <span>Video mở đầu bằng các nguồn đẹp bạn chọn, rồi tới các nguồn còn lại, mỗi nguồn một lần. Sau đó tool chiếu lại toàn bộ nguồn theo từng lượt trộn cho đủ thời lượng, sao cho số lần xuất hiện của các nguồn không lệch nhau quá 1.</span></div>
                 <div class="row-gap">
                   <button class="btn primary" id="rv-pick"><i data-ic="grid"></i> Chọn nguồn mở đầu…</button>
                 </div>
               </div>
-              <div class="premiere">
+              <div class="premiere" id="rv-card-beauty">
                 <div><b>Phần đẹp (đầu video) dựng trong Premiere</b>
                   <span>Video gồm phần đẹp ở đầu, rồi tới các lượt trộn: mỗi lượt chiếu hết footage một lần theo thứ tự khác nhau. Xuất riêng phần đẹp, mở trong Premiere để chọn và cắt những đoạn đẹp nhất (kéo thêm clip nào của footage cũng được), xuất Final Cut Pro XML rồi nhập lại: tool tự lập lại các lượt trộn phía sau.</span></div>
                 <div class="row-gap">
@@ -358,6 +359,13 @@ function render(s) {
   lastState = s;
   $("#machine").textContent = s.machine;
   $("#ver").textContent = s.version || "";
+  if (s.variant === 2 && !document.body.dataset.v2) {
+    // version 2: no beauty part; the editor renders it apart and joins the two videos
+    document.body.dataset.v2 = "1";
+    $("#brand-name").textContent = "Render Video HM V2";
+    document.title = "Render Video HM V2 · Dựng video";
+    $("#v2-note").style.display = "";
+  }
   $("#setup-note").style.display = s.configured ? "none" : "";
   if (!s.configured && !settingsLoaded) showView("settings");
 

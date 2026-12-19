@@ -1,0 +1,114 @@
+RENDER VIDEO HM V2 - DỰNG VIDEO, KHÔNG CÓ PHẦN ĐẸP (bản cho máy của bạn edit)
+==================================================
+
+Không cần cài gì thêm. Máy cần: Windows 10/11 64-bit, card NVIDIA (RTX 3060 / 5060 ...) có
+driver mới, và trình duyệt Edge hoặc Chrome (Windows có sẵn Edge).
+
+1. Giải nén ra một thư mục có đường dẫn ngắn, ví dụ D:\RenderVideoHM.
+
+2. Bấm đúp  kiem-tra-may.bat  (làm một lần trên mỗi máy, mất khoảng 1 phút).
+   Dòng KẾT LUẬN cho biết card của máy có dựng được không.
+
+3. Bấm đúp  "Render Video HM V2.bat"  để mở ứng dụng.
+
+4. Lần đầu, ứng dụng mở phần Cài đặt. Khai các ô sau rồi bấm Lưu:
+     - Thư mục footage trên NAS: thư mục chứa các thư mục footage, ví dụ  W:\4K Piano
+       Mỗi thư mục con trong đó (Alps, Canada, ...) là một chủ đề để chọn khi dựng.
+       App chỉ đọc thư mục này, không bao giờ ghi hay xóa gì trong đó.
+     - Thư mục xuất video: nên nằm trên ổ SSD, còn trống ít nhất 130 GB cho video 3 giờ.
+     - Thư mục chứa nguồn tạm: nơi app chép file gốc về trước khi dựng. Để trống thì
+       app dùng thư mục _nguon-tam trong thư mục xuất video. Cần ổ nhanh, còn trống
+       khoảng 60-140 GB cho mỗi giờ footage (footage ProRes nặng nhất).
+
+5. Ở màn hình "Dựng video": đặt tên, chọn thời lượng, chọn thư mục nhạc trên máy mình,
+   chọn LUT nếu cần, tích các thư mục footage, rồi bấm "Lập timeline".
+   Lần đầu nên thử 20 phút.
+
+   QUÉT VÀ CHẤM ĐIỂM (tự chạy khi bấm "Lập timeline"):
+   App đọc danh sách file của các thư mục đã tích, rồi chấm điểm chất lượng những clip
+   nó chưa biết. Chấm điểm mất khoảng 13 giây mỗi clip (thư mục 300 clip: khoảng 1 giờ),
+   nhưng chỉ phải làm MỘT LẦN cho mỗi clip trên mỗi máy; các lần sau chỉ chấm file mới.
+   Trong bảng thư mục, "chưa quét" nghĩa là máy này chưa chấm thư mục đó lần nào.
+   Bấm Dừng giữa chừng không mất phần đã chấm.
+
+6. Ứng dụng mở màn hình "Duyệt timeline". Ở đây bạn sửa trước khi dựng:
+     - Thứ tự hình: bấm để chọn clip (giữ Ctrl để chọn thêm, Shift để chọn cả dãy), rồi kéo
+       thả tới chỗ mới, hoặc gõ số vào ô "Chuyển tới vị trí". Có nút Xáo lại, Đổi clip khác,
+       Hoàn tác. Bấm đúp vào một ô để xem clip.
+       Nhãn "Đã dùng": clip từng có trong video khác (rê chuột để xem tên video).
+       Nhãn "Trùng cặp": hai clip liền nhau này cũng đi liền nhau trong một video đã làm,
+       hoặc ở một chỗ trước đó của chính video này.
+     - Nhạc: kéo để đổi thứ tự bài, Bỏ bài, Thêm bài. Ở mỗi chỗ nối hai bài có hai số:
+       "cắt đuôi" (bỏ bao nhiêu giây cuối bài trước) và "hòa tiếng" (hai bài chồng lên nhau
+       bao nhiêu giây, 0 = nối thẳng). Bấm "Nghe thử" để nghe đúng chỗ nối đó.
+       Ứng dụng đã tự cắt khoảng lặng ở đầu và cuối mỗi bài.
+   Mọi thay đổi được lưu ngay. Ưng rồi bấm "Dựng video".
+
+   CHỈNH TRONG PREMIERE (nên dùng cho video dài):
+     a. Ở màn hình Duyệt timeline bấm "1. Xuất XML cho Premiere".
+     b. Trong Premiere: File > Import, chọn file .xml đó. Đổi thứ tự clip, cắt clip, xóa
+        clip, xếp lại nhạc, kéo chỗ nối và độ dài hòa tiếng giữa hai bài.
+     c. Trong Premiere: File > Export > Final Cut Pro XML, lưu thành một file .xml mới.
+     d. Quay lại ứng dụng, bấm "2. Nhập file từ Premiere…", chọn file vừa lưu.
+        Ứng dụng báo nó đọc được gì. Kiểm tra rồi bấm "Dựng video".
+   Tool dựng được: thứ tự, cắt ngắn/kéo dài clip, xóa clip, nhạc và chỗ nối nhạc.
+   Mọi điểm cắt giữa hai clip hình đều thành chuyển cảnh mờ 1 giây.
+   Tool KHÔNG dựng được và sẽ báo rõ từng chỗ: đổi tốc độ, khoảng trống giữa các clip,
+   clip trên track hình thứ hai, nhạc trên nhiều track, file không có trong thư viện.
+   Hiệu ứng, chữ, chỉnh màu làm trong Premiere không đi theo; màu dùng LUT chọn ở form.
+
+   BẢN 2: KHÔNG CÓ PHẦN ĐẸP
+   Bản này không xếp phần đẹp ở đầu video. Video chỉ gồm các LƯỢT TRỘN: mỗi lượt có đủ
+   mọi clip, mỗi clip một lần, thứ tự mỗi lượt một khác, lặp cho tới khi đủ thời lượng.
+   Dòng "Số lần lặp" cho biết mỗi nguồn xuất hiện mấy lần; các nguồn không lệch nhau quá
+   1 lần. Nhạc cũng tự phát lại cho đủ.
+   Phần đẹp bạn tự dựng riêng (trong Premiere chẳng hạn) rồi xuất thành một file video.
+   Sau đó mở "Ghep Video HM.bat" để nối file phần đẹp với video tool đã dựng.
+   Thời lượng nhập ở form là độ dài phần tool dựng, chưa tính phần đẹp.
+   Nên xuất phần đẹp ở 4K, cùng tốc độ khung hình với video tool dựng, bitrate cao: tool
+   ghép sẽ mã hóa lại phần đẹp một lần cho khớp định dạng.
+
+   TẢI NGUỒN (tự chạy khi bấm "Dựng video"):
+   Video được dựng từ FILE GỐC, không qua bản nén trung gian nào. Trước khi dựng, app
+   chép các file gốc của video từ NAS về thư mục chứa nguồn tạm của máy này và hiện
+   số GB đã chép, tốc độ, thời gian còn lại. Một clip dùng lại ở nhiều lượt trộn chỉ
+   tải một lần. App kiểm tra trước khi chép: NAS mở được không, có file nào bị thiếu
+   hay đã đổi không, ổ đĩa có đủ chỗ không; thiếu gì thì dừng ngay và nói rõ.
+   Bị ngắt giữa chừng (mất mạng, bấm Dừng): bấm "Dựng video" lại, app chỉ chép phần
+   còn thiếu. Dựng xong và ĐẠT thì app tự xóa nguồn tạm của video đó; chưa đạt thì
+   giữ lại để lần sau không phải tải lại. App không bao giờ ghi hay xóa gì trên NAS.
+   Footage ProRes dựng chậm hơn footage H.264 (khoảng 2 lần thời lượng video mỗi giờ
+   trên máy RTX 5060), vì ProRes phải giải mã bằng CPU.
+
+7. Khi xong, ứng dụng báo ĐẠT hoặc báo lỗi. Bấm "Mở thư mục video" để lấy file .mp4.
+   Trong thư mục đó còn có file báo cáo và file .xml để mở timeline trong Premiere hoặc
+   DaVinci Resolve (file .xml đang được hoàn thiện, chưa nên dựa vào).
+
+GHÉP VIDEO (tool riêng, mở bằng  "Ghep Video HM.bat"):
+   Nối nhiều video đã dựng xong thành một file, kể cả video dài 1-10 giờ.
+     a. Bấm "Thêm video…", chọn các video cần nối. Dùng nút lên/xuống để xếp thứ tự.
+     b. Cột "Tool sẽ làm gì" cho biết từng video: "Giữ nguyên" nghĩa là chỉ chép, không giảm
+        chất lượng, nhanh; "Mã hóa lại" nghĩa là video đó khác định dạng nên được mã hóa một
+        lần cho khớp. Video dài nhất quyết định khung hình và tốc độ khung hình, vì vậy
+        video dài do tool dựng luôn được giữ nguyên.
+     c. Chọn nơi lưu rồi bấm "Ghép video". Ổ lưu cần trống bằng tổng dung lượng các video.
+   Chỗ nối là cắt thẳng, không có chuyển cảnh. Tiếng của video nào đi theo video đó; video
+   không có tiếng được thêm tiếng im lặng. Video nguồn không bị sửa hay xóa.
+   Bấm Dừng rồi bấm Ghép lại thì các video đã mã hóa lại không phải làm lại.
+
+Dừng giữa chừng: bấm Dừng. Vào "Video đã dựng", bấm "Duyệt" ở video đó rồi bấm "Dựng video"
+là làm tiếp từ chỗ đã xong.
+Danh sách thư mục trống: ô "Thư mục footage trên NAS" trong Cài đặt sai, hoặc ổ mạng chưa
+mở. Sửa xong bấm "Cập nhật danh sách thư mục".
+Báo "Không truy cập được thư viện footage" hoặc "Không mở được thư mục footage": mở lại ổ
+mạng, hoặc sửa ô đó trong Cài đặt.
+Lịch sử dùng clip ("Đã dùng", "Trùng cặp") và điểm của clip được lưu trên chính máy này,
+trong thư mục cache của ứng dụng. Chép cả thư mục ứng dụng sang bản mới để giữ chúng.
+Bản 2 và bản 1 là hai ứng dụng riêng, mở cùng lúc được. Mỗi bản có cài đặt và lịch sử riêng
+trong thư mục của nó.
+
+Nếu bấm đúp mà không thấy cửa sổ nào hiện ra: xem file  pianoflow_app_loi.log  trong thư mục
+này và gửi cho người hỗ trợ.
+
+ffmpeg đi kèm là bản "full build" của gyan.dev (giấy phép GPL). Python đi kèm theo giấy phép
+PSF (xem python\LICENSE.txt).

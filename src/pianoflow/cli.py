@@ -201,13 +201,15 @@ def cmd_plan(args) -> int:
         # a re-plan of the same video must not be steered away from its own earlier order
         past_pairs = review.past_pairs([u for u in shared.usages() if u[0] != args.name])
     req = PlanRequest(name=args.name, topics=topics, theme_text=args.theme, duration_s=duration,
-                      lut=str(lut) if lut else None, music_dir=str(music_dir))
+                      lut=str(lut) if lut else None, music_dir=str(music_dir),
+                      beauty=not args.no_beauty)
     plan = build_plan(req, clips, ratings, last_used, settings.weights,
                       now=datetime.now(timezone.utc), past_pairs=set(past_pairs))
     low_res = count_low_res(clips)
     if low_res:
         say(f"Loại {low_res} clip có độ phân giải dưới 3840×2160 (không phóng to footage).")
-    say(f"Kế hoạch '{args.name}': {len(plan.items)} clip, phần đẹp {plan.beauty_count} clip, "
+    head = f"phần đẹp {plan.beauty_count} clip" if req.beauty else "không có phần đẹp"
+    say(f"Kế hoạch '{args.name}': {len(plan.items)} clip, {head}, "
         f"{len(plan.rounds)} lượt trộn, tổng {_fmt_hms(plan.total_s)}, {float(plan.fps):.3f} fps.")
     say("Đang đo âm lượng các bài nhạc ...")
     music_len = (plan.total_s if plan.items else duration) + AUDIO_PAD_S
@@ -498,6 +500,8 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--lut", default=None, help="file LUT .cube (tùy chọn)")
     s.add_argument("--music", required=True, help="thư mục nhạc")
     s.add_argument("-o", "--output", required=True, help="file kế hoạch .json để lưu")
+    s.add_argument("--no-beauty", action="store_true",
+                   help="không xếp phần đẹp ở đầu: video chỉ gồm các lượt trộn (bản 2)")
     s.add_argument("--no-shared", action="store_true",
                    help="bỏ qua đánh giá và lịch sử dùng clip của máy này")
     s.set_defaults(func=cmd_plan)

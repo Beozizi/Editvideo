@@ -941,3 +941,28 @@ def test_review_page_has_the_source_picker_and_the_balance_line():
     assert "ondblclick" not in js.split("function wireReview")[1].split('$("#cand-close")')[0].split(
         '$("#rv-pick")')[1]
     assert "Chọn nguồn mở đầu" in page
+
+
+def test_version_2_plans_without_a_beauty_part_and_runs_beside_version_1(render_app, tmp_path,
+                                                                         monkeypatch):
+    from pianoflow.app import render_app as mod
+    _app, _home = render_app
+    form = {"name": "V9", "theme": "", "duration": "0:10:00", "music": "m", "lut": "",
+            "topics": ["Alps"]}
+    seen = {}
+    for variant in ("2", ""):
+        monkeypatch.setenv("PIANOFLOW_VARIANT", variant)
+        app = mod.RenderApp()
+        app.post("settings", {"library_root": str(_local_catalog(tmp_path)),
+                              "output_root": str(tmp_path / "out")})
+        runs = []
+        monkeypatch.setattr(mod, "run_cli", lambda job, args, cfg, runs=runs: (
+            runs.append(args) or (0, [])))
+        app.job.begin("x")
+        app._run(form)
+        seen[variant] = (app.state()["variant"], "--no-beauty" in runs[2], app.app_id,
+                         mod.port_of(app.variant))
+    assert seen["2"][:2] == (2, True) and seen[""][:2] == (1, False)
+    # the two versions are two apps: opening one must not close the other
+    assert seen["2"][2] != seen[""][2] and seen["2"][3] != seen[""][3]
+    assert seen[""][2:] == ("pianoflow-render", mod.PORT)

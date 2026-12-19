@@ -66,7 +66,7 @@ function renderReview() {
     ["Nhạc", `${num(m.tracks.filter((t) => t.needed).length)} bài · ${clock(m.total_s)}`],
     ["Phần đẹp", rv.beauty_count
       ? `${clock(rv.beauty_s)} · ${{ premiere: "dựng trong Premiere", picked: "bạn tích chọn" }[rv.beauty_source] || "app tự chọn"}`
-      : "không có"],
+      : (rv.beauty ? "không có" : "không có (bản 2: dựng riêng rồi ghép)")],
     ["Số lần lặp", rv.balance.min === rv.balance.max ? `mỗi nguồn ${rv.balance.max} lần`
       : `mỗi nguồn ${rv.balance.min}–${rv.balance.max} lần`],
     ["Lượt trộn", num(rounds.length) + (rounds.length > 1 ? ` · mỗi lượt đủ ${clock(Math.max(...rounds.map((s) => s.len_s)))}` : "")],
@@ -148,6 +148,9 @@ function renderToolbar() {
   $("#rv-import-beauty").disabled = rvJobRunning;
   $("#rv-pick").disabled = rvJobRunning;
   $("#rv-export-beauty").disabled = !rv.beauty_count;
+  // version 2 has no beauty part: nothing to tick, nothing to send to Premiere
+  $("#rv-card-pick").style.display = rv.beauty ? "" : "none";
+  $("#rv-card-beauty").style.display = rv.beauty ? "" : "none";
   $("#rv-render").disabled = rvJobRunning || rv.music.short_s > 0.05;
   $("#rv-render-text").textContent = rv.done ? "Dựng lại video" : "Dựng video";
   $$("#rv-grid .tile").forEach((t) => t.classList.toggle("sel", sel.has(Number(t.dataset.i))));
