@@ -63,7 +63,7 @@ driver mới, và trình duyệt Edge hoặc Chrome (Windows có sẵn Edge).
    Dòng "Số lần lặp" cho biết mỗi nguồn xuất hiện mấy lần; các nguồn không lệch nhau quá
    1 lần. Nhạc cũng tự phát lại cho đủ.
    Phần đẹp bạn tự dựng riêng (trong Premiere chẳng hạn) rồi xuất thành một file video.
-   Sau đó mở "Ghep Video HM.bat" để nối file phần đẹp với video tool đã dựng.
+   Sau đó mở "Join Video HM.bat" để nối file phần đẹp với video tool đã dựng.
    Thời lượng nhập ở form là độ dài phần tool dựng, chưa tính phần đẹp.
    Nên xuất phần đẹp ở 4K, cùng tốc độ khung hình với video tool dựng, bitrate cao: tool
    ghép sẽ mã hóa lại phần đẹp một lần cho khớp định dạng.
@@ -92,7 +92,7 @@ HÀNG CHỜ DỰNG:
    tạm ngưng, bấm "Tiếp tục hàng chờ" để chạy tiếp. Tắt ứng dụng mở lại hàng chờ vẫn còn.
    Lập timeline cho thư mục chưa chấm điểm trong lúc đang dựng sẽ làm cả hai chậm hơn.
 
-GHÉP VIDEO (tool riêng, mở bằng  "Ghep Video HM.bat"):
+JOIN VIDEO HM - GHÉP VIDEO (tool riêng, mở bằng  "Join Video HM.bat"):
    Nối nhiều video đã dựng xong thành một file, kể cả video dài 1-10 giờ.
      a. Bấm "Thêm video…", chọn các video cần nối. Dùng nút lên/xuống để xếp thứ tự.
      b. Cột "Tool sẽ làm gì" cho biết từng video: "Giữ nguyên" nghĩa là chỉ chép, không giảm

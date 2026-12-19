@@ -1,4 +1,4 @@
-"""Ghép video HM: the app that joins finished videos into one file (see pianoflow.join).
+"""Join Video HM: the app that joins finished videos into one file (see pianoflow.join).
 
 A tool of its own, beside the render app: pick the videos in order, see what will happen to
 each (kept as it is, or encoded once to fit the others), join.

@@ -1,5 +1,5 @@
 @echo off
-rem Opens the Ghep video HM app (joins finished videos into one file). Uses the bundled Python and ffmpeg.
+rem Opens the Join Video HM app (joins finished videos into one file). Uses the bundled Python and ffmpeg.
 cd /d "%~dp0"
 set "PIANOFLOW_HOME=%~dp0."
 set "PYTHONHOME="
