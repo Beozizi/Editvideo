@@ -487,8 +487,72 @@ def test_start_asks_before_replacing_an_existing_timeline(render_app, tmp_path):
     music_dir.mkdir()
     (music_dir / "a.mp3").write_bytes(b"x")
     form = {"name": "V1", "topics": ["Alps"], "duration": "0:01:30", "music": str(music_dir)}
-    assert app.post("start", form) == {"exists": True}
+    assert app.post("start", form) == {"exists": True, "music_changed": False, "old_music": "",
+                                       "tracks": 2}
     assert app.job.snapshot()["running"] is False
+
+
+def test_start_takes_music_from_a_new_folder_and_keeps_the_clips(render_app, tmp_path, monkeypatch):
+    import json
+    import time
+    from pathlib import Path
+
+    from pianoflow import music
+    app, _home = render_app
+    _review_setup(app, tmp_path)
+    plan_path = tmp_path / "out" / "_kehoach" / "V1.json"
+    before = json.loads(plan_path.read_text(encoding="utf-8"))
+    before["request"]["music_dir"] = str(tmp_path / "old music")
+    plan_path.write_text(json.dumps(before), encoding="utf-8")
+    new = tmp_path / "new music"
+    (new / "album").mkdir(parents=True)
+    (new / "a.mp3").write_bytes(b"x")
+    (new / "album" / "b.mp3").write_bytes(b"x")
+    (new / "album" / "broken.mp3").write_bytes(b"x")
+    form = {"name": "V1", "topics": ["Alps"], "duration": "0:01:30", "music": str(new)}
+    # the saved timeline took its music elsewhere: the answer says so, nothing is started
+    got = app.post("start", form)
+    assert got["exists"] is True and got["music_changed"] is True and got["tracks"] == 2
+    assert app.job.snapshot()["running"] is False
+
+    def measure(ff, p):
+        if Path(p).name == "broken.mp3":
+            raise music.FFmpegError("bad")
+        return music.Track(Path(p), 70.0, -18.0)
+
+    monkeypatch.setattr(music, "measure_track", measure)
+    assert app.post("start", {**form, "remusic": True}) == {}
+    for _ in range(200):
+        if not app.job.snapshot()["running"]:
+            break
+        time.sleep(0.05)
+    snap = app.job.snapshot()
+    assert snap["result"] == "review" and "2 bài" in snap["message"], snap
+    assert any("broken.mp3" in ln for ln in snap["log"])
+    after = json.loads(plan_path.read_text(encoding="utf-8"))
+    assert after["items"] == before["items"] and after["rounds"] == before["rounds"]
+    assert Path(after["request"]["music_dir"]) == new
+    assert {Path(t["path"]).name for t in after["music"]["tracks"]} == {"a.mp3", "b.mp3"}
+    assert after["music"]["shortfall_s"] == 0
+    assert app.state()["last_name"] == "V1"
+    assert app.post("plan_view", {"name": "V1"})["view"]["can_undo"] is True
+    # asked again with the same folder: an ordinary "exists"
+    got = app.post("start", form)
+    assert got["exists"] is True and got["music_changed"] is False
+
+    # a folder where nothing can be read leaves the timeline as it was
+    monkeypatch.setattr(music, "measure_track", lambda ff, p: measure(ff, Path("broken.mp3")))
+    bad = tmp_path / "bad music"
+    bad.mkdir()
+    (bad / "x.mp3").write_bytes(b"x")
+    assert app.post("start", {**form, "music": str(bad), "remusic": True}) == {}
+    for _ in range(200):
+        if not app.job.snapshot()["running"]:
+            break
+        time.sleep(0.05)
+    snap = app.job.snapshot()
+    assert snap["result"] == "fail" and "không đọc được bài nào" in snap["message"]
+    assert json.loads(plan_path.read_text(encoding="utf-8")) == after
 
 
 def test_render_settings_keep_the_source_folder_and_the_local_footage_folder(render_app, tmp_path):

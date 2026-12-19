@@ -412,11 +412,21 @@ function render(s) {
   }
 }
 
-async function startPlan(replan) {
-  const r = await act(() => api("start", { ...formData(), replan: !!replan }));
+async function startPlan(replan, remusic) {
+  const r = await act(() => api("start", { ...formData(), replan: !!replan, remusic: !!remusic }));
   if (!r) return;
   if (r.exists) {
     const name = $("#f-name").value.trim();
+    if (r.music_changed) {
+      // the saved timeline keeps its own music: a newly chosen folder must be asked for
+      const now = r.tracks ? `đang dùng ${r.tracks} bài nhạc từ thư mục ${r.old_music}`
+        : "chưa có bài nhạc nào" + (r.old_music ? ` (lập với thư mục ${r.old_music})` : "");
+      const take = await askConfirm("Lấy nhạc từ thư mục đang chọn?",
+        `Timeline đã có của “${name}” ${now}. Thư mục nhạc đang chọn là ${$("#f-music").value.trim()}. ` +
+        "Lấy nhạc từ thư mục đang chọn cho timeline này? Thứ tự clip giữ nguyên.",
+        "Lấy nhạc từ thư mục này", "Không, giữ nhạc cũ");
+      if (take) { startPlan(false, true); return; }
+    }
     const keep = await askConfirm("Đã có timeline tên này", `Video “${name}” đã có timeline, có thể đã ` +
       "được chỉnh. Mở lại để duyệt tiếp, hay lập lại từ đầu (mất các chỉnh sửa)?",
       "Mở timeline đã có", "Lập lại từ đầu");

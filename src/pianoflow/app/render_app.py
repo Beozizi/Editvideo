@@ -315,7 +315,14 @@ class RenderApp(ReviewMixin):
         self.memory.set("form", form)
         # a timeline of this name may already carry the editor's changes: ask before redoing it
         if plan_file(load_settings(config_path()), name).is_file() and not data.get("replan"):
-            return {"exists": True}
+            if not data.get("remusic"):
+                return {"exists": True, **self._music_status(name, music)}
+            # the saved clip order stays; only the music is taken again, from this folder
+            if not self.job.begin(f"Lấy nhạc cho “{name}”"):
+                raise UserError("Đang có một việc chạy. Hãy chờ xong hoặc bấm Dừng.")
+            self.last_name = name
+            threading.Thread(target=self._run_music, args=(name, music), daemon=True).start()
+            return {}
         if not self.job.begin(f"Lập timeline “{name}”"):
             raise UserError("Đang có một việc chạy. Hãy chờ xong hoặc bấm Dừng.")
         self.last_name = name

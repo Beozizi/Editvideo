@@ -17,6 +17,7 @@ from pathlib import Path
 
 from .. import music, premiere, review, sources, xmlexport
 from ..catalog import Catalog
+from ..cli import _fmt_hms
 from ..config import Settings, load_settings
 from ..ffmpeg import FFmpeg, FFmpegError
 from ..names import validate_video_name
@@ -40,6 +41,10 @@ def plan_file(settings: Settings, name: str) -> Path:
 
 def _music_seed(name: str) -> int:
     return zlib.crc32(name.encode("utf-8"))  # the same rule as the plan command
+
+
+def _same_dir(a: str, b: str) -> bool:
+    return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
 
 
 def _name(data: dict) -> str:
@@ -108,6 +113,59 @@ class ReviewMixin:
         out["done"] = (folder / f"{name}.mp4").is_file() and _report_passed(
             folder / f"{name}_baocao.txt")
         return out
+
+    # ---------------------------------------------------------------- music of a saved timeline
+
+    def _music_status(self, name: str, folder: str) -> dict:
+        """The music of the saved timeline against the folder chosen on the form."""
+        try:
+            _settings, plan, mp, _text = self._read_plan(name)
+        except UserError:
+            return {"music_changed": False, "old_music": "", "tracks": 0}
+        old = plan.request.music_dir or ""
+        # a timeline that does not say where its music came from is taken as it is
+        moved = bool(old) and not _same_dir(old, folder)
+        return {"music_changed": moved or not mp.tracks, "old_music": norm_path(old) if old else "",
+                "tracks": len(mp.tracks)}
+
+    def _run_music(self, name: str, folder: str) -> None:
+        """Measure the tracks of another music folder and lay them under the saved timeline;
+        the clips stay as the editor left them."""
+        job = self.job
+        try:
+            settings, _plan, _mp, _text = self._read_plan(name)
+            ff = FFmpeg(settings.ffmpeg_dir)
+            paths = music.list_tracks(Path(folder))
+            good: list[music.Track] = []
+            for k, p in enumerate(paths):
+                if job.cancelled:
+                    job.finish("cancelled", "Đã dừng. Nhạc của timeline giữ nguyên như cũ.")
+                    return
+                job.set_stage(f"Đang đo bài nhạc {k + 1}/{len(paths)}", round(100 * k / len(paths)))
+                try:
+                    good.append(music.measure_track(ff, p))
+                except FFmpegError:
+                    job.log(f"Bỏ qua bài nhạc lỗi: {p.name}")
+            if not good:
+                job.finish("fail", f"Thư mục nhạc không đọc được bài nào: {folder}\n"
+                                   "Nhạc của timeline giữ nguyên như cũ.")
+                return
+            with self._edit_lock:
+                settings, plan, _mp, text = self._read_plan(name)
+                mp = music.plan_music(good, review.music_need(plan), _music_seed(name))
+                plan = replace(plan, request=replace(plan.request, music_dir=str(Path(folder))))
+                stack = self._undo.setdefault(name, [])
+                stack.append(text)
+                del stack[:-UNDO_KEEP]
+                self._write_plan(plan_file(settings, name), plan, mp)
+            job.log(f"Nhạc: {len(mp.tracks)} bài, tổng {_fmt_hms(mp.total_s)}.")
+            job.finish("review", f"Đã lấy nhạc từ thư mục mới: {len(mp.tracks)} bài, tổng "
+                                 f"{_fmt_hms(mp.total_s)}. Thứ tự clip giữ nguyên. Hãy duyệt nhạc "
+                                 "rồi bấm Dựng video.")
+        except UserError as e:
+            job.finish("fail", str(e))
+        except Exception as e:  # noqa: BLE001 - the page must always get a result
+            job.finish("fail", f"Lỗi không mong muốn: {type(e).__name__}: {e}")
 
     # ---------------------------------------------------------------- actions
 
