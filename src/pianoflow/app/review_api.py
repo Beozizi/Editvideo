@@ -6,6 +6,7 @@ import hashlib
 import json
 import os
 import re
+import sqlite3
 import subprocess
 import threading
 import time
@@ -340,7 +341,7 @@ class ReviewMixin:
                 clips = cat.by_topics(plan.request.topics)
             finally:
                 cat.close()
-        except (OSError, ValueError):
+        except (OSError, ValueError, sqlite3.Error):
             return []
         try:
             ratings = SharedStore(settings.history_dir, settings.machine_name).ratings()

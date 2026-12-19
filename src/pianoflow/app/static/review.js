@@ -85,8 +85,8 @@ function renderReview() {
   if (!rv.balance.even) notes.push(["fail", unevenText() + " Bấm “Chọn nguồn mở đầu…” rồi Áp dụng " +
     "để tool xếp lại cho đều, hoặc bấm Hoàn tác."]);
   if (rv.beauty_source === "picked" && !rounds.length) {
-    notes.push(["warn", "Các nguồn mở đầu bạn tích đã dài bằng hoặc hơn thời lượng video, nên video " +
-      "chỉ gồm phần mở đầu, không có lượt trộn nào."]);
+    notes.push(["warn", "Các nguồn mở đầu bạn tích đã chiếm gần hết hoặc quá thời lượng video, nên không còn " +
+      "chỗ cho lượt trộn nào: video chỉ gồm phần mở đầu."]);
   }
   if (rv.repeats > 0) {
     notes.push(["", `Có ${num(rv.repeats)} cặp clip liền nhau đã xuất hiện ở một video đã làm hoặc ở ` +
@@ -100,8 +100,7 @@ function renderReview() {
   renderToolbar();
 }
 
-function unevenText() {
-  const b = rv.balance;
+function unevenText(b = rv.balance) {
   const list = (rows) => rows.map((r) => `${r.file} (${r.n} lần)`).join(", ");
   let text = `Số lần xuất hiện của các nguồn đang lệch nhau quá 1 lần (ít nhất ${b.min}, nhiều nhất ${b.max}).`;
   if (b.over.length) text += ` Nhiều: ${list(b.over)}.`;
@@ -260,7 +259,7 @@ function renderSources() {
   const total = srcPicked.reduce((a, id) => a + (by.get(id) ? by.get(id).usable : 0), 0)
     - Math.max(0, srcPicked.length - 1);
   let text = `Tích những nguồn đẹp sẽ mở đầu video, theo đúng thứ tự muốn chiếu (số trên ô là thứ tự). ` +
-    `Bấm đúp để xem clip. Có ${num(srcClips.length)} nguồn dùng được. ` +
+    `Bấm “Xem” trên ô để mở clip. Có ${num(srcClips.length)} nguồn dùng được. ` +
     (srcPicked.length ? `Đã tích ${num(srcPicked.length)} nguồn · khoảng ${clock(total)}.`
       : "Chưa tích nguồn nào: bấm Áp dụng thì app tự chọn phần mở đầu.");
   if (srcPicked.length && total >= srcWant) text += ` Đã dài hơn thời lượng video (${clock(srcWant)}): video sẽ chỉ gồm các nguồn này.`;
@@ -270,14 +269,15 @@ function renderSources() {
       <div class="thumb"><img loading="lazy" src="/thumb/${esc(c.id)}.jpg" alt="" onerror="this.style.visibility='hidden'">
         ${at.has(c.id) ? `<span class="no">${at.get(c.id)}</span>` : ""}<span class="len">${mmss(c.usable)}</span></div>
       <div class="cap"><span>${esc(c.file)}</span></div>
-      <div class="tags">${c.used.length ? `<span class="tag" title="Đã dùng trong: ${esc(c.used.join(", "))}">Đã dùng ${c.used.length}</span>` : ""}</div></div>`).join("");
+      <div class="tags"><button class="btn sm ghost" data-view="${esc(c.id)}" title="Mở clip này để xem">Xem</button>
+        ${c.used.length ? `<span class="tag" title="Đã dùng trong: ${esc(c.used.join(", "))}">Đã dùng ${c.used.length}</span>` : ""}</div></div>`).join("");
 }
 
 async function startRender(overwrite, unevenOk) {
   const r = await act(() => api("plan_render", { name: rvName, overwrite: !!overwrite, uneven_ok: !!unevenOk }));
   if (!r) return;
   if (r.uneven) {
-    const yes = await askConfirm("Số lần lặp của các nguồn chưa đều", unevenText() +
+    const yes = await askConfirm("Số lần lặp của các nguồn chưa đều", unevenText(r.balance) +
       "\n\nQuy tắc của video là các nguồn không lệch nhau quá 1 lần. Vẫn dựng như thế này?",
       "Vẫn dựng", "Quay lại sửa");
     if (yes) startRender(overwrite, true);
@@ -401,6 +401,8 @@ function wireReview() {
   $("#src-cancel").onclick = () => $("#src").classList.remove("show");
   $("#src-none").onclick = () => { srcPicked = []; renderSources(); };
   $("#src-grid").onclick = (e) => {
+    const see = e.target.closest("[data-view]");
+    if (see) { act(() => api("plan_open_clip", { name: rvName, clip: see.dataset.view })); return; }
     const t = e.target.closest(".tile[data-src]");
     if (!t) return;
     const id = t.dataset.src;
@@ -410,11 +412,15 @@ function wireReview() {
     renderSources();
     $("#src-grid").scrollTop = top;
   };
-  $("#src-grid").ondblclick = (e) => {
-    const t = e.target.closest(".tile[data-src]");
-    if (t) act(() => api("plan_open_clip", { name: rvName, clip: t.dataset.src }));
-  };
   $("#src-apply").onclick = async () => {
+    if (rv.beauty_source === "premiere") {
+      const yes = await askConfirm("Thay phần đã dựng trong Premiere?", rv.beauty_count
+        ? "Phần đẹp của video này được dựng trong Premiere. Áp dụng sẽ thay nó bằng các nguồn đã tích: " +
+          "mỗi nguồn một lần, đủ độ dài, không giữ các chỗ cắt làm trong Premiere."
+        : "Timeline này được nhập nguyên từ Premiere. Áp dụng sẽ thay cả timeline bằng cách xếp của tool.",
+        "Thay", "Giữ nguyên");
+      if (!yes) return;
+    }
     $("#src").classList.remove("show");
     const r = await edit("beauty", { clips: srcPicked });
     if (r) toast(srcPicked.length ? `Đã đặt ${srcPicked.length} nguồn mở đầu và lập lại các lượt trộn. Bấm Hoàn tác nếu không ưng.`

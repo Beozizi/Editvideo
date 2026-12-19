@@ -864,6 +864,10 @@ def test_review_page_has_the_source_picker_and_the_balance_line():
     ids = set(re.findall(r'id="([^"]+)"', page))
     used = set(re.findall(r'[$][(]"#([A-Za-z0-9_-]+)"[)]', js))
     assert used - ids == set()                      # every element review.js touches exists
-    for needle in ("plan_sources", '"beauty"', "uneven_ok", "rv.balance"):
+    for needle in ("plan_sources", '"beauty"', "uneven_ok", "rv.balance", "data-view",
+                   "unevenText(r.balance)"):
         assert needle in js, needle
+    # review: a double click cannot work on a grid that every click redraws
+    assert "ondblclick" not in js.split("function wireReview")[1].split('$("#cand-close")')[0].split(
+        '$("#rv-pick")')[1]
     assert "Chọn nguồn mở đầu" in page
