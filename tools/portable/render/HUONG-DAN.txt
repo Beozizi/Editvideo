@@ -1,15 +1,15 @@
-PIANOFLOW - DỰNG VIDEO (bản cho máy của bạn edit)
+RENDER VIDEO HM - DỰNG VIDEO (bản cho máy của bạn edit)
 ==================================================
 
 Không cần cài gì thêm. Máy cần: Windows 10/11 64-bit, card NVIDIA (RTX 3060 / 5060 ...) có
 driver mới, và trình duyệt Edge hoặc Chrome (Windows có sẵn Edge).
 
-1. Giải nén ra một thư mục có đường dẫn ngắn, ví dụ D:\PianoFlow.
+1. Giải nén ra một thư mục có đường dẫn ngắn, ví dụ D:\RenderVideoHM.
 
 2. Bấm đúp  kiem-tra-may.bat  (làm một lần trên mỗi máy, mất khoảng 1 phút).
    Dòng KẾT LUẬN cho biết card của máy có dựng được không.
 
-3. Bấm đúp  "PianoFlow Dung video.bat"  để mở ứng dụng.
+3. Bấm đúp  "Render Video HM.bat"  để mở ứng dụng.
 
 4. Lần đầu, ứng dụng mở phần Cài đặt. Khai các ô sau rồi bấm Lưu:
      - Thư mục footage trên NAS: thư mục chứa các thư mục footage, ví dụ  W:\4K Piano

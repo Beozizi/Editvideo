@@ -119,7 +119,7 @@ def test_http_state_page_and_static(served):
                                                         "version": APP_VERSION}
     ping = json.loads(_get(base + "/api/ping")[1])
     assert (ping["app"], ping["version"], ping["busy"]) == ("fake", APP_VERSION, False)
-    assert "PianoFlow" in _get(base + "/")[1]
+    assert "Render Video HM" in _get(base + "/")[1]
     assert "--primary" in _get(base + "/static/style.css")[1]
     for bad in ("/static/../core.py", "/static/nope.css", "/static/README.txt", "/other"):
         with pytest.raises(urllib.error.HTTPError) as e:

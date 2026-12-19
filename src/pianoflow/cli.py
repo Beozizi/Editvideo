@@ -474,7 +474,7 @@ def _append_timings(path: Path, timings: dict[str, float]) -> None:
 
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="pianoflow",
-                                description="PianoFlow: tự dựng video piano 4K dài từ thư viện footage.")
+                                description="Render Video HM: tự dựng video piano 4K dài từ thư viện footage.")
     common = argparse.ArgumentParser(add_help=False)
     common.add_argument("--config", default="config.toml",
                         help="file cấu hình TOML (mặc định: config.toml)")

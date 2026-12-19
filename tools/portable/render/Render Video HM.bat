@@ -1,5 +1,5 @@
 @echo off
-rem Opens the PianoFlow render app (for editors). Uses the bundled Python and ffmpeg.
+rem Opens the Render Video HM render app (for editors). Uses the bundled Python and ffmpeg.
 cd /d "%~dp0"
 set "PIANOFLOW_HOME=%~dp0."
 set "PYTHONHOME="

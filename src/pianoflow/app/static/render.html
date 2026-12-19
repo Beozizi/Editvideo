@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>PianoFlow · Dựng video</title>
+<title>Render Video HM · Dựng video</title>
 <link rel="stylesheet" href="/static/style.css">
 </head>
 <body data-quit-text="Đóng ứng dụng dựng video? Nếu đang dựng dở, video sẽ dừng lại; lần sau bấm Dựng video để làm tiếp.">
@@ -11,7 +11,7 @@
   <aside class="sidebar">
     <div class="brand">
       <span class="brand-mark"><svg viewBox="0 0 24 24"><path d="M5 5v14M10 5v9M14 5v9M19 5v14M5 19h14"/></svg></span>
-      <span>PianoFlow<small>Dựng video</small></span>
+      <span>Render Video HM<small>Dựng video</small></span>
     </div>
     <button class="btn primary block" id="new-video"><i data-ic="plus"></i> Dựng video mới</button>
     <div class="nav">
@@ -231,7 +231,7 @@
           <div class="card-head"><h2>Cài đặt máy render</h2><p>Chỉ cần khai một lần.</p></div>
           <div class="card-body">
             <div class="field"><label for="s-output">Thư mục xuất video</label>
-              <div class="with-btn"><input class="input" id="s-output" placeholder="D:\PianoFlow\Video" autocomplete="off">
+              <div class="with-btn"><input class="input" id="s-output" placeholder="D:\RenderVideoHM\Video" autocomplete="off">
                 <button class="btn" id="pick-output">Chọn…</button></div>
               <span class="hint">Nên là ổ SSD, còn trống ít nhất 130 GB cho một video 3 giờ.</span></div>
             <div class="field"><label for="s-library">Thư mục footage trên NAS</label>
@@ -287,7 +287,7 @@
   <div class="actions"><button class="btn" id="cand-close">Đóng</button></div>
 </div></div>
 <div class="toast" id="toast"></div>
-<div class="offline" id="offline"><div><b>Ứng dụng đã đóng.</b><br>Hãy mở lại PianoFlow từ thư mục cài đặt.</div></div>
+<div class="offline" id="offline"><div><b>Ứng dụng đã đóng.</b><br>Hãy mở lại Render Video HM từ thư mục cài đặt.</div></div>
 
 <script src="/static/common.js"></script>
 <script src="/static/review.js"></script>

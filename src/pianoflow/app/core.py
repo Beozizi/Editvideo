@@ -76,7 +76,7 @@ def write_config(path: Path, paths: dict[str, str], *,
     except OSError:
         pass
     m = re.search(r"(?ms)^\[weights\].*", old)
-    lines = ["# Cấu hình PianoFlow. File này do phần Cài đặt của ứng dụng ghi ra."]
+    lines = ["# Cấu hình Render Video HM. File này do phần Cài đặt của ứng dụng ghi ra."]
     lines += [f"{k} = {_toml_str(v)}" for k, v in paths.items()]
     if machine_name:
         lines.append(f"machine_name = {_toml_str(machine_name)}")

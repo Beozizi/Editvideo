@@ -49,7 +49,7 @@ def encode_test(name: str, args: list[str], tmp: Path) -> bool:
 
 
 def main() -> int:
-    say("KIỂM TRA MÁY CHO PIANOFLOW")
+    say("KIỂM TRA MÁY CHO RENDER VIDEO HM")
     say(f"Máy: {platform.node()} | {platform.platform()}")
     ver = (HERE / "VERSION.txt")
     say(f"Bản: {ver.read_text(encoding='utf-8').strip() if ver.is_file() else '?'}")

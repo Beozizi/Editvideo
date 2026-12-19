@@ -1,4 +1,4 @@
-# Cấu hình PianoFlow. Sao chép thành config.toml rồi chỉnh sửa.
+# Cấu hình Render Video HM. Sao chép thành config.toml rồi chỉnh sửa.
 # Đường dẫn tương đối được tính từ thư mục chứa file này.
 
 # Thư mục chứa ffmpeg.exe và ffprobe.exe (bản full build).
@@ -18,7 +18,7 @@ output_root = "output"
 # history_dir = "cache/lich-su"
 
 # Nơi chép file gốc về trước khi dựng; bỏ trống thì dùng output_root/_nguon-tam.
-# source_cache = "D:/PianoFlow/nguon-tam"
+# source_cache = "D:/RenderVideoHM/nguon-tam"
 
 # Tên máy; bỏ trống thì dùng tên máy tính (hostname).
 # machine_name = "RENDER-01"

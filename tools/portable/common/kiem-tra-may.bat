@@ -1,5 +1,5 @@
 @echo off
-rem Checks whether this machine can run PianoFlow. Result goes to kiem-tra-may.txt.
+rem Checks whether this machine can run Render Video HM. Result goes to kiem-tra-may.txt.
 chcp 65001 >nul
 set "PYTHONHOME="
 set "PYTHONPATH="

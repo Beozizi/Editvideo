@@ -1,4 +1,4 @@
-# Cấu hình PianoFlow cho bản đóng gói. Sửa các đường dẫn bên dưới cho đúng máy đang test.
+# Cấu hình Render Video HM cho bản đóng gói. Sửa các đường dẫn bên dưới cho đúng máy đang test.
 # Đường dẫn tương đối được tính từ thư mục chứa file này. Dùng dấu "/" thay cho "\".
 
 # ffmpeg đi kèm trong gói, không cần sửa.
@@ -15,7 +15,7 @@ cache_db = "cache/pianoflow.db"
 output_root = "output"
 
 # Nơi chép file gốc về trước khi dựng; bỏ trống thì dùng output_root/_nguon-tam.
-# source_cache = "D:/PianoFlow/nguon-tam"
+# source_cache = "D:/RenderVideoHM/nguon-tam"
 
 # Tên máy; bỏ trống thì dùng tên máy tính.
 # machine_name = "RENDER-01"

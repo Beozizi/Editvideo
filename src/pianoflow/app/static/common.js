@@ -161,7 +161,7 @@ function wireCommon() {
   };
   $("#quit").onclick = async () => {
     const text = document.body.dataset.quitText || "Đóng ứng dụng?";
-    if (!(await askConfirm("Thoát PianoFlow", text, "Thoát"))) return;
+    if (!(await askConfirm("Thoát Render Video HM", text, "Thoát"))) return;
     await act(() => api("quit"));
     window.close();
     $("#offline").classList.add("show");

@@ -1,4 +1,4 @@
-# PianoFlow
+# Render Video HM
 
 Công cụ tự dựng video piano phong cảnh 4K dài (mặc định 3 giờ) từ thư viện footage trên NAS:
 quét thư mục footage → chấm điểm clip → lập timeline → chép file gốc của video về máy →

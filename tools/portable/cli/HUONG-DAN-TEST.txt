@@ -1,10 +1,10 @@
-PIANOFLOW - HƯỚNG DẪN TEST TRÊN MÁY KHÁC
+RENDER VIDEO HM - HƯỚNG DẪN TEST TRÊN MÁY KHÁC
 =========================================
 
 Gói này chạy được ngay, không cần cài Python hay ffmpeg. Chỉ cần:
   - Windows 10 hoặc 11, 64-bit
   - Card NVIDIA (RTX 3060 / 5060 ...) với driver bản mới
-  - Giải nén ra một thư mục có đường dẫn ngắn, ví dụ D:\PianoFlow
+  - Giải nén ra một thư mục có đường dẫn ngắn, ví dụ D:\RenderVideoHM
 
 Đây là bản dòng lệnh (chưa có giao diện). Mở "Command Prompt" trong thư mục đã giải nén
 rồi gõ lệnh.

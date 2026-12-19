@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PORTABLE = ROOT / "tools" / "portable"
-VERSION = "0.9.2"
+VERSION = "0.9.3"
 ROLE_TITLES = {"render": "Dung video", "cli": "dong lenh"}
 
 RUNTIME_FILES = ("python.exe", "pythonw.exe", "python3.dll", "python313.dll",
@@ -63,7 +63,7 @@ def build(role: str, python_home: Path, site_packages: Path, ffmpeg_dir: Path, o
     rev = subprocess.run(["git", "rev-parse", "--short", "HEAD"], cwd=ROOT,
                          capture_output=True, text=True).stdout.strip()
     (out / "VERSION.txt").write_text(
-        f"PianoFlow {VERSION} - {ROLE_TITLES[role]} ({rev or 'unknown'})\n", encoding="utf-8")
+        f"Render Video HM {VERSION} - {ROLE_TITLES[role]} ({rev or 'unknown'})\n", encoding="utf-8")
 
     for folder in (PORTABLE / "common", PORTABLE / role):
         for extra in sorted(folder.iterdir()):
