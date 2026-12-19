@@ -148,6 +148,13 @@
                 </div>
               </div>
               <div class="premiere">
+                <div><b>Nguồn mở đầu video (phần đẹp)</b>
+                  <span>Video mở đầu bằng các nguồn đẹp bạn chọn, rồi tới các nguồn còn lại, mỗi nguồn một lần. Sau đó tool chiếu lại toàn bộ nguồn theo từng lượt trộn cho đủ thời lượng, sao cho số lần xuất hiện của các nguồn không lệch nhau quá 1.</span></div>
+                <div class="row-gap">
+                  <button class="btn primary" id="rv-pick"><i data-ic="grid"></i> Chọn nguồn mở đầu…</button>
+                </div>
+              </div>
+              <div class="premiere">
                 <div><b>Phần đẹp (đầu video) dựng trong Premiere</b>
                   <span>Video gồm phần đẹp ở đầu, rồi tới các lượt trộn: mỗi lượt chiếu hết footage một lần theo thứ tự khác nhau. Xuất riêng phần đẹp, mở trong Premiere để chọn và cắt những đoạn đẹp nhất (kéo thêm clip nào của footage cũng được), xuất Final Cut Pro XML rồi nhập lại: tool tự lập lại các lượt trộn phía sau.</span></div>
                 <div class="row-gap">
@@ -266,6 +273,13 @@
 <div class="modal-back" id="modal"><div class="modal">
   <h3 id="modal-title"></h3><p id="modal-text"></p>
   <div class="actions"><button class="btn" id="modal-cancel">Hủy</button><button class="btn primary" id="modal-ok">Đồng ý</button></div>
+</div></div>
+<div class="modal-back" id="src"><div class="modal wide">
+  <h3>Chọn nguồn mở đầu video</h3>
+  <p id="src-text"></p>
+  <div class="field"><input class="input" id="src-search" placeholder="Tìm theo tên file…" autocomplete="off"></div>
+  <div class="tile-grid cand" id="src-grid"></div>
+  <div class="actions"><button class="btn ghost" id="src-none">Bỏ tích hết</button><button class="btn" id="src-cancel">Hủy</button><button class="btn primary" id="src-apply">Áp dụng</button></div>
 </div></div>
 <div class="modal-back" id="cand"><div class="modal wide">
   <h3 id="cand-title"></h3><p id="cand-text"></p>

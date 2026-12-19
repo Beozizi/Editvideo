@@ -61,7 +61,13 @@ driver mới, và trình duyệt Edge hoặc Chrome (Windows có sẵn Edge).
    Footage ít hơn thời lượng video thì tool chiếu lại footage theo từng LƯỢT TRỘN: mỗi lượt
    có đủ mọi clip, mỗi clip một lần, thứ tự mỗi lượt một khác. Nhạc cũng tự phát lại như vậy.
    Trên màn hình Duyệt timeline có vạch "Phần đẹp", "Lượt 1", "Lượt 2" ...
-   PHẦN ĐẸP là đoạn đầu video. Tool tự chọn sẵn một bản nháp; muốn tự dựng thì:
+   PHẦN ĐẸP là đoạn đầu video. Tool tự chọn sẵn một bản nháp. Cách thường dùng:
+   bấm "Chọn nguồn mở đầu…", tích những nguồn đẹp theo thứ tự muốn chiếu (số trên ô
+   là thứ tự), rồi bấm Áp dụng. Video sẽ mở đầu bằng các nguồn đó, rồi tới mọi nguồn
+   còn lại mỗi nguồn một lần, sau đó là các lượt trộn cho đủ thời lượng.
+   Dòng "Số lần lặp" cho biết mỗi nguồn xuất hiện mấy lần; các nguồn không được lệch
+   nhau quá 1 lần. Nếu bạn sửa tay làm lệch, màn hình báo đỏ và hỏi lại trước khi dựng.
+   Muốn cắt gọt phần đẹp kỹ hơn trong Premiere thì:
      a. Bấm "1. Xuất phần đẹp cho Premiere", mở file .xml đó trong Premiere (File > Import).
      b. Chọn, cắt, xếp những đoạn đẹp nhất. Kéo thêm clip nào của footage cũng được.
         Dài bao nhiêu tùy bạn (thường khoảng 15 phút).

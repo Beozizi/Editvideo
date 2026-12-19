@@ -38,6 +38,7 @@ MIN_SRC_WIDTH = OUT_WIDTH
 MIN_SRC_HEIGHT = OUT_HEIGHT
 BEAUTY_AUTO = "auto"          # the planner picked the beauty part
 BEAUTY_PREMIERE = "premiere"  # the editor made it in Premiere
+BEAUTY_PICKED = "picked"      # the editor ticked its clips in the app
 ROUND_TRIES = 24              # shuffles tried per round; the one repeating least is kept
 
 
@@ -605,3 +606,30 @@ def rebuild_rounds(plan: Plan, clips: list[ClipRecord], ratings: dict[str, Ratin
             beauty[i] = replace(it, norm_brightness=b, norm_temperature_k=k)
     return _with_rounds(plan.request, plan.fps, beauty, plan.beauty_source, eligible, ranked,
                         scores, _Sim(eligible, embeddings), past_pairs or set(), now)
+
+
+def pick_beauty(plan: Plan, clip_ids: list[str], clips: list[ClipRecord],
+                ratings: dict[str, Rating], last_used: dict[str, datetime], weights: Weights,
+                now: datetime, embeddings: dict[str, np.ndarray] | None = None,
+                theme_vec: np.ndarray | None = None,
+                past_pairs: set[tuple[str, str]] | None = None) -> Plan:
+    """The plan with the clips the editor ticked as its beauty part: each once, in the given
+    order, at its full length; everything after it is laid out anew. No clip ticked: the
+    planner's own choice again. Raises ValueError (naming the clips) when a ticked clip is
+    not usable footage of the plan's topics."""
+    order = list(dict.fromkeys(str(c) for c in clip_ids))
+    if not order:
+        return build_plan(plan.request, clips, ratings, last_used, weights, now, embeddings,
+                          theme_vec, past_pairs)
+    eligible = eligible_clips(plan.request.topics, clips, ratings, weights)
+    by_id = {r.clip_id: r for r in eligible}
+    missing = [c for c in order if c not in by_id]
+    if missing:
+        raise ValueError(", ".join(missing))
+    means = video_means(eligible)
+    beauty = [item_for(by_id[c], _usable(by_id[c]), (by_id[c].tech_score or 0.0) / 100.0, means)
+              for c in order]
+    base = replace(plan, items=beauty, beauty_count=len(beauty), beauty_source=BEAUTY_PICKED,
+                   rounds=[])
+    return rebuild_rounds(base, clips, ratings, last_used, weights, now, embeddings, theme_vec,
+                          past_pairs)

@@ -433,3 +433,66 @@ def test_rebuild_matches_the_colour_of_the_beauty_part_to_the_whole_video():
     again = next(it for it in out.items[1:] if it.clip_id == first.clip_id)
     assert out.items[0].norm_brightness == again.norm_brightness != 0.123
     assert (out.items[0].src_in, out.items[0].src_out) == (2.0, 9.0)
+
+
+# ---------------------------------------------------------------- ticked beauty part, even repeats
+
+def _shown(plan, clips):
+    from collections import Counter
+    counts = Counter(it.clip_id for it in plan.items)
+    return [counts.get(c.clip_id, 0) for c in clips]
+
+
+@pytest.mark.parametrize("n,dur,duration", [(12, 20.0, 900), (12, 20.0, 10800), (7, 33.0, 3600),
+                                            (40, 11.0, 43200), (5, 60.0, 600), (30, 20.0, 300)])
+def test_every_clip_is_shown_the_same_number_of_times_give_or_take_one(n, dur, duration):
+    clips = [rec(f"c{i:02d}", dur=dur + i % 3, tech=60 + i, kw=[f"k{i}"]) for i in range(n)]
+    plan = build_plan(req(duration=duration), clips, {}, {}, W, NOW)
+    shown = _shown(plan, clips)
+    assert max(shown) - min(shown) <= 1
+    assert abs(plan.total_s - duration) < 1e-6
+
+
+def test_pick_beauty_puts_the_ticked_clips_first_then_the_rest_once():
+    from pianoflow.planner import BEAUTY_PICKED, pick_beauty
+
+    clips = [rec(f"c{i:02d}", tech=60 + i, kw=[f"k{i}"]) for i in range(12)]
+    plan = build_plan(req(duration=3600), clips, {}, {}, W, NOW)
+    out = pick_beauty(plan, ["c07", "c02", "c09", "c02"], clips, {}, {}, W, NOW)
+    assert [it.clip_id for it in out.items[:3]] == ["c07", "c02", "c09"]      # ticked order, once
+    assert out.beauty_count == out.opening_count == 3 and out.beauty_source == BEAUTY_PICKED
+    assert out.rounds[0] == 3
+    for it in out.items[:3]:                      # a ticked clip is shown at its full length
+        full = next(i for i in plan.items if i.clip_id == it.clip_id)
+        assert it.src_out - it.src_in >= full.src_out - full.src_in - 1e-9
+    _a, b = _round_slices(out)[0]
+    # part 1 = the ticked clips, then every other clip once
+    assert sorted(it.clip_id for it in out.items[:b]) == sorted(c.clip_id for c in clips)
+    shown = _shown(out, clips)
+    assert max(shown) - min(shown) <= 1 and abs(out.total_s - 3600) < 1e-6
+
+
+@pytest.mark.parametrize("picked,duration", [(1, 900), (6, 900), (12, 900), (4, 43200), (11, 250)])
+def test_pick_beauty_keeps_the_repeats_even(picked, duration):
+    from pianoflow.planner import pick_beauty
+
+    clips = [rec(f"c{i:02d}", dur=20.0 + i % 4, tech=60 + i, kw=[f"k{i}"]) for i in range(12)]
+    plan = build_plan(req(duration=duration), clips, {}, {}, W, NOW)
+    out = pick_beauty(plan, [c.clip_id for c in clips[:picked]], clips, {}, {}, W, NOW)
+    shown = _shown(out, clips)
+    assert max(shown) - min(shown) <= 1
+
+
+def test_pick_beauty_refuses_unknown_clips_and_nothing_ticked_is_the_planners_choice():
+    from pianoflow.planner import BEAUTY_AUTO, pick_beauty
+
+    clips = [rec(f"c{i:02d}", tech=60 + i, kw=[f"k{i}"]) for i in range(12)]
+    low = rec("low", tech=5.0)                               # below the minimum score
+    plan = build_plan(req(duration=3600), clips + [low], {}, {}, W, NOW)
+    for bad in ("nope", "low"):
+        with pytest.raises(ValueError):
+            pick_beauty(plan, ["c01", bad], clips + [low], {}, {}, W, NOW)
+    picked = pick_beauty(plan, ["c01"], clips + [low], {}, {}, W, NOW)
+    auto = pick_beauty(picked, [], clips + [low], {}, {}, W, NOW)
+    assert auto.beauty_source == BEAUTY_AUTO
+    assert [it.clip_id for it in auto.items] == [it.clip_id for it in plan.items]

@@ -11,6 +11,9 @@ let dragKind = "";      // "clips" | "track"
 let dragTrack = -1;
 let candIndex = -1;
 let lastXmlPath = "";
+let srcClips = [];      // every usable source once (the picker of the opening)
+let srcPicked = [];     // ticked source ids, in the order they open the video
+let srcWant = 0;
 
 const mmss = (s) => {
   s = Math.max(0, Math.round(s || 0));
@@ -62,8 +65,10 @@ function renderReview() {
     ["Tốc độ khung hình", rv.fps + " fps"],
     ["Nhạc", `${num(m.tracks.filter((t) => t.needed).length)} bài · ${clock(m.total_s)}`],
     ["Phần đẹp", rv.beauty_count
-      ? `${clock(rv.beauty_s)} · ${rv.beauty_source === "premiere" ? "dựng trong Premiere" : "app tự chọn"}`
+      ? `${clock(rv.beauty_s)} · ${{ premiere: "dựng trong Premiere", picked: "bạn tích chọn" }[rv.beauty_source] || "app tự chọn"}`
       : "không có"],
+    ["Số lần lặp", rv.balance.min === rv.balance.max ? `mỗi nguồn ${rv.balance.max} lần`
+      : `mỗi nguồn ${rv.balance.min}–${rv.balance.max} lần`],
     ["Lượt trộn", num(rounds.length) + (rounds.length > 1 ? ` · mỗi lượt đủ ${clock(Math.max(...rounds.map((s) => s.len_s)))}` : "")],
     ["Cặp clip trùng", num(rv.repeats)],
   ].map(([k, v]) => `<div class="fact"><span>${k}</span><b>${esc(v)}</b></div>`).join("");
@@ -77,6 +82,12 @@ function renderReview() {
     notes.push(["fail", `Nhạc thiếu ${clock(Math.ceil(m.short_s))} so với video. Hãy thêm bài ở phần Nhạc ` +
       "bên dưới, hoặc giảm số giây cắt đuôi / hòa tiếng. Chưa đủ nhạc thì chưa dựng được."]);
   }
+  if (!rv.balance.even) notes.push(["fail", unevenText() + " Bấm “Chọn nguồn mở đầu…” rồi Áp dụng " +
+    "để tool xếp lại cho đều, hoặc bấm Hoàn tác."]);
+  if (rv.beauty_source === "picked" && !rounds.length) {
+    notes.push(["warn", "Các nguồn mở đầu bạn tích đã dài bằng hoặc hơn thời lượng video, nên video " +
+      "chỉ gồm phần mở đầu, không có lượt trộn nào."]);
+  }
   if (rv.repeats > 0) {
     notes.push(["", `Có ${num(rv.repeats)} cặp clip liền nhau đã xuất hiện ở một video đã làm hoặc ở ` +
       "một lượt trước của chính video này (ô có nhãn “Trùng cặp”). Kéo một trong hai clip đi " +
@@ -87,6 +98,15 @@ function renderReview() {
   renderTiles();
   renderMusic();
   renderToolbar();
+}
+
+function unevenText() {
+  const b = rv.balance;
+  const list = (rows) => rows.map((r) => `${r.file} (${r.n} lần)`).join(", ");
+  let text = `Số lần xuất hiện của các nguồn đang lệch nhau quá 1 lần (ít nhất ${b.min}, nhiều nhất ${b.max}).`;
+  if (b.over.length) text += ` Nhiều: ${list(b.over)}.`;
+  if (b.under.length) text += ` Ít: ${list(b.under)}.`;
+  return text;
 }
 
 function tileHtml(it) {
@@ -127,6 +147,7 @@ function renderToolbar() {
   $("#rv-undo").disabled = rvJobRunning || !rv.can_undo;
   $("#rv-import").disabled = rvJobRunning;
   $("#rv-import-beauty").disabled = rvJobRunning;
+  $("#rv-pick").disabled = rvJobRunning;
   $("#rv-export-beauty").disabled = !rv.beauty_count;
   $("#rv-render").disabled = rvJobRunning || rv.music.short_s > 0.05;
   $("#rv-render-text").textContent = rv.done ? "Dựng lại video" : "Dựng video";
@@ -218,13 +239,54 @@ async function openCandidates() {
   $("#cand").classList.add("show");
 }
 
-async function startRender(overwrite) {
-  const r = await act(() => api("plan_render", { name: rvName, overwrite: !!overwrite }));
+// ---------------------------------------------------------------- sources that open the video
+
+async function openSources() {
+  const r = await act(() => api("plan_sources", { name: rvName }));
   if (!r) return;
+  srcClips = r.clips;
+  srcPicked = [...r.picked];
+  srcWant = r.want_s;
+  $("#src-search").value = "";
+  renderSources();
+  $("#src").classList.add("show");
+}
+
+function renderSources() {
+  const q = $("#src-search").value.trim().toLowerCase();
+  const at = new Map(srcPicked.map((id, k) => [id, k + 1]));
+  const by = new Map(srcClips.map((c) => [c.id, c]));
+  // one second of every join is shared by two clips (the dissolve)
+  const total = srcPicked.reduce((a, id) => a + (by.get(id) ? by.get(id).usable : 0), 0)
+    - Math.max(0, srcPicked.length - 1);
+  let text = `Tích những nguồn đẹp sẽ mở đầu video, theo đúng thứ tự muốn chiếu (số trên ô là thứ tự). ` +
+    `Bấm đúp để xem clip. Có ${num(srcClips.length)} nguồn dùng được. ` +
+    (srcPicked.length ? `Đã tích ${num(srcPicked.length)} nguồn · khoảng ${clock(total)}.`
+      : "Chưa tích nguồn nào: bấm Áp dụng thì app tự chọn phần mở đầu.");
+  if (srcPicked.length && total >= srcWant) text += ` Đã dài hơn thời lượng video (${clock(srcWant)}): video sẽ chỉ gồm các nguồn này.`;
+  $("#src-text").textContent = text;
+  $("#src-grid").innerHTML = srcClips.filter((c) => !q || c.file.toLowerCase().includes(q)).map((c) =>
+    `<div class="tile${at.has(c.id) ? " sel" : ""}" data-src="${esc(c.id)}" title="${esc(c.file)}&#10;${esc(c.topic)}">
+      <div class="thumb"><img loading="lazy" src="/thumb/${esc(c.id)}.jpg" alt="" onerror="this.style.visibility='hidden'">
+        ${at.has(c.id) ? `<span class="no">${at.get(c.id)}</span>` : ""}<span class="len">${mmss(c.usable)}</span></div>
+      <div class="cap"><span>${esc(c.file)}</span></div>
+      <div class="tags">${c.used.length ? `<span class="tag" title="Đã dùng trong: ${esc(c.used.join(", "))}">Đã dùng ${c.used.length}</span>` : ""}</div></div>`).join("");
+}
+
+async function startRender(overwrite, unevenOk) {
+  const r = await act(() => api("plan_render", { name: rvName, overwrite: !!overwrite, uneven_ok: !!unevenOk }));
+  if (!r) return;
+  if (r.uneven) {
+    const yes = await askConfirm("Số lần lặp của các nguồn chưa đều", unevenText() +
+      "\n\nQuy tắc của video là các nguồn không lệch nhau quá 1 lần. Vẫn dựng như thế này?",
+      "Vẫn dựng", "Quay lại sửa");
+    if (yes) startRender(overwrite, true);
+    return;
+  }
   if (r.exists) {
     const yes = await askConfirm("Video này đã dựng xong", `“${rvName}” đã dựng xong và ĐẠT kiểm tra. ` +
       "Dựng lại sẽ ghi đè file cũ.", "Dựng lại, ghi đè", "Giữ bản cũ");
-    if (yes) startRender(true);
+    if (yes) startRender(true, unevenOk);
     return;
   }
   showView("make");
@@ -333,6 +395,31 @@ function wireReview() {
   };
   $("#rv-render").onclick = () => startRender(false);
   $("#rv-back").onclick = () => showView("make");
+
+  $("#rv-pick").onclick = openSources;
+  $("#src-search").oninput = renderSources;
+  $("#src-cancel").onclick = () => $("#src").classList.remove("show");
+  $("#src-none").onclick = () => { srcPicked = []; renderSources(); };
+  $("#src-grid").onclick = (e) => {
+    const t = e.target.closest(".tile[data-src]");
+    if (!t) return;
+    const id = t.dataset.src;
+    const k = srcPicked.indexOf(id);
+    if (k >= 0) srcPicked.splice(k, 1); else srcPicked.push(id);
+    const top = $("#src-grid").scrollTop;
+    renderSources();
+    $("#src-grid").scrollTop = top;
+  };
+  $("#src-grid").ondblclick = (e) => {
+    const t = e.target.closest(".tile[data-src]");
+    if (t) act(() => api("plan_open_clip", { name: rvName, clip: t.dataset.src }));
+  };
+  $("#src-apply").onclick = async () => {
+    $("#src").classList.remove("show");
+    const r = await edit("beauty", { clips: srcPicked });
+    if (r) toast(srcPicked.length ? `Đã đặt ${srcPicked.length} nguồn mở đầu và lập lại các lượt trộn. Bấm Hoàn tác nếu không ưng.`
+      : "App đã tự chọn lại phần mở đầu.");
+  };
 
   $("#cand-close").onclick = () => $("#cand").classList.remove("show");
   $("#cand-grid").onclick = async (e) => {

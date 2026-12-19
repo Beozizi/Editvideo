@@ -343,3 +343,32 @@ def test_shuffle_of_a_hand_made_timeline_never_puts_a_clip_next_to_itself():
         order = ids(review.shuffle_items(flat, [], seed=seed))
         assert sorted(order) == sorted(ids(p))
         assert all(a != b for a, b in zip(order, order[1:])), seed
+
+
+# ------------------------------------------------------------------ even repeats
+
+def test_balance_counts_how_often_every_source_is_shown():
+    from dataclasses import replace
+
+    plan = make_plan(n=4, duration=300.0)                 # 4 clips of 20 s: several rounds
+    b = review.balance(plan, set(ids(plan)))
+    assert b["even"] is True and b["max"] - b["min"] <= 1 and b["over"] == b["under"] == []
+    # a source of the folder that the video never shows, and one shown far too often
+    odd = replace(plan, items=[*plan.items, plan.items[0], plan.items[0], plan.items[0]])
+    b = review.balance(odd, set(ids(plan)) | {"c99"})
+    assert b["even"] is False and b["min"] == 0
+    assert b["under"] == [{"id": "c99", "file": "c99", "n": 0}]
+    assert [o["id"] for o in b["over"]] == [plan.items[0].clip_id]
+    assert b["over"][0]["n"] == b["max"] and b["over"][0]["file"].endswith(".mov")
+    # no repeat at all (more footage than the video needs): unused sources are fine
+    short = make_plan(n=10, duration=60.0)
+    assert review.balance(short, {f"c{i:02d}" for i in range(10)})["even"] is True
+    assert review.balance(replace(plan, items=[]), set())["even"] is True
+
+
+def test_view_carries_the_balance():
+    plan = make_plan(n=4, duration=300.0)
+    mp = MusicPlan([Track(Path("a.mp3"), 400.0, -20.0)], 400.0, 0.0)
+    v = review.view(plan, mp, [], pool=set(ids(plan)) | {"c99"})
+    assert v["balance"]["even"] is False and v["balance"]["under"][0]["id"] == "c99"
+    assert review.view(plan, mp, [])["balance"]["even"] is True

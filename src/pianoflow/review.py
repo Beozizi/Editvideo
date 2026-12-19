@@ -6,6 +6,7 @@ Pure module: no ffmpeg, no file IO. Every edit returns a new object.
 from __future__ import annotations
 
 import random
+from collections import Counter
 from dataclasses import replace
 from datetime import datetime
 from fractions import Fraction
@@ -22,6 +23,7 @@ MIN_PLAYED_S = 5.0     # a track must keep at least this much after its cuts
 MAX_XFADE_S = 30.0
 SHUFFLE_TRIES = 12
 THIS_VIDEO = "video này"  # a neighbour pair repeated inside the video itself
+BALANCE_SHOWN = 8         # sources named when the repeats are uneven
 _EPS = 1e-9
 
 
@@ -65,6 +67,39 @@ def repeated_inside(order: list[str]) -> set[int]:
         if pair in seen or pair[0] == pair[1]:
             out.add(i)
         seen.add(pair)
+    return out
+
+
+# ------------------------------------------------------------------ even repeats
+
+def balance(plan: Plan, pool=None) -> dict:
+    """How often every source is shown. The rule of a video: two sources never differ by
+    more than one showing. pool: the usable sources of the chosen folders (ids, or a dict
+    id -> file name); a source the video never shows counts as 0.
+
+    even is that rule; when it is broken, over / under name the sources shown more than
+    one time above / below the usual count (at most BALANCE_SHOWN each)."""
+    counts = Counter(it.clip_id for it in plan.items)
+    names = dict(pool) if isinstance(pool, dict) else {c: c for c in pool or ()}
+    names.update({it.clip_id: _file_name(it.rel_path) for it in plan.items})
+    if not names:
+        return {"min": 0, "max": 0, "even": True, "over": [], "under": []}
+    n = {c: counts.get(c, 0) for c in names}
+    lo, hi = min(n.values()), max(n.values())
+    out = {"min": lo, "max": hi, "even": hi - lo <= 1, "over": [], "under": []}
+    if out["even"]:
+        return out
+    usual = sorted(n.values())[(len(n) - 1) // 2]
+    over = [c for c in n if n[c] > usual + 1]
+    under = [c for c in n if n[c] < usual - 1]
+    if not over and not under:   # spread around the usual count: the two ends
+        over, under = [c for c in n if n[c] == hi], [c for c in n if n[c] == lo]
+
+    def rows(ids: list[str], sign: int) -> list[dict]:
+        ids = sorted(ids, key=lambda c: (sign * n[c], names[c].lower(), c))
+        return [{"id": c, "file": names[c], "n": n[c]} for c in ids[:BALANCE_SHOWN]]
+
+    out["over"], out["under"] = rows(over, -1), rows(under, 1)
     return out
 
 
@@ -296,8 +331,9 @@ def _file_name(rel_path: str) -> str:
     return PureWindowsPath(rel_path.replace("/", "\\")).name
 
 
-def view(plan: Plan, mp: music.MusicPlan, history: list[Usage]) -> dict:
-    """Everything the review screen shows (JSON-ready). history: earlier videos only."""
+def view(plan: Plan, mp: music.MusicPlan, history: list[Usage], pool=None) -> dict:
+    """Everything the review screen shows (JSON-ready). history: earlier videos only.
+    pool: the usable sources of the chosen folders (see balance)."""
     pairs = past_pairs(history)
     used = used_in(history)
     order = [it.clip_id for it in plan.items]
@@ -334,6 +370,7 @@ def view(plan: Plan, mp: music.MusicPlan, history: list[Usage]) -> dict:
             "opening_s": float(OPENING_S), "items": items, "repeats": len(repeats),
             "beauty_count": plan.beauty_count, "beauty_source": plan.beauty_source,
             "beauty_s": sections[0]["len_s"], "sections": sections,
+            "balance": balance(plan, pool),
             "music": {"tracks": tracks, "total_s": total, "need_s": need,
                       "short_s": max(0.0, need - total),
                       "pool": [{"i": k, "name": p.path.name, "duration": p.duration}

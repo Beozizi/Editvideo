@@ -793,3 +793,77 @@ def test_page_shows_folders_that_are_only_partly_scored():
             / "render.html").read_text(encoding="utf-8")
     assert "t.known > t.clips" in page and "đã chấm" in page
     assert "s.folders_read" in page                       # review 7
+
+
+# ------------------------------------------------------------------ ticked beauty part
+
+def test_sources_list_and_ticking_the_opening(render_app, tmp_path):
+    app, _home = render_app
+    _out, plan = _looped_setup(app, tmp_path)
+    src = app.post("plan_sources", {"name": "V1"})
+    assert [c["id"] for c in src["clips"]] == [f"id{i}" for i in range(8)]   # every source once
+    assert src["picked"] == [it.clip_id for it in plan.items[:plan.beauty_count]]
+    assert src["clips"][0]["file"] == "c0.mov" and src["clips"][0]["usable"] > 0
+    assert src["source"] == "auto" and src["want_s"] == 600.0
+
+    r = app.post("plan_edit", {"name": "V1", "op": "beauty", "clips": ["id5", "id2", "id7"]})
+    view = r["view"]
+    assert [it["id"] for it in view["items"][:3]] == ["id5", "id2", "id7"]
+    assert view["beauty_count"] == 3 and view["beauty_source"] == "picked"
+    assert view["sections"][1]["at"] == 3
+    first_round = view["items"][3:view["sections"][2]["at"]]
+    assert sorted(it["id"] for it in first_round) == ["id0", "id1", "id3", "id4", "id6"]
+    assert view["balance"]["even"] is True and abs(view["total_s"] - 600.0) < 1e-6
+    assert view["music"]["short_s"] == 0                     # the music was topped up
+    assert app.post("plan_sources", {"name": "V1"})["picked"] == ["id5", "id2", "id7"]
+
+    with pytest.raises(UserError, match="không còn dùng được"):
+        app.post("plan_edit", {"name": "V1", "op": "beauty", "clips": ["id5", "zz"]})
+    # nothing ticked: the app's own choice again; undo brings the ticks back
+    back = app.post("plan_edit", {"name": "V1", "op": "beauty", "clips": []})["view"]
+    assert back["beauty_source"] == "auto"
+    assert [it["id"] for it in back["items"]] == [it.clip_id for it in plan.items]
+    undone = app.post("plan_edit", {"name": "V1", "op": "undo"})["view"]
+    assert [it["id"] for it in undone["items"][:3]] == ["id5", "id2", "id7"]
+
+
+def test_render_asks_before_rendering_uneven_repeats(render_app, tmp_path, monkeypatch):
+    from pianoflow.app import review_api
+    app, _home = render_app
+    _out, plan = _looped_setup(app, tmp_path)
+    assert app.post("plan_view", {"name": "V1"})["view"]["balance"]["even"] is True
+    # put the same clip into three places of a later round
+    last = len(plan.items) - 1
+    settings, p, mp, _ = app._read_plan("V1")
+    from dataclasses import replace
+    items = list(p.items)
+    for k in (last, last - 1, last - 2):
+        items[k] = replace(items[0], src_in=items[k].src_in, src_out=items[k].src_out)
+    app._write_plan(review_api.plan_file(settings, "V1"), replace(p, items=items), mp)
+    view = app.post("plan_view", {"name": "V1"})["view"]
+    assert view["balance"]["even"] is False and view["balance"]["over"][0]["id"] == items[0].clip_id
+    r = app.post("plan_render", {"name": "V1"})
+    assert r["uneven"] is True and app.job.snapshot()["running"] is False
+    started = []
+    monkeypatch.setattr(review_api.ReviewMixin, "_run_render", lambda self, args: started.append(args))
+    assert app.post("plan_render", {"name": "V1", "uneven_ok": True}) == {}
+    for _ in range(50):
+        if started:
+            break
+        import time
+        time.sleep(0.02)
+    assert started
+
+
+def test_review_page_has_the_source_picker_and_the_balance_line():
+    from pathlib import Path
+    static = Path(__file__).resolve().parents[1] / "src" / "pianoflow" / "app" / "static"
+    page = (static / "render.html").read_text(encoding="utf-8")
+    js = (static / "review.js").read_text(encoding="utf-8")
+    import re
+    ids = set(re.findall(r'id="([^"]+)"', page))
+    used = set(re.findall(r'[$][(]"#([A-Za-z0-9_-]+)"[)]', js))
+    assert used - ids == set()                      # every element review.js touches exists
+    for needle in ("plan_sources", '"beauty"', "uneven_ok", "rv.balance"):
+        assert needle in js, needle
+    assert "Chọn nguồn mở đầu" in page

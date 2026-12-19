@@ -19,7 +19,8 @@ from ..catalog import Catalog
 from ..config import Settings, load_settings
 from ..ffmpeg import FFmpeg, FFmpegError
 from ..names import validate_video_name
-from ..planner import BEAUTY_PREMIERE, Plan, _usable, eligible_clips, rebuild_rounds
+from ..planner import (BEAUTY_PREMIERE, Plan, _usable, eligible_clips, pick_beauty,
+                       rebuild_rounds)
 from ..shared import SharedStore
 from .core import UserError, config_path, error_text, home, norm_path, run_cli
 
@@ -90,7 +91,7 @@ class ReviewMixin:
         os.replace(tmp, path)
 
     def _history(self, settings: Settings, name: str) -> list:
-        """Finished videos of the team, without this video itself."""
+        """Finished videos of this machine, without this video itself."""
         if time.time() - self._hist[0] > HISTORY_TTL_S:
             try:
                 rows = SharedStore(settings.history_dir, settings.machine_name).usages()
@@ -100,7 +101,7 @@ class ReviewMixin:
         return [u for u in self._hist[1] if u[0] != name]
 
     def _view(self, settings: Settings, name: str, plan: Plan, mp: music.MusicPlan) -> dict:
-        out = review.view(plan, mp, self._history(settings, name))
+        out = review.view(plan, mp, self._history(settings, name), self._pool(settings, plan))
         out["can_undo"] = bool(self._undo.get(name))
         folder = Path(settings.output_root) / name
         out["done"] = (folder / f"{name}.mp4").is_file() and _report_passed(
@@ -119,6 +120,8 @@ class ReviewMixin:
             return self._edit(data)
         if action == "plan_candidates":
             return self._candidates(data)
+        if action == "plan_sources":
+            return self._sources(data)
         if action == "plan_join_preview":
             return self._join_preview(data)
         if action == "plan_open_clip":
@@ -311,6 +314,10 @@ class ReviewMixin:
             index = int(data.get("index", -1))
             plan = self._replace(settings, plan, index, str(data.get("clip", "")))
             selected = [index]
+        elif op == "beauty":
+            plan = self._pick_beauty(settings, name, plan, data.get("clips") or [])
+            need = review.music_need(plan)   # the video may have got longer
+            mp = music.fill(music.recount(mp, need), need, _music_seed(name))
         elif op == "m_move":
             mp = review.move_track(mp, data.get("i"), int(data.get("to", -1)), 0.0)
         elif op == "m_remove":
@@ -325,20 +332,68 @@ class ReviewMixin:
         # the video length may have changed (a shorter replacement clip)
         return plan, music.recount(mp, review.music_need(plan)), selected
 
-    def _eligible_unused(self, settings: Settings, plan: Plan, index: int) -> list:
-        """Clips that may replace item ``index``: not yet in its beauty part or round."""
-        cat = Catalog(settings.cache_db)
+    def _eligible(self, settings: Settings, plan: Plan) -> list:
+        """The usable sources of the plan's folders (scored, 4K, not rejected)."""
         try:
-            clips = cat.by_topics(plan.request.topics)
-        finally:
-            cat.close()
+            cat = Catalog(settings.cache_db)
+            try:
+                clips = cat.by_topics(plan.request.topics)
+            finally:
+                cat.close()
+        except (OSError, ValueError):
+            return []
         try:
             ratings = SharedStore(settings.history_dir, settings.machine_name).ratings()
         except OSError:
             ratings = {}
+        return eligible_clips(plan.request.topics, clips, ratings, settings.weights)
+
+    def _pool(self, settings: Settings, plan: Plan) -> dict[str, str]:
+        """id -> file name of every usable source (for the count of repeats)."""
+        return {r.clip_id: Path(r.rel_path.replace("\\", "/")).name
+                for r in self._eligible(settings, plan)}
+
+    def _eligible_unused(self, settings: Settings, plan: Plan, index: int) -> list:
+        """Clips that may replace item ``index``: not yet in its beauty part or round."""
         have = review.section_ids(plan, index)
-        return [r for r in eligible_clips(plan.request.topics, clips, ratings, settings.weights)
-                if r.clip_id not in have]
+        return [r for r in self._eligible(settings, plan) if r.clip_id not in have]
+
+    def _sources(self, data: dict) -> dict:
+        """Every usable source once, and the ones that now open the video (in order)."""
+        name = _name(data)
+        settings, plan, _mp, _ = self._read_plan(name)
+        used = review.used_in(self._history(settings, name))
+        rows = sorted(self._eligible(settings, plan),
+                      key=lambda r: (r.topic.lower(), r.rel_path.lower()))
+        known = {r.clip_id for r in rows}
+        head = [it.clip_id for it in plan.items[:plan.beauty_count]]
+        return {"picked": [c for c in dict.fromkeys(head) if c in known],
+                "source": plan.beauty_source, "want_s": float(plan.request.duration_s),
+                "clips": [{"id": r.clip_id, "file": Path(r.rel_path.replace("\\", "/")).name,
+                           "topic": r.topic, "usable": _usable(r),
+                           "used": used.get(r.clip_id, [])} for r in rows]}
+
+    def _pick_beauty(self, settings: Settings, name: str, plan: Plan, clip_ids) -> Plan:
+        """The plan with the ticked sources as its opening and the rounds laid out anew."""
+        if not isinstance(clip_ids, list):
+            raise UserError("Danh sách nguồn đã tích không hợp lệ.")
+        cat = Catalog(settings.cache_db)
+        try:
+            footage = cat.by_topics(plan.request.topics)
+        finally:
+            cat.close()
+        try:
+            shared = SharedStore(settings.history_dir, settings.machine_name)
+            ratings, last_used = shared.ratings(), shared.last_used()
+        except OSError:
+            ratings, last_used = {}, {}
+        pairs = set(review.past_pairs(self._history(settings, name)))
+        try:
+            return pick_beauty(plan, [str(c) for c in clip_ids], footage, ratings, last_used,
+                               settings.weights, datetime.now(timezone.utc), past_pairs=pairs)
+        except ValueError as e:
+            raise UserError(f"Có nguồn đã tích không còn dùng được ({e}). Hãy mở lại bảng "
+                            "chọn nguồn rồi tích lại.") from e
 
     def _candidates(self, data: dict) -> dict:
         name = _name(data)
@@ -397,10 +452,16 @@ class ReviewMixin:
     def _open_clip(self, data: dict) -> dict:
         name = _name(data)
         settings, plan, _mp, _ = self._read_plan(name)
-        try:
-            item = plan.items[int(data.get("index", -1))]
-        except (IndexError, TypeError, ValueError):
-            raise UserError("Clip không còn trong timeline.") from None
+        if data.get("clip"):   # a source of the picker: it need not be in the timeline
+            item = next((r for r in self._eligible(settings, plan)
+                         if r.clip_id == str(data["clip"])), None)
+            if item is None:
+                raise UserError("Nguồn này không còn trong danh sách clip.")
+        else:
+            try:
+                item = plan.items[int(data.get("index", -1))]
+            except (IndexError, TypeError, ValueError):
+                raise UserError("Clip không còn trong timeline.") from None
         # the copy on this machine once the video has been fetched, else the original on the NAS
         src = sources.cache_dir(settings, name) / sources.local_name(item)
         if not src.is_file():
@@ -420,6 +481,10 @@ class ReviewMixin:
         if mp.total_s + 1e-6 < need:
             raise UserError(f"Nhạc còn thiếu {need - mp.total_s:.0f} giây so với video. Hãy thêm "
                             "bài nhạc ở phần Nhạc rồi dựng lại.")
+        # the rule of a video: no source is shown more than one time more often than another
+        bal = review.balance(plan, self._pool(settings, plan))
+        if not bal["even"] and not data.get("uneven_ok"):
+            return {"uneven": True, "balance": bal}
         folder = Path(settings.output_root) / name
         done = (folder / f"{name}.mp4").is_file() and _report_passed(folder / f"{name}_baocao.txt")
         if done and not data.get("overwrite"):
