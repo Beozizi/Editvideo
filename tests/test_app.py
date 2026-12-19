@@ -1079,3 +1079,19 @@ def test_a_waiting_video_whose_timeline_is_gone_is_skipped(render_app, tmp_path,
     s = _idle(app)
     assert ran == ["V1", "V3"]
     assert {d["name"]: d["result"] for d in s["queue_done"]} == {"V1": "ok", "V2": "fail", "V3": "ok"}
+
+
+def test_the_native_chooser_script_is_valid_and_knows_every_kind():
+    # 0.10.0 shipped it with a syntax error: every "Chọn…" button did nothing, silently
+    import ast
+
+    tree = ast.parse(core._PICK_SCRIPT)
+    kinds = {c.value for n in ast.walk(tree) if isinstance(n, ast.Compare)
+             for c in n.comparators if isinstance(c, ast.Constant)}
+    assert kinds == {"file", "xml", "videos", "save"}
+
+
+def test_a_chooser_that_cannot_run_is_told_not_swallowed(monkeypatch):
+    monkeypatch.setattr(core, "_PICK_SCRIPT", "this is not python")
+    with pytest.raises(UserError, match="Không mở được hộp chọn"):
+        core.pick_path("folder", "")

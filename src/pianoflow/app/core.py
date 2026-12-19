@@ -261,8 +261,7 @@ elif kind == "xml":
     p = filedialog.askopenfilename(parent=root, initialdir=initial or None,
         title="Chọn file XML xuất từ Premiere", filetypes=[("XML", "*.xml"), ("Tất cả", "*.*")])
 elif kind == "videos":
-    p = "
-".join(filedialog.askopenfilenames(parent=root, initialdir=initial or None,
+    p = chr(10).join(filedialog.askopenfilenames(parent=root, initialdir=initial or None,
         title="Chọn các video cần ghép (giữ Ctrl để chọn nhiều)",
         filetypes=[("Video", "*.mp4 *.mov *.m4v *.mkv"), ("Tất cả", "*.*")]))
 elif kind == "save":
@@ -281,9 +280,14 @@ def _pick(kind: str, initial: str) -> str:
     try:
         r = subprocess.run([python_exe(), "-s", "-c", _PICK_SCRIPT, kind, start],
                            capture_output=True, timeout=600, creationflags=_NO_WINDOW)
-    except (OSError, subprocess.TimeoutExpired):
+    except subprocess.TimeoutExpired:
         return ""
-    return r.stdout.decode("utf-8", errors="replace") if r.returncode == 0 else ""
+    except OSError as e:
+        raise UserError(f"Không mở được hộp chọn: {e}") from e
+    if r.returncode != 0:   # a chooser that cannot start must not look like "cancelled"
+        last = (r.stderr.decode("utf-8", errors="replace").strip().splitlines() or ["?"])[-1]
+        raise UserError(f"Không mở được hộp chọn ({last}). Hãy gõ hoặc dán đường dẫn vào ô.")
+    return r.stdout.decode("utf-8", errors="replace")
 
 
 def pick_path(kind: str, initial: str = "") -> str:

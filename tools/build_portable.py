@@ -15,7 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PORTABLE = ROOT / "tools" / "portable"
-VERSION = "0.11.0"
+VERSION = "0.11.1"
 ROLE_TITLES = {"render": "Dung video", "render2": "Dung video V2 (khong phan dep)",
                "cli": "dong lenh"}
 
