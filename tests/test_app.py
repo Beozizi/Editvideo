@@ -1095,3 +1095,17 @@ def test_a_chooser_that_cannot_run_is_told_not_swallowed(monkeypatch):
     monkeypatch.setattr(core, "_PICK_SCRIPT", "this is not python")
     with pytest.raises(UserError, match="Không mở được hộp chọn"):
         core.pick_path("folder", "")
+
+
+def test_the_render_app_opens_the_join_tool_and_always_shows_the_queue(render_app, monkeypatch):
+    app, home = render_app
+    started = []
+    monkeypatch.setattr(core.subprocess, "Popen", lambda cmd, **kw: started.append((cmd, kw)))
+    assert app.post("open_join", {}) == {}          # works before any setting is made
+    (cmd, kw), = started
+    assert cmd[-2:] == ["-m", "pianoflow.app.join_app"]
+    assert kw["env"]["PIANOFLOW_HOME"] == str(home.resolve())
+    page = (core.STATIC_DIR / "render.html").read_text(encoding="utf-8")
+    assert 'id="open-join"' in page and 'id="queue-empty"' in page
+    # the queue is a fixed part of the screen: an editor must see it before using it
+    assert 'id="queue-card" style="display:none"' not in page

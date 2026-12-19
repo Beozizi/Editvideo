@@ -214,6 +214,19 @@ def python_exe() -> str:
     return str(exe)
 
 
+def launch_app(module: str) -> None:
+    """Start another app of this package (its own process and window), as its launcher does."""
+    exe = Path(python_exe())
+    windowless = exe.with_name("pythonw.exe")
+    env = dict(os.environ, PIANOFLOW_HOME=str(home()), PYTHONUTF8="1")
+    env.pop("PYTHONHOME", None)
+    try:
+        subprocess.Popen([str(windowless if windowless.is_file() else exe), "-s", "-m", module],
+                         cwd=str(home()), env=env, creationflags=_NO_WINDOW)
+    except OSError as e:
+        raise UserError(f"Không mở được ứng dụng: {e}") from e
+
+
 def run_cli(job: Job, args: list[str], config: Path) -> tuple[int, list[str]]:
     """Run ``pianoflow <args> --config <config>``; feed its output to the job.
 

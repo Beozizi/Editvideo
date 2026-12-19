@@ -23,6 +23,7 @@
     <div class="nav">
       <button data-view="settings" data-title="Cài đặt"><i data-ic="gear"></i> Cài đặt</button>
       <button data-view="help" data-title="Hướng dẫn"><i data-ic="help"></i> Hướng dẫn</button>
+      <button id="open-join" title="Mở tool nối nhiều video thành một (cửa sổ riêng)"><i data-ic="film"></i> Mở Join Video HM</button>
     </div>
     <button class="plain" id="quit"><i data-ic="power"></i> Thoát</button>
     <div class="who">
@@ -73,14 +74,15 @@
           </div>
         </div>
 
-        <div class="card" id="queue-card" style="display:none">
+        <div class="card" id="queue-card">
           <div class="card-head row-between">
             <div><h2>Hàng chờ dựng</h2><p>Video đang dựng xong thì tool tự dựng video kế tiếp, theo thứ tự từ trên xuống. Một video lỗi không chặn các video sau.</p></div>
             <button class="btn primary" id="queue-resume" style="display:none"><i data-ic="play"></i> Tiếp tục hàng chờ</button>
           </div>
           <div class="card-body">
             <div class="note warn" id="queue-paused" style="display:none;margin-bottom:12px">Hàng chờ đang tạm ngưng (bạn đã bấm Dừng, hoặc vừa mở lại ứng dụng). Bấm “Tiếp tục hàng chờ” để dựng tiếp các video đang chờ.</div>
-            <div class="table-wrap"><table><tbody id="queue-rows"></tbody></table></div>
+            <div class="table-wrap" id="queue-table" style="display:none"><table><tbody id="queue-rows"></tbody></table></div>
+            <div class="empty" id="queue-empty">Chưa có video nào chờ. Khi một video đang dựng, hãy lập timeline cho video tiếp theo, mở màn hình Duyệt của nó và bấm <b>Thêm vào hàng chờ</b>: tool sẽ tự dựng nó ngay sau video đang chạy.</div>
           </div>
         </div>
 
@@ -388,7 +390,9 @@ function renderQueue(s) {
   const key = JSON.stringify([s.queue, s.queue_done, s.queue_paused, s.render.running]);
   if (key === queueKey) return;   // redrawn only on change: a click must find its button
   queueKey = key;
-  $("#queue-card").style.display = s.queue.length || s.queue_done.length ? "" : "none";
+  const any = s.queue.length + s.queue_done.length > 0;
+  $("#queue-table").style.display = any ? "" : "none";
+  $("#queue-empty").style.display = any ? "none" : "";
   const paused = s.queue_paused && s.queue.length > 0 && !s.render.running;
   $("#queue-paused").style.display = paused ? "" : "none";
   $("#queue-resume").style.display = paused ? "" : "none";
@@ -553,6 +557,9 @@ function wire() {
   $("#rj-open").onclick = () => act(() => api("open", { what: "video", name: lastState.rendering }));
   $("#rj-report").onclick = () => act(() => api("open", { what: "report", name: lastState.rendering }));
   $("#queue-resume").onclick = () => act(() => api("queue_resume"));
+  $("#open-join").onclick = async () => {
+    if (await act(() => api("open_join"))) toast("Đang mở Join Video HM ở một cửa sổ riêng…");
+  };
   $("#queue-rows").onclick = (e) => {
     const b = e.target.closest("button");
     if (!b) return;

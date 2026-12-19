@@ -20,7 +20,7 @@ from ..config import load_settings
 from ..music import list_tracks
 from ..names import validate_video_name
 from ..spec import AUDIO_EXT
-from .core import (Job, StateFile, UserError, config_path, error_text, fmt_time, home,
+from .core import (Job, StateFile, UserError, config_path, error_text, fmt_time, home, launch_app,
                    norm_path, open_in_explorer, pick_path, read_raw_config, run_app, run_cli,
                    write_config)
 from .review_api import ReviewMixin, plan_file
@@ -266,6 +266,9 @@ class RenderApp(ReviewMixin):
             return {"path": pick_path(str(data.get("kind", "folder")), str(data.get("initial", "")))}
         if action == "quit":
             self.quit = True
+            return {}
+        if action == "open_join":   # the join tool is an app of its own, in its own window
+            launch_app("pianoflow.app.join_app")
             return {}
         if action == "stop":   # which: the render, or the laying out of a timeline
             (self.render_job if data.get("which") == "render" else self.job).stop()
