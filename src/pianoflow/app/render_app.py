@@ -16,7 +16,9 @@ from pathlib import Path
 from ..catalog import list_folders, loose_topic, topic_stats
 from ..cli import parse_duration
 from ..config import load_settings
+from ..music import list_tracks
 from ..names import validate_video_name
+from ..spec import AUDIO_EXT
 from .core import (Job, StateFile, UserError, config_path, error_text, fmt_time, home,
                    norm_path, open_in_explorer, pick_path, read_raw_config, run_app, run_cli,
                    write_config)
@@ -302,6 +304,9 @@ class RenderApp(ReviewMixin):
         music = norm_path(data.get("music", ""))
         if not music or not Path(music).is_dir():
             raise UserError("Chưa chọn thư mục nhạc, hoặc thư mục không tồn tại.")
+        if not list_tracks(Path(music)):
+            raise UserError(f"Thư mục nhạc không có file nhạc nào (kể cả trong thư mục con): {music}\n"
+                            f"App nhận các đuôi {', '.join(sorted(AUDIO_EXT))}.")
         lut = norm_path(data.get("lut", ""))
         if lut and not Path(lut).is_file():
             raise UserError(f"Không tìm thấy file LUT: {lut}")

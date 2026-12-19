@@ -151,7 +151,10 @@ def _shortfall_lines(plan: Plan, mp: music.MusicPlan) -> list[str]:
                      f"(cần {_fmt_hms(plan.request.duration_s)}, chỉ đủ "
                      f"{_fmt_hms(plan.total_s)}). Thêm footage, thêm chủ đề "
                      "hoặc giảm thời lượng.")
-    if mp.shortfall_s > 0:
+    if not mp.tracks:
+        lines.append("CẢNH BÁO: thư mục nhạc không có bài nào dùng được (kể cả trong thư mục con). "
+                     "Hãy chọn thư mục có file nhạc rồi lập lại timeline.")
+    elif mp.shortfall_s > 0:
         lines.append(f"CẢNH BÁO: nhạc thiếu {_fmt_hms(mp.shortfall_s)} (có {len(mp.tracks)} bài, "
                      f"tổng {_fmt_hms(mp.total_s)}). Thêm bài nhạc vào thư mục nhạc.")
     return lines

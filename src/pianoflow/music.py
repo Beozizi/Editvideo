@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import random
 import re
 import subprocess
@@ -104,9 +105,11 @@ def plan_from_dict(d: dict) -> MusicPlan:
 
 
 def list_tracks(music_dir: Path) -> list[Path]:
+    """Audio files of the folder and of its sub-folders (albums), in path order."""
     d = Path(music_dir)
-    return sorted((p for p in d.iterdir() if p.is_file() and p.suffix.lower() in spec.AUDIO_EXT),
-                  key=lambda p: p.name.lower())
+    found = [Path(top) / name for top, _dirs, names in os.walk(d) for name in names
+             if Path(name).suffix.lower() in spec.AUDIO_EXT]
+    return sorted(found, key=lambda p: p.relative_to(d).as_posix().lower())
 
 
 def _audio_duration(ff: FFmpeg, path: Path) -> float:

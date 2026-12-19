@@ -57,13 +57,18 @@ def test_plan_music_stops_when_covered(tmp_path):
     assert len(plan.tracks) == 3
 
 
-def test_list_tracks_sorted_nonrecursive(tmp_path):
+def test_list_tracks_sorted_with_sub_folders(tmp_path):
+    # a music folder that only holds album folders must not look empty
     (tmp_path / "b.mp3").write_bytes(b"x")
     (tmp_path / "a.WAV").write_bytes(b"x")
     (tmp_path / "c.txt").write_bytes(b"x")
-    (tmp_path / "sub").mkdir()
-    (tmp_path / "sub" / "d.mp3").write_bytes(b"x")
-    assert [p.name for p in list_tracks(tmp_path)] == ["a.WAV", "b.mp3"]
+    (tmp_path / "Album 2" / "deep").mkdir(parents=True)
+    (tmp_path / "Album 2" / "deep" / "e.flac").write_bytes(b"x")
+    (tmp_path / "album 1").mkdir()
+    (tmp_path / "album 1" / "d.mp3").write_bytes(b"x")
+    (tmp_path / "album 1" / "cover.jpg").write_bytes(b"x")
+    got = [p.relative_to(tmp_path).as_posix() for p in list_tracks(tmp_path)]
+    assert got == ["a.WAV", "album 1/d.mp3", "Album 2/deep/e.flac", "b.mp3"]
 
 
 def test_build_audio_loudness(ff, make_tone, tmp_path):

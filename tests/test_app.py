@@ -317,12 +317,17 @@ def test_render_app_start_validates_the_form(render_app, tmp_path):
     app.post("settings", {"library_root": str(_local_catalog(tmp_path)),
                           "output_root": str(tmp_path / "out")})
     music = tmp_path / "music"
-    music.mkdir()
+    (music / "album").mkdir(parents=True)
+    (music / "album" / "a.mp3").write_bytes(b"x")
+    empty = tmp_path / "no-music"
+    (empty / "sub").mkdir(parents=True)
+    (empty / "sub" / "notes.txt").write_bytes(b"x")
     good = {"name": "Thử 01", "topics": ["Alps"], "duration": "0:10:00", "music": str(music)}
     for patch, expect in [({"name": ""}, "Tên video"), ({"name": "a/b"}, "Tên video"),
                           ({"topics": []}, "Chưa chọn thư mục footage"),
                           ({"duration": "abc"}, "Thời lượng không hợp lệ"),
                           ({"music": str(tmp_path / "nope")}, "thư mục nhạc"),
+                          ({"music": str(empty)}, "không có file nhạc nào"),
                           ({"lut": str(tmp_path / "x.cube")}, "Không tìm thấy file LUT")]:
         with pytest.raises(UserError, match=expect):
             app.post("start", {**good, **patch})
@@ -480,6 +485,7 @@ def test_start_asks_before_replacing_an_existing_timeline(render_app, tmp_path):
     _review_setup(app, tmp_path)
     music_dir = tmp_path / "music"
     music_dir.mkdir()
+    (music_dir / "a.mp3").write_bytes(b"x")
     form = {"name": "V1", "topics": ["Alps"], "duration": "0:01:30", "music": str(music_dir)}
     assert app.post("start", form) == {"exists": True}
     assert app.job.snapshot()["running"] is False
