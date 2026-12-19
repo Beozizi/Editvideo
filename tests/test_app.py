@@ -285,9 +285,20 @@ def test_run_scans_scores_then_plans_the_chosen_folders(render_app, tmp_path, mo
     app.job.begin("x")
     app._run(form)
     assert [r[0] for r in runs] == ["scan", "score", "plan"]
-    assert runs[0] == ["scan", "--only", "Alps", "--only", "Canada"]
-    assert runs[1] == ["score", "--only", "Alps", "--only", "Canada"]
+    # "--only=": a folder name may start with a dash
+    assert runs[0] == ["scan", "--only=Alps", "--only=Canada"]
+    assert runs[1] == ["score", "--only=Alps", "--only=Canada"]
     assert app.job.snapshot()["result"] == "review"
+
+    # review 3: clips that could not be scored are told on the review message
+    warn = "CẢNH BÁO: không chấm được 1/3 clip (NAS chập chờn?)"
+    monkeypatch.setattr(mod, "run_cli", lambda job, args, cfg: (
+        0, [warn] if args[0] == "score" else []))
+    app.job.begin("x")
+    app._run(form)
+    snap = app.job.snapshot()
+    assert snap["result"] == "review" and warn in snap["message"]
+    monkeypatch.setattr(mod, "run_cli", lambda job, args, cfg: (runs.append(args) or (0, [])))
 
     # a failed scan stops before anything else; a stop keeps what was scored
     for rc, result, text in ((1, "fail", "Lỗi: Không truy cập được"), (-1, "cancelled", "Đã dừng")):
@@ -751,3 +762,34 @@ def test_no_user_text_mentions_a_server():
     src = root / "src" / "pianoflow"
     code = [f.name for f in src.rglob("*.py") if "máy chủ" in f.read_text(encoding="utf-8").lower()]
     assert code == []
+
+
+def test_changing_the_footage_folder_forgets_the_folders_of_the_old_one(render_app, tmp_path):
+    # review 4
+    app, _home = render_app
+    lib = _local_catalog(tmp_path)
+    app.post("settings", {"library_root": str(lib), "output_root": str(tmp_path / "out")})
+    state = app.state()
+    assert [t["topic"] for t in state["topics"]] == ["Alps", "Bali", "Canada"]
+    assert state["folders_read"] is True
+    app.post("settings", {"library_root": str(tmp_path / "gone"),
+                          "output_root": str(tmp_path / "out")})
+    state = app.state()
+    # "Canada" was a folder of the old footage folder: not shown for the new one
+    assert [t["topic"] for t in state["topics"]] == ["Alps", "Bali"]
+    assert state["library_ok"] is False and state["folders_read"] is False
+    other = tmp_path / "lib2"
+    (other / "Zulu").mkdir(parents=True)
+    app.post("settings", {"library_root": str(other), "output_root": str(tmp_path / "out")})
+    # a late answer for the old folder is dropped
+    assert app._read_folders(lib, own_root=False) is True
+    assert [t["topic"] for t in app.state()["topics"]] == ["Zulu"]
+
+
+def test_page_shows_folders_that_are_only_partly_scored():
+    # review 5: the page uses "known" to say how many clips still wait for a score
+    from pathlib import Path
+    page = (Path(__file__).resolve().parents[1] / "src" / "pianoflow" / "app" / "static"
+            / "render.html").read_text(encoding="utf-8")
+    assert "t.known > t.clips" in page and "đã chấm" in page
+    assert "s.folders_read" in page                       # review 7

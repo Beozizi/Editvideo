@@ -431,7 +431,7 @@ def test_score_only_the_given_folders_with_progress(tmp_path, monkeypatch, capsy
     seen = []
     monkeypatch.setattr(techscore, "sample_frames", lambda ff, path, d, *a, **k: seen.append(path)
                         or (_ for _ in ()).throw(RuntimeError("stop")))
-    assert cli.main(["score", "--only", rows[0].topic, "--config", cfg]) == 0
+    assert cli.main(["score", "--only", rows[0].topic, "--config", cfg]) == 1
     out = capsys.readouterr().out
     assert "Cần chấm điểm 3 clip" in out and len(seen) == 3
     assert all("Bali" not in str(p) for p in seen)
@@ -467,8 +467,9 @@ def test_score_reads_every_unscored_clip_from_its_original(tmp_path, monkeypatch
     seen = []
     monkeypatch.setattr(techscore, "sample_frames", lambda ff, path, d, *a, **k: seen.append(path)
                         or (_ for _ in ()).throw(RuntimeError("stop")))
-    assert cli.main(["score", "--config", cfg]) == 0
-    assert "Cần chấm điểm 3 clip" in capsys.readouterr().out
+    assert cli.main(["score", "--config", cfg]) == 1      # nothing could be scored
+    out = capsys.readouterr().out
+    assert "Cần chấm điểm 3 clip" in out and "Không chấm được clip nào" in out
     assert len(seen) == 3 and all("clones" not in str(p) for p in seen)
 
 
@@ -650,3 +651,43 @@ def test_plan_says_how_many_rounds(tmp_path, monkeypatch, capsys):
     assert len(doc["rounds"]) >= 2 and doc["shortfall_s"] == 0
     assert f"phần đẹp {doc['beauty_count']} clip, {len(doc['rounds'])} lượt trộn" in out
     assert "footage thiếu" not in out
+
+
+def test_score_stores_scores_and_warns_about_clips_it_could_not_read(tmp_path, monkeypatch, capsys):
+    # review 3 and 16: scores are saved for the chosen folder only; failures are told
+    from dataclasses import replace
+
+    from pianoflow import cli, techscore
+
+    cfg = _cfg(tmp_path)
+    _fake_catalog(tmp_path, n=3)
+    cat = Catalog(tmp_path / "cache" / "pf.db")
+    rows = cat.all()
+    for r in rows:
+        cat.upsert(replace(r, tech_score=None))
+    cat.upsert(replace(rows[0], clip_id="other", rel_path="Bali/x.mov", topic="Bali",
+                       tech_score=None))
+    cat.close()
+    bad = Path(rows[0].rel_path).name
+
+    def frames(ff, path, d, *a, **k):
+        if Path(path).name == bad:
+            raise RuntimeError("mất mạng")
+        return "frames"
+
+    monkeypatch.setattr(techscore, "sample_frames", frames)
+    monkeypatch.setattr(techscore, "measure", lambda f: techscore.TechMetrics(
+        sharpness=60.0, noise=1.0, mean_luma=0.5, dark_clip=0.0, bright_clip=0.0, shake=0.0,
+        black_ratio=0.0, mean_u=0.5, mean_v=0.5))
+    assert cli.main(["score", "--only", rows[0].topic, "--config", cfg]) == 0
+    out = capsys.readouterr().out
+    assert "Xong chấm điểm: 2/3 clip" in out
+    assert "CẢNH BÁO: không chấm được 1/3 clip" in out
+    cat = Catalog(tmp_path / "cache" / "pf.db")
+    scored = {r.clip_id for r in cat.all() if r.tech_score is not None}
+    cat.close()
+    assert scored == {r.clip_id for r in rows[1:]}        # Bali and the unreadable clip: none
+    # nothing left to do: no error, no warning
+    assert cli.main(["score", "--only", "Bali", "--config", cfg]) in (0, 1)
+    assert cli.main(["score", "--only", "Khong co", "--config", cfg]) == 0
+    assert "CẢNH BÁO" not in capsys.readouterr().out.split("Cần chấm điểm 0 clip")[-1]

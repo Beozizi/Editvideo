@@ -53,6 +53,7 @@ class RenderApp(ReviewMixin):
         self._folders_at = 0.0
         self._folders_ok = True
         self._listing = False
+        self._from_folders = False                # the topic list is the real folder list
         self._videos: tuple[float, list[dict]] = (0.0, [])
         self._review_init()
 
@@ -121,10 +122,15 @@ class RenderApp(ReviewMixin):
 
     # ---------------------------------------------------------------- footage folders
 
-    def _read_folders(self, root: Path) -> bool:
-        """List the topics of the footage folder now (may take long on a slow NAS)."""
+    def _read_folders(self, root: Path, own_root: bool = True) -> bool:
+        """List the topics of the footage folder now (may take long on a slow NAS).
+        own_root False (the background thread): the answer is dropped when the footage
+        folder was changed meanwhile."""
         with self._folders_lock:
-            self._folders_root, self._listing = str(root), True
+            if own_root:
+                if self._folders_root != str(root):   # nothing of the old folder may show
+                    self._folders, self._folders_at = None, 0.0
+                self._folders_root, self._listing = str(root), True
         try:
             dirs, loose = list_folders(root)
             names = dirs + ([loose_topic(root)] if loose and loose_topic(root) not in dirs else [])
@@ -150,7 +156,7 @@ class RenderApp(ReviewMixin):
                 self._listing = True
             names = self._folders
         if start:
-            threading.Thread(target=self._read_folders, args=(root,), daemon=True).start()
+            threading.Thread(target=self._read_folders, args=(root, False), daemon=True).start()
         return names
 
     # ---------------------------------------------------------------- state
@@ -160,6 +166,7 @@ class RenderApp(ReviewMixin):
         the folders are not readable: the topics of the catalog."""
         stats = {t.topic: t for t in topic_stats(Path(settings.cache_db))}
         names = self._folder_names(Path(settings.library_root))
+        self._from_folders = names is not None
         if names is None:
             names = sorted(stats, key=str.lower)
         return [{"topic": n, "scanned": n in stats,
@@ -220,7 +227,7 @@ class RenderApp(ReviewMixin):
         out = {"app": "render", "machine": socket.gethostname(), "configured": self.configured(),
                "settings": self._settings_view(), "form": self.memory.get("form", {}),
                "job": self.job.snapshot(), "last_name": self.last_name,
-               "topics": [], "library_ok": True, "videos": []}
+               "topics": [], "library_ok": True, "folders_read": False, "videos": []}
         if out["configured"]:
             try:
                 s = load_settings(config_path())
@@ -228,6 +235,7 @@ class RenderApp(ReviewMixin):
                 return out
             out["topics"] = self._topic_list(s)
             out["library_ok"] = self._folders_ok
+            out["folders_read"] = self._from_folders
             out["videos"] = self._video_list(Path(s.output_root))
         return out
 
@@ -316,7 +324,8 @@ class RenderApp(ReviewMixin):
         job, cfg = self.job, config_path()
         try:
             settings = load_settings(cfg)
-            only = [a for t in form["topics"] for a in ("--only", t)]
+            only = [f"--only={t}" for t in form["topics"]]   # a name may start with "-"
+            carried: list[str] = []                           # warnings of scan and score
             for stage, cmd, failed in (
                     ("Đang quét thư mục footage ...", "scan", "Không quét được thư mục footage."),
                     ("Đang chấm điểm clip mới ...", "score", "Không chấm điểm được clip.")):
@@ -329,6 +338,7 @@ class RenderApp(ReviewMixin):
                 if rc != 0:
                     job.finish("fail", error_text(lines, failed))
                     return
+                carried += [ln.strip() for ln in lines if ln.strip().startswith("CẢNH BÁO")]
             plan_path = plan_file(settings, form["name"])
             args = ["plan", "--name", form["name"], "--topics", ",".join(form["topics"]),
                     "--theme", form["theme"], "--duration", form["duration"],
@@ -343,7 +353,7 @@ class RenderApp(ReviewMixin):
             elif rc in (0, 2):  # 2: footage or music is short; the review screen shows it
                 warns = [ln.strip() for ln in lines if ln.strip().startswith("CẢNH BÁO")]
                 done = "Đã lập timeline. Hãy duyệt thứ tự clip và nhạc rồi bấm Dựng video."
-                job.finish("review", "\n".join([done, *warns]))
+                job.finish("review", "\n".join([done, *carried, *warns]))
             else:
                 job.finish("fail", error_text(lines, "Không lập được timeline."))
         except Exception as e:  # noqa: BLE001 - the page must always get a result

@@ -89,8 +89,8 @@ Dừng giữa chừng: bấm Dừng. Vào "Video đã dựng", bấm "Duyệt" �
 là làm tiếp từ chỗ đã xong.
 Danh sách thư mục trống: ô "Thư mục footage trên NAS" trong Cài đặt sai, hoặc ổ mạng chưa
 mở. Sửa xong bấm "Cập nhật danh sách thư mục".
-Báo "Không truy cập được thư mục footage trên NAS": mở lại ổ mạng, hoặc sửa ô đó trong
-Cài đặt.
+Báo "Không truy cập được thư viện footage" hoặc "Không mở được thư mục footage": mở lại ổ
+mạng, hoặc sửa ô đó trong Cài đặt.
 Lịch sử dùng clip ("Đã dùng", "Trùng cặp") và điểm của clip được lưu trên chính máy này,
 trong thư mục cache của ứng dụng. Chép cả thư mục ứng dụng sang bản mới để giữ chúng.
 

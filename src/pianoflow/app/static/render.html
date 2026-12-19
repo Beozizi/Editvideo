@@ -299,7 +299,7 @@ function renderTopics() {
   $("#topic-rows").innerHTML = rows.map((t) => `
     <tr class="pick" data-topic="${esc(t.topic)}">
       <td class="check"><input type="checkbox" ${selected.has(t.topic) ? "checked" : ""} tabindex="-1"></td>
-      <td>${esc(t.topic)}</td><td class="num">${t.scanned ? num(t.clips) : "chưa quét"}</td><td class="num">${t.scanned ? hms(t.seconds) : "–"}</td>
+      <td>${esc(t.topic)}</td><td class="num">${!t.scanned ? "chưa quét" : t.known > t.clips ? `${num(t.clips)}/${num(t.known)} đã chấm` : num(t.clips)}</td><td class="num">${t.scanned ? hms(t.seconds) : "–"}</td>
     </tr>`).join("");
   const empty = $("#topic-empty");
   empty.style.display = rows.length ? "none" : "";
@@ -318,7 +318,9 @@ function renderSummary() {
   let text = `Đã chọn ${picked.length} thư mục · ${num(clips)} clip · khoảng ${hms(secs)} footage`;
   const fresh = picked.filter((t) => !t.scanned).length;
   if (fresh) text += ` · ${fresh} thư mục chưa quét: lần lập timeline này sẽ quét và chấm điểm (khoảng 13 giây mỗi clip)`;
-  const short = !fresh && Number.isFinite(want) && secs < want;
+  const waiting = picked.reduce((a, t) => a + (t.known > t.clips ? t.known - t.clips : 0), 0);
+  if (waiting) text += ` · ${num(waiting)} clip chưa chấm điểm: lần lập timeline này sẽ chấm tiếp`;
+  const short = !fresh && !waiting && Number.isFinite(want) && secs < want;
   if (short) text += ` — ít hơn thời lượng ${hms(want)}: video sẽ lặp lại footage theo lượt, hoặc hãy chọn thêm thư mục`;
   el.textContent = text;
   el.className = short ? "danger-text" : "";
@@ -367,7 +369,8 @@ function render(s) {
     topicsKey = key;
     topics = s.topics;
     const known = new Set(topics.map((t) => t.topic));
-    if (topics.length) [...selected].forEach((t) => { if (!known.has(t)) selected.delete(t); });
+    // only the real folder list may untick a remembered folder (not the first, partial answer)
+    if (topics.length && s.folders_read) [...selected].forEach((t) => { if (!known.has(t)) selected.delete(t); });
     renderTopics();
   }
   $("#st-topics").textContent = num(topics.length);

@@ -184,3 +184,87 @@ def test_topic_stats_counts_known_and_scored(tmp_path):
     cat.close()
     db.write_bytes(b"not a database")
     assert topic_stats(db) == []
+
+
+def _two_topics(make_clip, tmp_path):
+    import shutil
+    lib = tmp_path / "4K Piano"
+    for rel in ("A/a.mp4", "B/b.mp4"):
+        (lib / rel).parent.mkdir(parents=True, exist_ok=True)
+        shutil.copy(make_clip(Path(rel).stem, 1), lib / rel)
+    return lib
+
+
+def test_scan_only_drops_the_clips_of_an_emptied_or_deleted_folder(ff, make_clip, tmp_path):
+    # review 1: a per-folder scan that finds nothing must still drop that folder's rows
+    import shutil
+
+    from pianoflow.catalog import scan_library
+    lib = _two_topics(make_clip, tmp_path)
+    cat = Catalog(tmp_path / "pf.db")
+    scan_library(ff, lib, cat, [].append)
+    (lib / "A" / "a.mp4").unlink()                       # folder A is empty now
+    st = scan_library(ff, lib, cat, [].append, only={"A"})
+    assert st.removed == 1 and [r.topic for r in cat.all()] == ["B"]
+    shutil.rmtree(lib / "B")                             # folder B is gone
+    st = scan_library(ff, lib, cat, [].append, only={"B"})
+    assert st.removed == 1 and cat.all() == []
+    cat.close()
+
+
+def test_scan_only_keeps_everything_when_the_library_cannot_be_read(ff, make_clip, tmp_path):
+    from pianoflow.catalog import scan_library
+    lib = _two_topics(make_clip, tmp_path)
+    cat = Catalog(tmp_path / "pf.db")
+    scan_library(ff, lib, cat, [].append)
+    logs = []
+    st = scan_library(ff, tmp_path / "gone", cat, logs.append, only={"A"})   # drive not there
+    assert st.removed == 0 and len(cat.all()) == 2 and logs
+    lib.rename(tmp_path / "moved")
+    lib.mkdir()                                          # mounted, but shows nothing at all
+    st = scan_library(ff, lib, cat, [].append, only={"A"})
+    assert st.removed == 0 and len(cat.all()) == 2
+    cat.close()
+
+
+def test_scan_only_leaves_the_same_file_of_another_folder_alone(ff, make_clip, tmp_path):
+    # review 2: one clip copied into two folders; scanning one must not cost the other its score
+    import shutil
+    from dataclasses import replace
+
+    from pianoflow.catalog import scan_library
+    lib = tmp_path / "4K Piano"
+    src = make_clip("same", 1)
+    for topic in ("A", "B"):
+        (lib / topic).mkdir(parents=True)
+        shutil.copy(src, lib / topic / "DJI_0001.mp4")
+    cat = Catalog(tmp_path / "pf.db")
+    scan_library(ff, lib, cat, [].append, only={"B"})
+    b = cat.all()[0]
+    cat.upsert(replace(b, tech_score=77.0))
+    st = scan_library(ff, lib, cat, [].append, only={"A"})
+    assert st.added == 1 and st.orphaned == 0
+    assert cat.get(b.clip_id).tech_score == 77.0
+    cat.close()
+
+
+def test_topic_stats_reads_a_catalog_in_a_folder_with_a_hash_sign(tmp_path):
+    # review 6
+    from pianoflow.catalog import ClipRecord, topic_stats
+    db = tmp_path / "Piano #1 100%" / "pf.db"
+    cat = Catalog(db)
+    cat.upsert(ClipRecord(clip_id="a", rel_path="Alps/a.mov", topic="Alps", size=1, mtime=1.0,
+                          duration=20.0, fps=Fraction(25), width=3840, height=2160,
+                          transfer=None, primaries=None, keywords=[], tech_score=80.0))
+    cat.close()
+    assert [(t.topic, t.clips) for t in topic_stats(db)] == [("Alps", 1)]
+
+
+def test_list_folders_counts_only_real_clips_as_loose(tmp_path):
+    # review 11: what is listed as the loose topic must be what a scan can find
+    from pianoflow.catalog import list_folders
+    (tmp_path / "T").mkdir()
+    (tmp_path / "empty.mp4").write_bytes(b"")
+    assert list_folders(tmp_path) == (["T"], False)
+    (tmp_path / "real.mp4").write_bytes(b"x")
+    assert list_folders(tmp_path) == (["T"], True)

@@ -127,6 +127,12 @@ def cmd_score(args) -> int:
 
         n = score_catalog(ff, cat, settings.library_root, say, only, progress)
         say(f"Xong chấm điểm: {n}/{todo} clip.")
+        if todo and n == 0:
+            raise CliError(f"Không chấm được clip nào trong {todo} clip. Kiểm tra ổ mạng tới thư "
+                           "mục footage rồi làm lại.")
+        if n < todo:
+            say(f"CẢNH BÁO: không chấm được {todo - n}/{todo} clip (file hỏng hoặc NAS chập "
+                "chờn); các clip đó chưa dùng được. Lập lại timeline để chấm lại.")
     finally:
         cat.close()
     return EXIT_OK

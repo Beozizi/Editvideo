@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
 from typing import Callable, Iterator
+from urllib.parse import quote
 
 from .ffmpeg import FFmpeg, FFmpegError
 from .spec import JUNK_DIR_NAMES, JUNK_SUFFIXES, VIDEO_EXT
@@ -57,6 +58,8 @@ def iter_source_files(root: Path, only: set[str] | None = None,
     try:
         tops = sorted(root.iterdir(), key=lambda p: p.name.lower())
     except OSError:
+        if errors is not None:
+            errors.append(root)
         return
     for t in tops:
         if t.name.startswith(".") or t.name in JUNK_DIR_NAMES:
@@ -208,14 +211,18 @@ class Catalog:
             self._db.commit()
         return len(gone)
 
-    def remove_duplicates_of(self, seen: set[str]) -> int:
+    def remove_duplicates_of(self, seen: set[str],
+                             exists: Callable[[str], bool] | None = None) -> int:
         """Drop rows outside ``seen`` that are the same file (name and size) as a row in
-        ``seen``. Rows of other folders that are simply not part of this scan stay."""
+        ``seen``. Rows of other folders that are simply not part of this scan stay.
+        exists(rel_path): a row whose file is really there is kept (the same clip copied
+        into two folders is two clips)."""
         with self._lock:
             rows = self._db.execute("SELECT clip_id, rel_path, size FROM clips").fetchall()
             key = lambda r: (r[1].replace("\\", "/").rsplit("/", 1)[-1].lower(), r[2])  # noqa: E731
             fresh = {key(r) for r in rows if r[0] in seen}
-            gone = [(r[0],) for r in rows if r[0] not in seen and key(r) in fresh]
+            gone = [(r[0],) for r in rows if r[0] not in seen and key(r) in fresh
+                    and not (exists is not None and exists(r[1]))]
             self._db.executemany("DELETE FROM clips WHERE clip_id = ?", gone)
             self._db.commit()
         return len(gone)
@@ -278,13 +285,32 @@ def scan_library(ff: FFmpeg, root: Path, catalog: Catalog,
         log(f"Không đọc được thư mục {unread[0]}"
             + (f" (và {len(unread) - 1} thư mục khác)" if len(unread) > 1 else "")
             + ". Lượt này không bỏ clip nào khỏi danh mục; hãy chạy lại khi NAS ổn định.")
-    elif seen:
+    elif seen or (only is not None and _has_entries(root)):
+        # A scan of chosen folders that finds nothing means those folders were emptied or
+        # deleted (the library itself was listed and is not empty): their clips go too.
         stats.removed = catalog.remove_missing(seen, only)
         # The same file may already be in the catalog under another path: it was scanned
         # earlier with a different library folder (e.g. the folder "Iceland" itself, now its
-        # parent). Keeping both would put the same footage twice into one video.
-        stats.orphaned = catalog.remove_duplicates_of(seen)
+        # parent). Keeping both would put the same footage twice into one video. A scan of
+        # chosen folders checks that the other file is really gone: one clip copied into two
+        # folders must keep both rows and their scores.
+        gone = (lambda rel: _is_file(root / rel)) if only is not None else None
+        stats.orphaned = catalog.remove_duplicates_of(seen, gone) if seen else 0
     return stats
+
+
+def _has_entries(root: Path) -> bool:
+    try:
+        return any(True for _ in root.iterdir())
+    except OSError:
+        return False
+
+
+def _is_file(p: Path) -> bool:
+    try:
+        return p.is_file()
+    except OSError:
+        return True     # cannot tell: keep the row
 
 
 def _is_clip_file(p: Path) -> bool:
@@ -310,8 +336,7 @@ def list_folders(root: Path) -> tuple[list[str], bool]:
     entries = sorted(Path(root).iterdir(), key=lambda p: p.name.lower())
     dirs = [p.name for p in entries
             if p.is_dir() and not p.name.startswith(".") and p.name not in JUNK_DIR_NAMES]
-    loose = any(p.suffix.lower() in VIDEO_EXT and not p.name.startswith(".")
-                for p in entries if not p.is_dir())
+    loose = any(_is_clip_file(p) for p in entries)   # the same rule as the scan
     return dirs, loose
 
 
@@ -335,6 +360,8 @@ def iter_library(root: Path, only: set[str] | None = None,
     try:
         entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
     except OSError:
+        if errors is not None:
+            errors.append(root)
         return
     for p in entries:
         if _is_clip_file(p):
@@ -355,7 +382,9 @@ def topic_stats(db: Path) -> list[TopicStat]:
     if not Path(db).is_file():
         return []
     try:
-        con = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True, timeout=5)
+        # quoted: "#", "?" or "%" in the folder name would cut the URI short
+        con = sqlite3.connect(f"file:{quote(Path(db).as_posix(), safe='/:')}?mode=ro",
+                              uri=True, timeout=5)
         try:
             rows = con.execute(
                 "SELECT topic, COUNT(*), COUNT(tech_score), COALESCE(SUM(CASE WHEN tech_score "
