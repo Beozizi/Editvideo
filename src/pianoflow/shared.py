@@ -1,7 +1,7 @@
-"""Shared team store: ratings and usage history kept as per-machine JSONL files.
+"""Ratings and usage history of this machine, kept as JSONL files in its history folder.
 
-Each machine appends only to its own ``<machine>.jsonl`` inside ``shared_dir``;
-readers merge every ``*.jsonl`` file. A line that is half-written by another
+The machine appends to its own ``<machine>.jsonl``; readers merge every ``*.jsonl`` file
+of the folder (files copied in from another machine count too). A line that is half-written by another
 machine (or otherwise corrupt) is skipped and never raises.
 """
 from __future__ import annotations

@@ -24,12 +24,10 @@ def _write_config(tmp_path: Path, library: Path, min_tech: float = 0.0) -> Path:
     cfg.write_text(
         f'ffmpeg_dir = "{p(ffdir)}"\n'
         f'library_root = "{p(library)}"\n'
-        f'clone_root = "{p(tmp_path / "clones")}"\n'
-        f'shared_dir = "{p(tmp_path / "shared")}"\n'
+        f'history_dir = "{p(tmp_path / "shared")}"\n'
         f'cache_db = "{p(tmp_path / "cache" / "pf.db")}"\n'
         f'output_root = "{p(tmp_path / "output")}"\n'
         'machine_name = "TEST-PC"\n'
-        "nas_read_limit_mbps = 100000\n"
         "[weights]\n"
         f"min_tech_score = {min_tech}\n",
         encoding="utf-8")
@@ -363,11 +361,12 @@ def test_render_cuda_cpu_fallback_warns_colour_matching_off(fake_render, tmp_pat
     assert "CẢNH BÁO" in out and "cân màu" in out
 
 
-def test_clone_command_is_gone(tmp_path):
+@pytest.mark.parametrize("gone", ["clone", "publish", "sync"])
+def test_commands_of_the_server_days_are_gone(tmp_path, gone):
     from pianoflow import cli
 
     with pytest.raises(SystemExit) as e:
-        cli.main(["clone", "--config", _cfg(tmp_path)])
+        cli.main([gone, "--config", _cfg(tmp_path)])
     assert e.value.code == 2
 
 
@@ -387,23 +386,56 @@ def _plan_args(cfg, tmp_path, *extra):
             str(music), "-o", str(tmp_path / "p.json"), *extra]
 
 
-def test_plan_refuses_unreachable_shared_dir(tmp_path, monkeypatch, capsys):
+def test_plan_needs_no_history_folder(tmp_path, monkeypatch, capsys):
     from pianoflow import cli, music
 
     cfg = _cfg(tmp_path)
     _fake_catalog(tmp_path)
-    shutil.rmtree(tmp_path / "shared")
+    shutil.rmtree(tmp_path / "shared")       # a machine that never rendered anything
     monkeypatch.setattr(music, "prepare_music",
                         lambda *a, **k: music.MusicPlan([], 0.0, 0.0))
-    assert cli.main(_plan_args(cfg, tmp_path)) == 1
-    out = capsys.readouterr().out
-    assert "thư mục chia sẻ" in out and "--no-shared" in out
-    assert not (tmp_path / "p.json").exists()
+    assert cli.main(_plan_args(cfg, tmp_path)) in (0, 2)
+    assert (tmp_path / "p.json").exists() and "Lỗi" not in capsys.readouterr().out
     rc = cli.main(_plan_args(cfg, tmp_path, "--no-shared"))
     assert rc in (0, 2)
     out = capsys.readouterr().out
     assert "CẢNH BÁO" in out and "lịch sử" in out
-    assert (tmp_path / "p.json").exists()
+
+
+def test_plan_of_a_folder_never_scanned_says_so(tmp_path, monkeypatch, capsys):
+    from pianoflow import cli
+
+    cfg = _cfg(tmp_path)
+    _fake_catalog(tmp_path)
+    args = _plan_args(cfg, tmp_path)
+    args[args.index("--topics") + 1] = "Zermatt,Canada"
+    assert cli.main(args) == 1
+    out = capsys.readouterr().out
+    assert "Chưa có clip nào của thư mục: Canada" in out and "Zermatt" in out
+
+
+def test_score_only_the_given_folders_with_progress(tmp_path, monkeypatch, capsys):
+    from dataclasses import replace
+
+    from pianoflow import cli, techscore
+
+    cfg = _cfg(tmp_path)
+    _fake_catalog(tmp_path, n=3)
+    cat = Catalog(tmp_path / "cache" / "pf.db")
+    rows = cat.all()
+    for r in rows:
+        cat.upsert(replace(r, tech_score=None))
+    cat.upsert(replace(rows[0], clip_id="other", rel_path="Bali/x.mov", topic="Bali",
+                       tech_score=None))
+    cat.close()
+    seen = []
+    monkeypatch.setattr(techscore, "sample_frames", lambda ff, path, d, *a, **k: seen.append(path)
+                        or (_ for _ in ()).throw(RuntimeError("stop")))
+    assert cli.main(["score", "--only", rows[0].topic, "--config", cfg]) == 0
+    out = capsys.readouterr().out
+    assert "Cần chấm điểm 3 clip" in out and len(seen) == 3
+    assert all("Bali" not in str(p) for p in seen)
+    assert "[  0%] Đang chấm điểm clip 1/3" in out and "[ 66%] Đang chấm điểm clip 3/3" in out
 
 
 def test_render_usage_write_failure_is_not_fatal(fake_render, tmp_path, monkeypatch, capsys):

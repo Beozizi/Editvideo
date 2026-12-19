@@ -2,8 +2,7 @@
 
 Usage:
   python tools/build_portable.py --role render --python-home <Python 3.13 dir> --out dist/X
-Roles: "render" (app for editors), "server" (app for the clone server), "cli" (command line
-only). The output folder must not exist yet; nothing is ever deleted.
+Roles: "render" (app for editors), "cli" (command line only). The output folder must not exist yet; nothing is ever deleted.
 """
 from __future__ import annotations
 
@@ -16,8 +15,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 PORTABLE = ROOT / "tools" / "portable"
-VERSION = "0.7.0"
-ROLE_TITLES = {"render": "Dung video", "server": "May chu", "cli": "dong lenh"}
+VERSION = "0.8.0"
+ROLE_TITLES = {"render": "Dung video", "cli": "dong lenh"}
 
 RUNTIME_FILES = ("python.exe", "pythonw.exe", "python3.dll", "python313.dll",
                  "vcruntime140.dll", "vcruntime140_1.dll", "LICENSE.txt")

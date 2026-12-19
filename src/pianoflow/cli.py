@@ -20,8 +20,6 @@ from pathlib import Path
 
 from . import fetch, music, render, review, sources, verify, xmlexport
 from .catalog import Catalog, scan_library
-from .catalogsync import (CatalogSyncError, publish_catalog, sync_catalog,
-                          write_library_root)
 from .config import Settings, load_settings
 from .ffmpeg import Cancelled, FFmpeg, FFmpegError
 from .names import validate_video_name
@@ -118,34 +116,19 @@ def cmd_scan(args) -> int:
 
 def cmd_score(args) -> int:
     settings, ff = _load(args)
+    only = set(args.only) if getattr(args, "only", None) else None
     cat = Catalog(settings.cache_db)
     try:
-        todo = len(cat.needs_score())
+        todo = len([r for r in cat.needs_score() if only is None or r.topic in only])
         say(f"Cần chấm điểm {todo} clip ...")
-        n = score_catalog(ff, cat, settings.library_root, say)
+
+        def progress(i: int, n: int) -> None:
+            say(f"  [{(i - 1) * 100 // n:3d}%] Đang chấm điểm clip {i}/{n}")
+
+        n = score_catalog(ff, cat, settings.library_root, say, only, progress)
         say(f"Xong chấm điểm: {n}/{todo} clip.")
     finally:
         cat.close()
-    return EXIT_OK
-
-
-# ------------------------------------------------------------------ publish / sync
-
-def cmd_publish(args) -> int:
-    """Server: put a snapshot of the catalog in the shared folder for render machines."""
-    settings = _settings(args)
-    dst = publish_catalog(settings.cache_db, settings.shared_dir)
-    write_library_root(settings.shared_dir, settings.library_root)
-    say(f"Đã gửi danh mục clip cho các máy render: {dst}")
-    return EXIT_OK
-
-
-def cmd_sync(args) -> int:
-    """Render machine: fetch the catalog snapshot published by the server."""
-    settings = _settings(args)
-    changed = sync_catalog(settings.shared_dir, settings.cache_db)
-    say("Đã lấy danh mục clip mới từ máy chủ." if changed
-        else "Danh mục clip trên máy này đã là bản mới nhất.")
     return EXIT_OK
 
 
@@ -193,27 +176,18 @@ def cmd_plan(args) -> int:
         known = cat.topics()
         unknown = [t for t in topics if t not in known]
         if unknown:
-            raise CliError(f"Không có chủ đề: {', '.join(unknown)}. "
-                           f"Các chủ đề hiện có: {', '.join(known) or '(trống — chạy scan trước)'}")
+            raise CliError(f"Chưa có clip nào của thư mục: {', '.join(unknown)} (thư mục trống, "
+                           "không đọc được, hoặc chưa quét). Các thư mục đã quét: "
+                           f"{', '.join(known) or '(chưa có)'}")
         clips = cat.by_topics(topics)
     finally:
         cat.close()
     if args.no_shared:
-        say("CẢNH BÁO: --no-shared — BỎ QUA đánh giá/loại clip và lịch sử dùng clip của cả "
-            "nhóm. Kế hoạch này có thể chọn clip đã bị loại hoặc vừa dùng ở video khác.")
+        say("CẢNH BÁO: --no-shared — BỎ QUA đánh giá/loại clip và lịch sử dùng clip của máy "
+            "này. Kế hoạch này có thể chọn clip đã bị loại hoặc vừa dùng ở video khác.")
         ratings, last_used, past_pairs = {}, {}, set()
     else:
-        shared_dir = Path(settings.shared_dir)
-        try:
-            if not shared_dir.is_dir():
-                raise OSError("không tồn tại")
-            next(iter(shared_dir.iterdir()), None)
-        except OSError as e:
-            raise CliError(f"Không truy cập được thư mục chia sẻ {shared_dir} ({e}). Không lập "
-                           "kế hoạch vì sẽ thiếu đánh giá và lịch sử dùng clip của nhóm. Kiểm "
-                           "tra mạng/cấu hình 'shared_dir', hoặc thêm --no-shared nếu chắc chắn "
-                           "muốn bỏ qua.") from e
-        shared = SharedStore(shared_dir, settings.machine_name)
+        shared = SharedStore(settings.history_dir, settings.machine_name)
         ratings, last_used = shared.ratings(), shared.last_used()
         # a re-plan of the same video must not be steered away from its own earlier order
         past_pairs = review.past_pairs([u for u in shared.usages() if u[0] != args.name])
@@ -425,11 +399,11 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
         say(f"KẾT QUẢ: ĐẠT. Thành phẩm trong {out_dir}")
         return EXIT_OK
     try:
-        SharedStore(settings.shared_dir, settings.machine_name).add_usage(
+        SharedStore(settings.history_dir, settings.machine_name).add_usage(
             req.name, [it.clip_id for it in plan.items])
     except Exception as e:  # noqa: BLE001 - the video itself is finished and verified
-        say(f"Cảnh báo: không ghi được lịch sử dùng clip vào {settings.shared_dir} ({e}). "
-            "Video vẫn ĐẠT; báo người quản lý để các video sau không chọn lại các clip này.")
+        say(f"Cảnh báo: không ghi được lịch sử dùng clip vào {settings.history_dir} ({e}). "
+            "Video vẫn ĐẠT, nhưng các video sau có thể chọn lại các clip này.")
     shutil.rmtree(work, ignore_errors=True)
     sources.remove_cache(settings, req.name, plan.items)
     say(f"KẾT QUẢ: ĐẠT. Thành phẩm trong {out_dir}")
@@ -503,15 +477,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.set_defaults(func=cmd_scan)
 
     s = sub.add_parser("score", parents=[common], help="chấm điểm kỹ thuật các clip")
+    s.add_argument("--only", action="append", metavar="THƯ_MỤC",
+                   help="chỉ chấm clip của thư mục này (lặp lại được); mặc định: tất cả")
     s.set_defaults(func=cmd_score)
-
-    s = sub.add_parser("publish", parents=[common],
-                       help="(máy chủ) gửi danh mục clip cho các máy render")
-    s.set_defaults(func=cmd_publish)
-
-    s = sub.add_parser("sync", parents=[common],
-                       help="(máy render) lấy danh mục clip mới từ máy chủ")
-    s.set_defaults(func=cmd_sync)
 
     s = sub.add_parser("plan", parents=[common], help="lập kế hoạch một video")
     s.add_argument("--name", required=True, help="tên video (cũng là tên thư mục xuất)")
@@ -522,8 +490,7 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--music", required=True, help="thư mục nhạc")
     s.add_argument("-o", "--output", required=True, help="file kế hoạch .json để lưu")
     s.add_argument("--no-shared", action="store_true",
-                   help="vẫn lập kế hoạch khi không truy cập được thư mục chia sẻ "
-                        "(bỏ qua đánh giá và lịch sử dùng clip)")
+                   help="bỏ qua đánh giá và lịch sử dùng clip của máy này")
     s.set_defaults(func=cmd_plan)
 
     s = sub.add_parser("render", parents=[common], help="dựng video từ file kế hoạch")
@@ -552,7 +519,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return args.func(args)
-    except (CliError, CatalogSyncError) as e:
+    except CliError as e:
         say(f"Lỗi: {e}")
         return EXIT_ERR
     except KeyboardInterrupt:

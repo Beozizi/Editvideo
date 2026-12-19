@@ -4,9 +4,7 @@ from types import SimpleNamespace
 
 from pianoflow import sources
 from pianoflow.planner import PlanItem
-from pianoflow.sources import nas_path
 
-SERVER = Path("Y:/4K Piano")
 LOCAL = Path("W:/4K Piano")
 
 
@@ -16,20 +14,12 @@ def _item(clip_id: str, rel: str) -> PlanItem:
                     norm_temperature_k=0.0)
 
 
-def test_nas_path_follows_the_folder_this_machine_sees():
-    assert nas_path("Bavaria/a.mp4", SERVER, LOCAL) == Path("W:/4K Piano/Bavaria/a.mp4")
-    # a clip of a sub-store carries the server's full path
-    assert nas_path("Y:/4K Piano/Alps/Alps/b.mov", SERVER, LOCAL) == Path("W:/4K Piano/Alps/Alps/b.mov")
-    # the outer folder of that name is the library, not an inner one
-    assert nas_path("Y:/4K Piano/4K Piano/c.mov", SERVER, LOCAL) == Path("W:/4K Piano/4K Piano/c.mov")
-    assert nas_path("Y:/4k piano/Alps/b.mov", SERVER, LOCAL) == Path("W:/4K Piano/Alps/b.mov")
-
-
-def test_nas_path_without_a_matching_folder():
-    assert nas_path("Y:/Khac/b.mov", SERVER, LOCAL) == Path("Y:/Khac/b.mov")
-    assert nas_path("a.mp4", Path("Y:/Lib"), Path("W:/Kho")) == Path("W:/Kho/a.mp4")
-    assert nas_path("a.mp4", Path("Y:/Lib"), None) == Path("Y:/Lib/a.mp4")
-    assert nas_path("", SERVER, LOCAL) == LOCAL
+def test_resolver_joins_the_footage_folder_of_this_machine():
+    s = SimpleNamespace(library_root=LOCAL)
+    path_of = sources.resolver(s)
+    assert path_of("Bavaria/a.mp4") == Path("W:/4K Piano/Bavaria/a.mp4")
+    assert path_of("") == LOCAL and sources.footage_root(s) == LOCAL
+    assert not hasattr(sources, "nas_path")       # no mapping from a server's path
 
 
 def test_local_name_is_short_and_keeps_the_file_type():
@@ -44,27 +34,6 @@ def test_cache_dir_default_and_setting(tmp_path):
     assert sources.cache_dir(s, "Video 1") == tmp_path / "ssd" / "Video 1"
 
 
-def test_resolver_uses_the_server_note_and_the_local_folder(tmp_path):
-    shared = tmp_path / "shared"
-    (shared / "danh-muc").mkdir(parents=True)
-    (shared / "danh-muc" / "thu-vien.txt").write_text("Y:\\4K Piano", encoding="utf-8")
-    s = SimpleNamespace(shared_dir=shared, library_root=LOCAL)
-    path_of = sources.resolver(s)
-    assert path_of("Bavaria/a.mp4") == Path("W:/4K Piano/Bavaria/a.mp4")
-    assert sources.footage_root(s) == LOCAL
-
-
-def test_nas_path_maps_the_server_folder_onto_a_differently_named_local_folder():
-    # review I1: the local folder need not carry the server folder's name
-    assert nas_path("Y:/4K Piano/Bavaria/b.mov", SERVER, Path("W:/Footage")) == Path("W:/Footage/Bavaria/b.mov")
-    assert nas_path("Bavaria/b.mov", SERVER, Path("W:/Footage")) == Path("W:/Footage/Bavaria/b.mov")
-    assert nas_path("Y:/4K Piano/Alps/b.mov", SERVER, Path("W:/")) == Path("W:/Alps/b.mov")
-    # a topic folder named like the local folder is not the library
-    assert nas_path("Piano/a.mov", Path("Y:/Footage"), Path("W:/Piano")) == Path("W:/Piano/Piano/a.mov")
-    # the local folder is the parent of what the server scanned
-    england = Path("Y:/4K Piano/England")
-    assert nas_path("c.mp4", england, LOCAL) == Path("W:/4K Piano/England/c.mp4")
-    assert nas_path("Y:/4K Piano/Alps/x.mov", england, LOCAL) == Path("W:/4K Piano/Alps/x.mov")
 
 
 def test_remove_cache_deletes_only_the_copies_of_this_video(tmp_path):

@@ -18,7 +18,9 @@ def test_load_settings_resolves_relative_paths_and_defaults(tmp_path):
     )
     s = load_settings(toml)
     assert isinstance(s, Settings)
-    assert s.clone_root == tmp_path / "clones"
+    # keys of the server days are ignored: nothing of this machine points at a server
+    assert not hasattr(s, "clone_root") and not hasattr(s, "shared_dir")
+    assert s.history_dir == tmp_path / "lich-su"
     assert s.ffmpeg_dir == tmp_path / "ff"
     assert s.library_root == Path("D:/lib")
     assert s.machine_name == socket.gethostname()
@@ -28,6 +30,8 @@ def test_load_settings_resolves_relative_paths_and_defaults(tmp_path):
     toml.write_text(toml.read_text(encoding="utf-8") + 'source_cache = "E:/nguon"\n',
                     encoding="utf-8")
     assert load_settings(toml).source_cache == Path("E:/nguon")
+    toml.write_text(toml.read_text(encoding="utf-8") + 'history_dir = "ls"\n', encoding="utf-8")
+    assert load_settings(toml).history_dir == tmp_path / "ls"
 
 
 def test_weights_override(tmp_path):
@@ -40,7 +44,6 @@ def test_weights_override(tmp_path):
     )
     s = load_settings(toml)
     assert s.machine_name == "M1"
-    assert s.nas_read_limit_mbps == 30.0
     assert s.weights.min_tech_score == 55.0
     assert s.weights.tech == 1.0
 
@@ -65,14 +68,13 @@ def test_make_tone_fixture(make_tone, ffprobe_json):
     assert abs(float(d["format"]["duration"]) - 1.5) < 0.3
 
 
-def test_nas_read_limit_default_is_20_megabytes_per_second(tmp_path):
-    toml = tmp_path / "c.toml"
-    toml.write_text('ffmpeg_dir="a"\nlibrary_root="b"\nclone_root="c"\nshared_dir="d"\n'
-                    'cache_db="e"\noutput_root="f"\n', encoding="utf-8")
-    assert load_settings(toml).nas_read_limit_mbps == 20.0
+def test_example_config_loads_and_has_no_server_keys():
     example = Path(__file__).parent.parent / "config.example.toml"
     text = example.read_text(encoding="utf-8")
-    assert "nas_read_limit_mbps = 20" in text and "MB/s" in text and "megabyte" in text.lower()
+    for old in ("clone_root", "shared_dir", "nas_read_limit_mbps"):
+        assert old not in text
+    s = load_settings(example)
+    assert s.history_dir == example.parent / "cache" / "lich-su"
 
 
 def test_example_config_and_gitignore_wording():

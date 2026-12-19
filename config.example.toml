@@ -4,28 +4,24 @@
 # Thư mục chứa ffmpeg.exe và ffprobe.exe (bản full build).
 ffmpeg_dir = "vendor/ffmpeg"
 
-# Thư viện footage gốc trên NAS (chỉ máy dựng clone mới đọc).
-library_root = "Y:/4K Piano"
+# Thư mục footage gốc trên NAS, theo cách máy này nhìn thấy. Tool chỉ đọc thư mục này.
+library_root = "W:/4K Piano"
 
-# Thư mục clone (HEVC Main10 4K) trên máy chủ clone; máy render chỉ đọc từ đây.
-clone_root = "clones"
-
-# Thư mục chia sẻ giữa các máy: đánh giá sao / loại clip và lịch sử dùng clip.
-# Mỗi máy ghi vào file riêng <tên máy>.jsonl trong thư mục này; mọi máy đọc tất cả.
-shared_dir = "shared"
-
-# File SQLite lưu cache phân tích footage.
+# Danh mục clip của máy này (SQLite): file đã quét và điểm đã chấm.
 cache_db = "cache/pianoflow.db"
 
 # Thư mục xuất video thành phẩm.
 output_root = "output"
 
+# Đánh giá sao / loại clip và lịch sử dùng clip của máy này, ghi vào file
+# <tên máy>.jsonl. Bỏ trống thì dùng thư mục "lich-su" cạnh cache_db.
+# history_dir = "cache/lich-su"
+
+# Nơi chép file gốc về trước khi dựng; bỏ trống thì dùng output_root/_nguon-tam.
+# source_cache = "D:/PianoFlow/nguon-tam"
+
 # Tên máy; bỏ trống thì dùng tên máy tính (hostname).
 # machine_name = "RENDER-01"
-
-# Giới hạn tốc độ đọc NAS trung bình khi clone, đơn vị MB/s (megabyte/giây,
-# 1 MB = 1.000.000 byte) — KHÔNG phải megabit dù tên khóa có "mbps". Mặc định 20.
-nas_read_limit_mbps = 20
 
 # Trọng số chọn clip (tất cả đều tùy chọn).
 [weights]

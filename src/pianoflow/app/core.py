@@ -1,6 +1,6 @@
-"""Shared plumbing of the two desktop apps.
+"""Plumbing of the desktop app.
 
-Each app is a tiny web server bound to 127.0.0.1 plus a page shown in an app-style browser
+The app is a tiny web server bound to 127.0.0.1 plus a page shown in an app-style browser
 window. Long work is done by running the normal ``pianoflow`` command line as a child process
 and reading its (Vietnamese) output, so the apps never duplicate engine logic.
 """
@@ -67,7 +67,7 @@ def _toml_str(value: str) -> str:
     return '"' + str(value).replace("\\", "/").replace('"', "") + '"'
 
 
-def write_config(path: Path, paths: dict[str, str], *, nas_read_limit: float | None = None,
+def write_config(path: Path, paths: dict[str, str], *,
                  machine_name: str | None = None) -> None:
     """Write config.toml from the app's settings, keeping an existing [weights] block."""
     old = ""
@@ -80,8 +80,6 @@ def write_config(path: Path, paths: dict[str, str], *, nas_read_limit: float | N
     lines += [f"{k} = {_toml_str(v)}" for k, v in paths.items()]
     if machine_name:
         lines.append(f"machine_name = {_toml_str(machine_name)}")
-    if nas_read_limit is not None:
-        lines.append(f"nas_read_limit_mbps = {nas_read_limit:g}")
     text = "\n".join(lines) + "\n"
     if m:
         text += "\n" + m.group(0).rstrip() + "\n"

@@ -163,3 +163,24 @@ def test_scan_keeps_the_catalog_when_a_folder_could_not_be_read(ff, make_clip, t
     (top / "B" / "b.mp4").unlink()
     assert scan_library(ff, top, cat, [].append).removed == 1
     cat.close()
+
+
+def test_topic_stats_counts_known_and_scored(tmp_path):
+    from dataclasses import replace
+
+    from pianoflow.catalog import ClipRecord, TopicStat, topic_stats
+
+    db = tmp_path / "c" / "pf.db"
+    assert topic_stats(db) == []                    # no catalog yet
+    cat = Catalog(db)
+    base = ClipRecord(clip_id="a", rel_path="Alps/a.mov", topic="Alps", size=1, mtime=1.0,
+                      duration=20.0, fps=Fraction(25), width=3840, height=2160, transfer=None,
+                      primaries=None, keywords=[], tech_score=80.0)
+    cat.upsert(base)
+    cat.upsert(replace(base, clip_id="b", rel_path="Alps/b.mov", duration=7.0, tech_score=None))
+    cat.upsert(replace(base, clip_id="c", rel_path="Bali/c.mov", topic="Bali", tech_score=None))
+    # read while the catalog is open for writing (a scan or scoring is running)
+    assert topic_stats(db) == [TopicStat("Alps", 2, 1, 20.0), TopicStat("Bali", 1, 0, 0.0)]
+    cat.close()
+    db.write_bytes(b"not a database")
+    assert topic_stats(db) == []

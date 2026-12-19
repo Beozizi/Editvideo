@@ -339,3 +339,30 @@ def iter_library(root: Path, only: set[str] | None = None,
     for p in entries:
         if _is_clip_file(p):
             yield p, topic
+
+
+@dataclass(frozen=True)
+class TopicStat:
+    topic: str
+    known: int          # clips in the catalog
+    clips: int          # scored clips (usable for a video)
+    seconds: float      # total source duration of the scored clips
+
+
+def topic_stats(db: Path) -> list[TopicStat]:
+    """What the catalog knows per topic; [] when it is missing or cannot be read. Opens the
+    file read-only, so it can run while a scan or scoring writes to it."""
+    if not Path(db).is_file():
+        return []
+    try:
+        con = sqlite3.connect(f"file:{Path(db).as_posix()}?mode=ro", uri=True, timeout=5)
+        try:
+            rows = con.execute(
+                "SELECT topic, COUNT(*), COUNT(tech_score), COALESCE(SUM(CASE WHEN tech_score "
+                "IS NOT NULL THEN duration END), 0) FROM clips GROUP BY topic ORDER BY topic"
+            ).fetchall()
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return []
+    return [TopicStat(t, int(k), int(n), float(s)) for t, k, n, s in rows]

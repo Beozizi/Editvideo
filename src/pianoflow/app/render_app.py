@@ -1,7 +1,7 @@
 """PianoFlow - Dựng video: the app editors use on a render machine.
 
-Fill in one form and press "Lập timeline": the app fetches the clip list from the
-server and lays out clips and music. The editor reviews that timeline (order of the clips,
+Fill in one form and press "Lập timeline": the app scans and scores the chosen footage
+folders (only what is new) and lays out clips and music. The editor reviews that timeline (order of the clips,
 order of the tracks, every join between two tracks), then presses "Dựng video" to render
 and check it. Start with ``python -m pianoflow.app.render_app``.
 """
@@ -13,8 +13,7 @@ import threading
 import time
 from pathlib import Path
 
-from .. import sources
-from ..catalogsync import CatalogSyncError, source_root, sync_catalog, topic_stats
+from ..catalog import list_folders, loose_topic, topic_stats
 from ..cli import parse_duration
 from ..config import load_settings
 from ..names import validate_video_name
@@ -26,7 +25,8 @@ from .review_api import ReviewMixin, plan_file
 PORT = 47821
 IDLE_EXIT_S = 120.0          # no page open and nothing running -> the app closes itself
 VIDEO_LIST_MAX = 50
-_REQUIRED = ("clone_root", "shared_dir", "output_root")
+FOLDERS_TTL_S = 60.0         # the folders of the footage folder are listed again after this
+_REQUIRED = ("library_root", "output_root")
 
 
 def _inside(path: str, other: str, same_only: bool = False) -> bool:
@@ -45,7 +45,14 @@ class RenderApp(ReviewMixin):
         self.last_seen = time.time()
         self.quit = False
         self.last_name = ""
-        self._topics: tuple[float, list[dict]] = (-1.0, [])
+        # topics = folders of the footage folder; read by a background thread (the NAS can
+        # be slow or gone, and the page asks for the state every second)
+        self._folders_lock = threading.Lock()
+        self._folders: list[str] | None = None    # None: not read yet
+        self._folders_root = ""
+        self._folders_at = 0.0
+        self._folders_ok = True
+        self._listing = False
         self._videos: tuple[float, list[dict]] = (0.0, [])
         self._review_init()
 
@@ -60,36 +67,34 @@ class RenderApp(ReviewMixin):
 
     def _settings_view(self) -> dict:
         raw = self._raw()
-        clone_root = norm_path(raw.get("clone_root", ""))
-        server_dir = clone_root.rsplit("/", 1)[0] if clone_root.endswith("/clones") else clone_root
-        return {"server_dir": server_dir if self.configured() else "",
-                "output_root": norm_path(raw.get("output_root", "")) if self.configured() else "",
-                "library_root": norm_path(raw.get("library_root", "")) or "Y:/4K Piano",
+        ok = self.configured()
+        return {"library_root": norm_path(raw.get("library_root", "")) if ok else "",
+                "output_root": norm_path(raw.get("output_root", "")) if ok else "",
                 "source_cache": norm_path(raw.get("source_cache", ""))}
 
     def _save_settings(self, data: dict) -> dict:
-        server_dir = norm_path(data.get("server_dir", ""))
-        output_root = norm_path(data.get("output_root", ""))
         library_root = norm_path(data.get("library_root", ""))
-        if not library_root:  # blank: the folder the server scanned, as the server sees it
-            library_root = norm_path(str(source_root(Path(server_dir) / "shared", Path("Y:/4K Piano"))))
+        output_root = norm_path(data.get("output_root", ""))
         source_cache = norm_path(data.get("source_cache", ""))
-        if not server_dir:
-            raise UserError("Chưa nhập thư mục dữ liệu của máy chủ.")
+        if not library_root:
+            raise UserError("Chưa chọn thư mục footage trên NAS.")
         if not output_root:
             raise UserError("Chưa chọn thư mục xuất video.")
         if self.job.running:
-            raise UserError("Đang dựng video, chưa đổi cài đặt được. Hãy dừng trước.")
+            raise UserError("Đang có việc chạy, chưa đổi cài đặt được. Hãy dừng trước.")
+        # the footage folder is only read: nothing of this app may be written into it
+        if _inside(output_root, library_root):
+            raise UserError("Thư mục xuất video không được là thư mục footage (hoặc nằm trong "
+                            f"đó): {output_root}. Hãy chọn một thư mục trên máy này.")
         try:
             Path(output_root).mkdir(parents=True, exist_ok=True)
         except OSError as e:
             raise UserError(f"Không tạo được thư mục xuất video {output_root}: {e}") from e
         if source_cache:
             # copies are deleted after a video passed: the folder must be one of its own
-            taken = {"thư mục xuất video": output_root, "thư mục footage": library_root,
-                     "thư mục dữ liệu của máy chủ": server_dir}
+            taken = {"thư mục xuất video": output_root, "thư mục footage": library_root}
             for what, other in taken.items():
-                if other and _inside(source_cache, other, same_only=what == "thư mục xuất video"):
+                if _inside(source_cache, other, same_only=what == "thư mục xuất video"):
                     raise UserError(f"Thư mục chứa nguồn tạm không được là {what} (hoặc nằm "
                                     f"trong đó): {source_cache}. Hãy chọn một thư mục riêng.")
             try:
@@ -100,48 +105,67 @@ class RenderApp(ReviewMixin):
         paths = {
             "ffmpeg_dir": norm_path(raw.get("ffmpeg_dir", "")) or "ffmpeg",
             "library_root": library_root,
-            "clone_root": server_dir + "/clones",
-            "shared_dir": server_dir + "/shared",
             "cache_db": norm_path(raw.get("cache_db", "")) or "cache/pianoflow.db",
             "output_root": output_root,
         }
-        if source_cache:  # empty: the default folder below the output folder
-            paths["source_cache"] = source_cache
-        write_config(config_path(), paths, nas_read_limit=raw.get("nas_read_limit_mbps"),
-                     machine_name=raw.get("machine_name"))
+        for key, value in (("source_cache", source_cache),   # empty: below the output folder
+                           ("history_dir", norm_path(raw.get("history_dir", "")))):
+            if value:
+                paths[key] = value
+        write_config(config_path(), paths, machine_name=raw.get("machine_name"))
         self._videos = (0.0, [])
-        try:
-            self._sync()
-        except UserError as e:
-            return {"warning": str(e)}
-        try:
-            footage = sources.footage_root(load_settings(config_path()))
-            if not footage.is_dir():
-                return {"warning": f"máy này chưa mở được thư mục footage {footage}. Kiểm tra ổ "
-                                   "mạng và ô “Thư mục footage trên NAS”; nếu sai, video sẽ "
-                                   "không tải được nguồn."}
-        except OSError:
-            pass
+        if not self._read_folders(Path(library_root)):
+            return {"warning": f"máy này chưa mở được thư mục footage {library_root}. Kiểm tra ổ "
+                               "mạng và ô “Thư mục footage trên NAS”."}
         return {}
 
-    def _sync(self) -> bool:
-        s = load_settings(config_path())
+    # ---------------------------------------------------------------- footage folders
+
+    def _read_folders(self, root: Path) -> bool:
+        """List the topics of the footage folder now (may take long on a slow NAS)."""
+        with self._folders_lock:
+            self._folders_root, self._listing = str(root), True
         try:
-            return sync_catalog(s.shared_dir, s.cache_db)
-        except CatalogSyncError as e:
-            raise UserError(str(e)) from e
+            dirs, loose = list_folders(root)
+            names = dirs + ([loose_topic(root)] if loose and loose_topic(root) not in dirs else [])
+        except OSError:
+            names = None
+        with self._folders_lock:
+            if self._folders_root == str(root):   # the setting did not change meanwhile
+                if names is not None:
+                    self._folders = names
+                self._folders_ok, self._folders_at, self._listing = (
+                    names is not None, time.time(), False)
+        return names is not None
+
+    def _folder_names(self, root: Path) -> list[str] | None:
+        """The topics as last read; a background thread reads them again when they are old.
+        None: not read yet (or never readable)."""
+        with self._folders_lock:
+            if self._folders_root != str(root):
+                self._folders, self._folders_root, self._folders_at = None, str(root), 0.0
+                self._listing = False
+            start = not self._listing and time.time() - self._folders_at > FOLDERS_TTL_S
+            if start:
+                self._listing = True
+            names = self._folders
+        if start:
+            threading.Thread(target=self._read_folders, args=(root,), daemon=True).start()
+        return names
 
     # ---------------------------------------------------------------- state
 
-    def _topic_list(self, cache_db: Path) -> list[dict]:
-        try:
-            stamp = cache_db.stat().st_mtime
-        except OSError:
-            return []
-        if stamp != self._topics[0]:
-            self._topics = (stamp, [{"topic": t.topic, "clips": t.clips, "seconds": t.seconds}
-                                    for t in topic_stats(cache_db)])
-        return self._topics[1]
+    def _topic_list(self, settings) -> list[dict]:
+        """Every folder of the footage folder with what this machine knows about it. While
+        the folders are not readable: the topics of the catalog."""
+        stats = {t.topic: t for t in topic_stats(Path(settings.cache_db))}
+        names = self._folder_names(Path(settings.library_root))
+        if names is None:
+            names = sorted(stats, key=str.lower)
+        return [{"topic": n, "scanned": n in stats,
+                 "known": stats[n].known if n in stats else 0,
+                 "clips": stats[n].clips if n in stats else 0,
+                 "seconds": stats[n].seconds if n in stats else 0.0} for n in names]
 
     def _video_list(self, output_root: Path) -> list[dict]:
         if time.time() - self._videos[0] < 5.0:
@@ -196,14 +220,14 @@ class RenderApp(ReviewMixin):
         out = {"app": "render", "machine": socket.gethostname(), "configured": self.configured(),
                "settings": self._settings_view(), "form": self.memory.get("form", {}),
                "job": self.job.snapshot(), "last_name": self.last_name,
-               "topics": [], "catalog_time": "", "videos": []}
+               "topics": [], "library_ok": True, "videos": []}
         if out["configured"]:
             try:
                 s = load_settings(config_path())
             except (OSError, ValueError, KeyError):
                 return out
-            out["topics"] = self._topic_list(Path(s.cache_db))
-            out["catalog_time"] = fmt_time(self._topics[0]) if self._topics[0] > 0 else ""
+            out["topics"] = self._topic_list(s)
+            out["library_ok"] = self._folders_ok
             out["videos"] = self._video_list(Path(s.output_root))
         return out
 
@@ -224,7 +248,11 @@ class RenderApp(ReviewMixin):
         if not self.configured():
             raise UserError("Chưa cài đặt. Hãy mở phần Cài đặt trước.")
         if action == "refresh":
-            return {"changed": self._sync()}
+            root = Path(load_settings(config_path()).library_root)
+            if not self._read_folders(root):
+                raise UserError(f"Không mở được thư mục footage {root}. Kiểm tra ổ mạng và ô "
+                                "“Thư mục footage trên NAS” trong phần Cài đặt.")
+            return {"folders": len(self._folders or [])}
         if action == "start":
             return self._start(data)
         handled = self.review_post(action, data)
@@ -283,18 +311,24 @@ class RenderApp(ReviewMixin):
         return {}
 
     def _run(self, form: dict) -> None:
-        """Fetch the clip list and lay out the timeline; the editor then reviews it."""
+        """Scan and score the chosen folders (only what is new), then lay out the timeline;
+        the editor then reviews it."""
         job, cfg = self.job, config_path()
         try:
             settings = load_settings(cfg)
-            job.set_stage("Đang lấy danh sách clip từ máy chủ ...")
-            try:
-                sync_catalog(settings.shared_dir, settings.cache_db)
-            except CatalogSyncError as e:
-                if not Path(settings.cache_db).is_file():
-                    job.finish("fail", str(e))
+            only = [a for t in form["topics"] for a in ("--only", t)]
+            for stage, cmd, failed in (
+                    ("Đang quét thư mục footage ...", "scan", "Không quét được thư mục footage."),
+                    ("Đang chấm điểm clip mới ...", "score", "Không chấm điểm được clip.")):
+                job.set_stage(stage)
+                rc, lines = run_cli(job, [cmd, *only], cfg)
+                if rc == -1:
+                    job.finish("cancelled", "Đã dừng. Các clip đã chấm điểm được giữ lại; bấm "
+                                            "“Lập timeline” để làm tiếp.")
                     return
-                job.log(f"Cảnh báo: {e} Tạm dùng danh sách clip đã lưu trên máy này.")
+                if rc != 0:
+                    job.finish("fail", error_text(lines, failed))
+                    return
             plan_path = plan_file(settings, form["name"])
             args = ["plan", "--name", form["name"], "--topics", ",".join(form["topics"]),
                     "--theme", form["theme"], "--duration", form["duration"],

@@ -11,9 +11,7 @@ from pianoflow.app import APP_VERSION, core
 from pianoflow.app.core import (AppServer, Job, UserError, error_text, norm_path,
                                 parse_progress, read_raw_config, write_config)
 from pianoflow.app.render_app import RenderApp
-from pianoflow.app.server_app import ServerApp, night_key
 from pianoflow.catalog import Catalog, ClipRecord
-from pianoflow.catalogsync import publish_catalog
 from pianoflow.config import load_settings
 
 
@@ -54,15 +52,13 @@ def test_norm_path():
 def test_write_config_roundtrip_keeps_weights_and_unc(tmp_path):
     cfg = tmp_path / "config.toml"
     cfg.write_text('ffmpeg_dir = "old"\n\n[weights]\nmin_tech_score = 12.5\n', encoding="utf-8")
-    write_config(cfg, {"ffmpeg_dir": "ffmpeg", "library_root": "Y:/4K Piano",
-                       "clone_root": "//MAY-CHU/PianoFlow/clones",
-                       "shared_dir": "//MAY-CHU/PianoFlow/shared",
+    write_config(cfg, {"ffmpeg_dir": "ffmpeg", "library_root": "//NAS/Team/4K Piano",
                        "cache_db": "cache/pianoflow.db", "output_root": "D:/Video"},
-                 nas_read_limit=35, machine_name="RENDER-01")
+                 machine_name="RENDER-01")
     s = load_settings(cfg)
-    assert str(s.clone_root).replace("\\", "/") == "//MAY-CHU/PianoFlow/clones"
+    assert str(s.library_root).replace("\\", "/") == "//NAS/Team/4K Piano"
     assert s.ffmpeg_dir == tmp_path / "ffmpeg" and s.cache_db == tmp_path / "cache" / "pianoflow.db"
-    assert s.nas_read_limit_mbps == 35 and s.machine_name == "RENDER-01"
+    assert s.history_dir == tmp_path / "cache" / "lich-su" and s.machine_name == "RENDER-01"
     assert s.weights.min_tech_score == 12.5
     assert read_raw_config(tmp_path / "missing.toml") == {}
 
@@ -147,18 +143,25 @@ def test_http_post_needs_the_app_header_and_local_host(served):
 
 # ------------------------------------------------------------------ render app
 
-def _published_catalog(tmp_path):
-    server = tmp_path / "server"
-    cat = Catalog(server / "cache" / "pianoflow.db")
+def _db(tmp_path):
+    """The catalog of the render app under test (its home is tmp_path / "home")."""
+    return tmp_path / "home" / "cache" / "pianoflow.db"
+
+
+def _local_catalog(tmp_path):
+    """A footage folder with the folders Alps, Bali and Canada; Alps and Bali are scanned
+    and scored in the app's catalog. Returns the footage folder."""
+    lib = tmp_path / "lib"
+    for name in ("Alps", "Bali", "Canada"):
+        (lib / name).mkdir(parents=True, exist_ok=True)
+    cat = Catalog(_db(tmp_path))
     for i, topic in enumerate(["Alps", "Alps", "Bali"]):
         rel = f"{topic}/c{i}.mov"
         cat.upsert(ClipRecord(clip_id=f"id{i}", rel_path=rel, topic=topic, size=1, mtime=1.0,
                               duration=20.0, fps=Fraction(30000, 1001), width=3840, height=2160,
-                              transfer=None, primaries=None, keywords=[], tech_score=80.0,
-                              clone_rel=rel + ".mp4"))
-    publish_catalog(server / "cache" / "pianoflow.db", server / "shared")
+                              transfer=None, primaries=None, keywords=[], tech_score=80.0))
     cat.close()
-    return server
+    return lib
 
 
 @pytest.fixture
@@ -174,34 +177,133 @@ def test_render_app_first_run_then_settings_gives_topics(render_app, tmp_path):
     assert app.state()["configured"] is False
     with pytest.raises(UserError, match="Chưa cài đặt"):
         app.post("start", {})
-    server = _published_catalog(tmp_path)
-    out = app.post("settings", {"server_dir": str(server), "output_root": str(tmp_path / "out"),
-                                "library_root": ""})
-    # nothing is refused, but the footage folder of this machine is not there: told at once
-    assert list(out) == ["warning"] and "chưa mở được thư mục footage" in out["warning"]
+    lib = _local_catalog(tmp_path)
+    assert app.post("settings", {"library_root": str(lib), "output_root": str(tmp_path / "out")}) == {}
     s = load_settings(home / "config.toml")
-    assert s.clone_root == server / "clones" and s.shared_dir == server / "shared"
-    assert s.cache_db == home / "cache" / "pianoflow.db" and s.library_root.name == "4K Piano"
+    assert s.library_root == lib and s.cache_db == home / "cache" / "pianoflow.db"
+    assert s.history_dir == home / "cache" / "lich-su"
+    raw = (home / "config.toml").read_text(encoding="utf-8")
+    assert "clone_root" not in raw and "shared_dir" not in raw
     state = app.state()
-    assert state["configured"] is True
-    assert state["topics"] == [{"topic": "Alps", "clips": 2, "seconds": 40.0},
-                               {"topic": "Bali", "clips": 1, "seconds": 20.0}]
-    assert state["settings"]["server_dir"] == norm_path(str(server))
+    assert state["configured"] is True and state["library_ok"] is True
+    # every folder of the footage folder, with what this machine already knows
+    assert state["topics"] == [
+        {"topic": "Alps", "scanned": True, "known": 2, "clips": 2, "seconds": 40.0},
+        {"topic": "Bali", "scanned": True, "known": 1, "clips": 1, "seconds": 20.0},
+        {"topic": "Canada", "scanned": False, "known": 0, "clips": 0, "seconds": 0.0}]
+    assert state["settings"] == {"library_root": norm_path(str(lib)),
+                                 "output_root": norm_path(str(tmp_path / "out")),
+                                 "source_cache": ""}
 
 
-def test_render_app_settings_warns_when_server_unreachable(render_app, tmp_path):
-    app, _home = render_app
-    out = app.post("settings", {"server_dir": str(tmp_path / "no-server"),
+def test_settings_need_only_footage_and_output(render_app, tmp_path):
+    app, home = render_app
+    with pytest.raises(UserError, match="Chưa chọn thư mục footage"):
+        app.post("settings", {"library_root": "", "output_root": str(tmp_path / "out")})
+    with pytest.raises(UserError, match="Chưa chọn thư mục xuất video"):
+        app.post("settings", {"library_root": str(tmp_path / "lib"), "output_root": ""})
+    lib = _local_catalog(tmp_path)
+    # nothing of the app may land in the footage folder (the NAS is only read)
+    with pytest.raises(UserError, match="Thư mục xuất video không được"):
+        app.post("settings", {"library_root": str(lib), "output_root": str(lib / "out")})
+    assert not (lib / "out").exists()
+    # an unreachable footage folder is saved, with a warning; the catalog's topics show
+    out = app.post("settings", {"library_root": str(tmp_path / "gone"),
                                 "output_root": str(tmp_path / "out")})
-    assert "Không lấy được danh mục" in out["warning"]
-    assert app.state()["configured"] is True and app.state()["topics"] == []
-    with pytest.raises(UserError, match="Chưa nhập thư mục dữ liệu"):
-        app.post("settings", {"server_dir": "", "output_root": "x"})
+    assert "chưa mở được thư mục footage" in out["warning"]
+    state = app.state()
+    assert state["configured"] is True and state["library_ok"] is False
+    assert [t["topic"] for t in state["topics"]] == ["Alps", "Bali"]
+    with pytest.raises(UserError, match="Không mở được thư mục footage"):
+        app.post("refresh", {})
+
+
+def test_a_config_of_the_server_days_still_works(render_app, tmp_path):
+    app, home = render_app
+    lib = _local_catalog(tmp_path)
+    (home / "config.toml").write_text(
+        f'ffmpeg_dir = "ffmpeg"\nlibrary_root = "{lib.as_posix()}"\n'
+        'clone_root = "//MAY-CHU/PianoFlow/clones"\nshared_dir = "//MAY-CHU/PianoFlow/shared"\n'
+        f'cache_db = "cache/pianoflow.db"\noutput_root = "{(tmp_path / "out").as_posix()}"\n'
+        'nas_read_limit_mbps = 20\n', encoding="utf-8")
+    assert app.state()["configured"] is True
+    s = load_settings(home / "config.toml")
+    assert s.history_dir == home / "cache" / "lich-su"      # nothing points at a server
+    assert app.post("refresh", {}) == {"folders": 3}
+    assert [t["topic"] for t in app.state()["topics"]] == ["Alps", "Bali", "Canada"]
+
+
+def test_topics_include_clips_lying_directly_in_the_footage_folder(render_app, tmp_path):
+    app, _home = render_app
+    lib = _local_catalog(tmp_path)
+    (lib / "loose.mp4").write_bytes(b"x")
+    (lib / "notes.txt").write_text("x", encoding="utf-8")
+    app.post("settings", {"library_root": str(lib), "output_root": str(tmp_path / "out")})
+    assert [t["topic"] for t in app.state()["topics"]] == ["Alps", "Bali", "Canada", "lib"]
+
+
+def test_state_answers_while_the_footage_folder_hangs(render_app, tmp_path, monkeypatch):
+    import time as _time
+
+    from pianoflow.app import render_app as mod
+    app, _home = render_app
+    lib = _local_catalog(tmp_path)
+    app.post("settings", {"library_root": str(lib), "output_root": str(tmp_path / "out")})
+    gate = threading.Event()
+    calls = []
+
+    def slow(root):
+        calls.append(root)
+        gate.wait(10)
+        return ["Alps", "Zulu"], False
+
+    monkeypatch.setattr(mod, "list_folders", slow)
+    monkeypatch.setattr(mod, "FOLDERS_TTL_S", 0.0)     # the list is stale at once
+    t0 = _time.time()
+    names = [t["topic"] for t in app.state()["topics"]]
+    app.state()
+    assert _time.time() - t0 < 2.0                     # did not wait for the NAS
+    assert names == ["Alps", "Bali", "Canada"]         # the last known list meanwhile
+    gate.set()
+    for _ in range(100):
+        if len(calls) >= 1 and not app._listing:
+            break
+        _time.sleep(0.05)
+    monkeypatch.setattr(mod, "FOLDERS_TTL_S", 3600.0)
+    assert [t["topic"] for t in app.state()["topics"]] == ["Alps", "Zulu"]
+
+
+def test_run_scans_scores_then_plans_the_chosen_folders(render_app, tmp_path, monkeypatch):
+    from pianoflow.app import render_app as mod
+    app, _home = render_app
+    lib = _local_catalog(tmp_path)
+    app.post("settings", {"library_root": str(lib), "output_root": str(tmp_path / "out")})
+    runs = []
+    monkeypatch.setattr(mod, "run_cli", lambda job, args, cfg: (runs.append(args) or (0, [])))
+    form = {"name": "V9", "theme": "", "duration": "0:10:00", "music": "m", "lut": "",
+            "topics": ["Alps", "Canada"]}
+    app.job.begin("x")
+    app._run(form)
+    assert [r[0] for r in runs] == ["scan", "score", "plan"]
+    assert runs[0] == ["scan", "--only", "Alps", "--only", "Canada"]
+    assert runs[1] == ["score", "--only", "Alps", "--only", "Canada"]
+    assert app.job.snapshot()["result"] == "review"
+
+    # a failed scan stops before anything else; a stop keeps what was scored
+    for rc, result, text in ((1, "fail", "Lỗi: Không truy cập được"), (-1, "cancelled", "Đã dừng")):
+        runs.clear()
+        monkeypatch.setattr(mod, "run_cli", lambda job, args, cfg, rc=rc: (
+            runs.append(args) or (rc, ["Lỗi: Không truy cập được thư viện footage: X"])))
+        app.job.begin("x")
+        app._run(form)
+        snap = app.job.snapshot()
+        assert [r[0] for r in runs] == ["scan"] and snap["result"] == result
+        assert text in snap["message"]
 
 
 def test_render_app_start_validates_the_form(render_app, tmp_path):
     app, _home = render_app
-    app.post("settings", {"server_dir": str(_published_catalog(tmp_path)),
+    app.post("settings", {"library_root": str(_local_catalog(tmp_path)),
                           "output_root": str(tmp_path / "out")})
     music = tmp_path / "music"
     music.mkdir()
@@ -219,7 +321,7 @@ def test_render_app_start_validates_the_form(render_app, tmp_path):
 def test_render_app_lists_finished_videos(render_app, tmp_path):
     app, _home = render_app
     out = tmp_path / "out"
-    app.post("settings", {"server_dir": str(_published_catalog(tmp_path)), "output_root": str(out)})
+    app.post("settings", {"library_root": str(_local_catalog(tmp_path)), "output_root": str(out)})
     for name, first in [("Đạt rồi", "KẾT QUẢ: ĐẠT"), ("Hỏng", "KẾT QUẢ: KHÔNG ĐẠT")]:
         (out / name).mkdir(parents=True)
         (out / name / f"{name}.mp4").write_bytes(b"x")
@@ -232,62 +334,6 @@ def test_render_app_lists_finished_videos(render_app, tmp_path):
     assert got == {"Đạt rồi": "ok", "Hỏng": "fail", "Dở": "partial"}
     with pytest.raises(UserError):
         app.post("open", {"what": "video", "name": "../x"})
-
-
-# ------------------------------------------------------------------ server app
-
-@pytest.fixture
-def server_app(tmp_path, monkeypatch):
-    home = tmp_path / "home"
-    home.mkdir()
-    monkeypatch.setenv("PIANOFLOW_HOME", str(home))
-    return ServerApp(), home
-
-
-def test_night_key_groups_one_night():
-    assert night_key(datetime(2026, 12, 6, 22, 30)) == "2026-12-06"
-    assert night_key(datetime(2026, 12, 7, 3, 0)) == "2026-12-06"
-    assert night_key(datetime(2026, 12, 7, 23, 0)) == "2026-12-07"
-
-
-def test_server_app_settings_and_stats(server_app, tmp_path):
-    app, home = server_app
-    assert app.state()["configured"] is False
-    lib, data = tmp_path / "lib", tmp_path / "data"
-    lib.mkdir()
-    assert app.post("settings", {"library_root": str(lib), "data_dir": str(data),
-                                 "nas_limit": "35"}) == {}
-    s = load_settings(home / "config.toml")
-    assert s.clone_root == data / "clones" and s.cache_db == data / "cache" / "pianoflow.db"
-    assert s.nas_read_limit_mbps == 35 and (data / "shared").is_dir()
-    state = app.state()
-    assert state["configured"] is True and state["stats"] is None and state["free_gb"] > 0
-    warn = app.post("settings", {"library_root": str(tmp_path / "gone"), "data_dir": str(data)})
-    assert "chưa mở được thư mục footage" in warn["warning"]
-    for bad in ({"library_root": "", "data_dir": "x"}, {"library_root": "x", "data_dir": ""},
-                {"library_root": "x", "data_dir": "y", "nas_limit": "nhanh"},
-                {"library_root": "x", "data_dir": "y", "nas_limit": "0"}):
-        with pytest.raises(UserError):
-            app.post("settings", bad)
-
-
-def test_server_app_nightly_tick_runs_once_per_night(server_app, tmp_path, monkeypatch):
-    app, _home = server_app
-    lib = tmp_path / "lib"
-    lib.mkdir()
-    app.post("settings", {"library_root": str(lib), "data_dir": str(tmp_path / "data")})
-    started = []
-    monkeypatch.setattr(app, "start", lambda **kw: started.append(kw))
-    night, day = datetime(2026, 12, 6, 23, 0), datetime(2026, 12, 6, 15, 0)
-    assert app.tick(night) is False                      # switch is off
-    app.post("auto", {"enabled": True})
-    assert app.tick(night) is False and started == []    # no folder ticked: nothing to do
-    app.post("folders", {"names": ["Alps"]})
-    assert app.tick(day) is False                        # outside the night window
-    assert app.tick(night) is True and started == [{"night_only": True}]
-    assert app.tick(datetime(2026, 12, 7, 2, 0)) is False    # same night: no second run
-    assert app.tick(datetime(2026, 12, 7, 22, 5)) is True    # next night
-    assert len(started) == 2
 
 
 def test_already_running_is_false_for_a_free_port():
@@ -319,20 +365,20 @@ def _review_setup(app, tmp_path, n=8):
     from pianoflow.config import Weights
     from pianoflow.planner import PlanRequest, build_plan
 
-    server = tmp_path / "server"
-    cat = Catalog(server / "cache" / "pianoflow.db")
+    lib = tmp_path / "lib"
+    (lib / "Alps").mkdir(parents=True, exist_ok=True)
+    cat = Catalog(_db(tmp_path))
     recs = []
     for i in range(n):
         rel = f"Alps/c{i}.mov"
         recs.append(ClipRecord(clip_id=f"id{i}", rel_path=rel, topic="Alps", size=1, mtime=1.0,
                                duration=20.0, fps=Fraction(25), width=3840, height=2160,
                                transfer=None, primaries=None, keywords=[f"k{i}"],
-                               tech_score=90.0 - i, clone_rel=rel + ".mp4"))
+                               tech_score=90.0 - i))
         cat.upsert(recs[-1])
-    publish_catalog(server / "cache" / "pianoflow.db", server / "shared")
     cat.close()
     out = tmp_path / "out"
-    app.post("settings", {"server_dir": str(server), "output_root": str(out)})
+    app.post("settings", {"library_root": str(lib), "output_root": str(out)})
     req = PlanRequest(name="V1", topics=["Alps"], theme_text="", duration_s=90.0)
     plan = build_plan(req, recs[:6], {}, {}, Weights(),
                       datetime(2026, 12, 6, tzinfo=timezone.utc))
@@ -395,8 +441,8 @@ def test_review_marks_history_and_lists_drafts(render_app, tmp_path):
     app, _home = render_app
     out, plan = _review_setup(app, tmp_path)
     ids = [it.clip_id for it in plan.items]
-    SharedStore(tmp_path / "server" / "shared", "may-khac").add_usage("Video cũ", ids[:2] + ["zz"])
-    SharedStore(tmp_path / "server" / "shared", "may-khac").add_usage("V1", ids)  # itself: ignored
+    SharedStore(tmp_path / "home" / "cache" / "lich-su", "may-khac").add_usage("Video cũ", ids[:2] + ["zz"])
+    SharedStore(tmp_path / "home" / "cache" / "lich-su", "may-khac").add_usage("V1", ids)  # itself: ignored
     view = app.post("plan_view", {"name": "V1"})["view"]
     assert view["repeats"] == 1 and view["items"][0]["repeat"] == "Video cũ"
     assert view["items"][1]["used"] == ["Video cũ"] and view["items"][2]["used"] == []
@@ -432,15 +478,14 @@ def test_render_settings_keep_the_source_folder_and_the_local_footage_folder(ren
     from pathlib import Path
 
     app, home = render_app
-    server = _published_catalog(tmp_path)
-    base = {"server_dir": str(server), "output_root": str(tmp_path / "out"),
-            "library_root": "W:/4K Piano"}
+    lib = _local_catalog(tmp_path)
+    base = {"output_root": str(tmp_path / "out"), "library_root": str(lib)}
     app.post("settings", {**base, "source_cache": str(tmp_path / "ssd")})
     s = load_settings(home / "config.toml")
-    assert s.source_cache == tmp_path / "ssd" and s.library_root == Path("W:/4K Piano")
+    assert s.source_cache == tmp_path / "ssd" and s.library_root == Path(lib)
     view = app.state()["settings"]
     assert view["source_cache"] == norm_path(str(tmp_path / "ssd"))
-    assert view["library_root"] == "W:/4K Piano"
+    assert view["library_root"] == norm_path(str(lib))
     app.post("settings", {**base, "source_cache": ""})
     assert load_settings(home / "config.toml").source_cache is None
     assert app.state()["settings"]["source_cache"] == ""
@@ -546,32 +591,6 @@ def test_review_export_xml_then_import_from_premiere(render_app, tmp_path, monke
         app.post("plan_import", {"name": "V1", "path": str(tmp_path / "nope.xml")})
 
 
-def test_server_app_lists_folders_and_runs_only_the_ticked_ones(server_app, tmp_path, monkeypatch):
-    from pianoflow.app import server_app as mod
-    app, _home = server_app
-    lib = tmp_path / "Iceland"
-    for rel in ("Hallgrimskirkja/a.mp4", "Waterfalls/b.mov", "loose.mp4"):
-        (lib / rel).parent.mkdir(parents=True, exist_ok=True)
-        (lib / rel).write_bytes(b"x")
-    app.post("settings", {"library_root": str(lib), "data_dir": str(tmp_path / "data")})
-    rows = app.state()["folders"]
-    assert [(r["name"], r["loose"], r["selected"]) for r in rows] == [
-        ("Iceland", True, False), ("Hallgrimskirkja", False, False), ("Waterfalls", False, False)]
-    with pytest.raises(UserError, match="Chưa chọn thư mục nào"):
-        app.post("start", {})
-    app.post("folders", {"names": ["Iceland", "Waterfalls"]})
-    assert [r["selected"] for r in app.state()["folders"]] == [True, False, True]
-    calls = []
-    monkeypatch.setattr(mod, "run_cli", lambda job, args, cfg: (calls.append(args), (0, []))[1])
-    app.post("start", {})
-    for _ in range(100):
-        if not app.job.snapshot()["running"]:
-            break
-        threading.Event().wait(0.05)
-    assert calls[0] == ["scan", "--only", "Iceland", "--only", "Waterfalls"]
-    assert [c[0] for c in calls[1:]] == ["score", "publish"]
-
-
 def _looped_setup(app, tmp_path, duration=600.0):
     """Like _review_setup, but 'V1' is longer than its footage: beauty part + rounds."""
     from datetime import timezone
@@ -582,7 +601,7 @@ def _looped_setup(app, tmp_path, duration=600.0):
     from pianoflow.planner import PlanRequest, build_plan
 
     out, _ = _review_setup(app, tmp_path)
-    cat = Catalog(tmp_path / "server" / "cache" / "pianoflow.db")
+    cat = Catalog(_db(tmp_path))
     recs = cat.all()
     cat.close()
     req = PlanRequest(name="V1", topics=["Alps"], theme_text="", duration_s=duration)
@@ -699,7 +718,7 @@ def test_pages_only_use_elements_that_exist():
     from pathlib import Path
 
     static = Path(__file__).resolve().parents[1] / "src" / "pianoflow" / "app" / "static"
-    for page in ("server.html", "render.html"):
+    for page in ("render.html",):
         text = (static / page).read_text(encoding="utf-8")
         ids = set(re.findall(r'id="([^"]+)"', text))
         used = set(re.findall(r'[$][(]"#([A-Za-z0-9_-]+)"[)]', text))
@@ -709,21 +728,26 @@ def test_pages_only_use_elements_that_exist():
 def test_render_settings_refuse_a_source_folder_that_holds_other_things(render_app, tmp_path):
     # review C2
     app, home = render_app
-    server = _published_catalog(tmp_path)
-    lib = tmp_path / "nas" / "4K Piano"
-    lib.mkdir(parents=True)
-    base = {"server_dir": str(server), "output_root": str(tmp_path / "out"), "library_root": str(lib)}
-    for bad in (tmp_path / "out", lib, lib / "Alps", server):
+    lib = _local_catalog(tmp_path)
+    base = {"output_root": str(tmp_path / "out"), "library_root": str(lib)}
+    for bad in (tmp_path / "out", lib, lib / "Alps"):
         with pytest.raises(UserError, match="Thư mục chứa nguồn tạm"):
             app.post("settings", {**base, "source_cache": str(bad)})
     assert app.post("settings", {**base, "source_cache": str(tmp_path / "out" / "nguon")}) == {}
 
 
-def test_render_settings_blank_footage_folder_means_the_servers_folder(render_app, tmp_path):
-    # review I2
-    app, home = render_app
-    server = _published_catalog(tmp_path)
-    (server / "shared" / "danh-muc" / "thu-vien.txt").write_text("Z:/Kho footage", encoding="utf-8")
-    app.post("settings", {"server_dir": str(server), "output_root": str(tmp_path / "out"),
-                          "library_root": ""})
-    assert load_settings(home / "config.toml").library_root.as_posix() == "Z:/Kho footage"
+def test_no_user_text_mentions_a_server():
+    from pathlib import Path
+
+    root = Path(__file__).resolve().parents[1]
+    files = [*(root / "src" / "pianoflow" / "app" / "static").glob("*.html"),
+             *(root / "tools" / "portable").rglob("*.txt"),
+             *(root / "tools" / "portable").rglob("*.bat"),
+             root / "config.example.toml"]
+    assert len(files) > 4 and not (root / "tools" / "portable" / "server").exists()
+    hits = [f.name for f in files
+            if "máy chủ" in f.read_text(encoding="utf-8", errors="replace").lower()]
+    assert hits == []
+    src = root / "src" / "pianoflow"
+    code = [f.name for f in src.rglob("*.py") if "máy chủ" in f.read_text(encoding="utf-8").lower()]
+    assert code == []

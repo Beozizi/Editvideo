@@ -12,19 +12,24 @@ driver mới, và trình duyệt Edge hoặc Chrome (Windows có sẵn Edge).
 3. Bấm đúp  "PianoFlow Dung video.bat"  để mở ứng dụng.
 
 4. Lần đầu, ứng dụng mở phần Cài đặt. Khai các ô sau rồi bấm Lưu:
-     - Thư mục dữ liệu của máy chủ: thư mục mà máy chủ chia sẻ qua mạng,
-       ví dụ  \\MAY-CHU\PianoFlow
+     - Thư mục footage trên NAS: thư mục chứa các thư mục footage, ví dụ  W:\4K Piano
+       Mỗi thư mục con trong đó (Alps, Canada, ...) là một chủ đề để chọn khi dựng.
+       App chỉ đọc thư mục này, không bao giờ ghi hay xóa gì trong đó.
      - Thư mục xuất video: nên nằm trên ổ SSD, còn trống ít nhất 130 GB cho video 3 giờ.
-     - Thư mục footage trên NAS (theo máy này): thư mục footage như MÁY NÀY nhìn thấy.
-       Ổ mạng có thể khác chữ cái với máy chủ (máy chủ là Y:, máy này là W: chẳng hạn).
-       Video được dựng từ file gốc trong thư mục này, nên ô này phải đúng.
      - Thư mục chứa nguồn tạm: nơi app chép file gốc về trước khi dựng. Để trống thì
        app dùng thư mục _nguon-tam trong thư mục xuất video. Cần ổ nhanh, còn trống
        khoảng 60-140 GB cho mỗi giờ footage (footage ProRes nặng nhất).
 
 5. Ở màn hình "Dựng video": đặt tên, chọn thời lượng, chọn thư mục nhạc trên máy mình,
-   chọn LUT nếu cần, tích các chủ đề, rồi bấm "Lập timeline".
+   chọn LUT nếu cần, tích các thư mục footage, rồi bấm "Lập timeline".
    Lần đầu nên thử 20 phút.
+
+   QUÉT VÀ CHẤM ĐIỂM (tự chạy khi bấm "Lập timeline"):
+   App đọc danh sách file của các thư mục đã tích, rồi chấm điểm chất lượng những clip
+   nó chưa biết. Chấm điểm mất khoảng 13 giây mỗi clip (thư mục 300 clip: khoảng 1 giờ),
+   nhưng chỉ phải làm MỘT LẦN cho mỗi clip trên mỗi máy; các lần sau chỉ chấm file mới.
+   Trong bảng thư mục, "chưa quét" nghĩa là máy này chưa chấm thư mục đó lần nào.
+   Bấm Dừng giữa chừng không mất phần đã chấm.
 
 6. Ứng dụng mở màn hình "Duyệt timeline". Ở đây bạn sửa trước khi dựng:
      - Thứ tự hình: bấm để chọn clip (giữ Ctrl để chọn thêm, Shift để chọn cả dãy), rồi kéo
@@ -82,10 +87,12 @@ driver mới, và trình duyệt Edge hoặc Chrome (Windows có sẵn Edge).
 
 Dừng giữa chừng: bấm Dừng. Vào "Video đã dựng", bấm "Duyệt" ở video đó rồi bấm "Dựng video"
 là làm tiếp từ chỗ đã xong.
-Danh sách chủ đề trống: máy chủ chưa chạy xong lượt nào, hoặc địa chỉ máy chủ sai.
-Báo "Không truy cập được thư mục footage trên NAS": mở lại ổ mạng, hoặc sửa ô "Thư mục
-footage trên NAS" trong Cài đặt cho đúng với máy này.
-Máy chủ và mọi máy render phải dùng cùng một bản PianoFlow (từ bản 0.7.0).
+Danh sách thư mục trống: ô "Thư mục footage trên NAS" trong Cài đặt sai, hoặc ổ mạng chưa
+mở. Sửa xong bấm "Cập nhật danh sách thư mục".
+Báo "Không truy cập được thư mục footage trên NAS": mở lại ổ mạng, hoặc sửa ô đó trong
+Cài đặt.
+Lịch sử dùng clip ("Đã dùng", "Trùng cặp") và điểm của clip được lưu trên chính máy này,
+trong thư mục cache của ứng dụng. Chép cả thư mục ứng dụng sang bản mới để giữ chúng.
 
 Nếu bấm đúp mà không thấy cửa sổ nào hiện ra: xem file  pianoflow_app_loi.log  trong thư mục
 này và gửi cho người hỗ trợ.

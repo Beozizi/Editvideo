@@ -98,13 +98,13 @@ def _source_sizes(job_list: list[FetchJob]) -> list[int]:
     if missing:
         shown = "; ".join(str(p) for p in missing[:_MISSING_SHOWN])
         more = f" (và {len(missing) - _MISSING_SHOWN} file khác)" if len(missing) > _MISSING_SHOWN else ""
-        raise FetchError(f"Không thấy {len(missing)} file gốc trên NAS: {shown}{more}. Hãy quét "
-                         "lại ở máy chủ rồi lập lại timeline.")
+        raise FetchError(f"Không thấy {len(missing)} file gốc trên NAS: {shown}{more}. Hãy lập "
+                         "lại timeline (app sẽ quét lại thư mục đó).")
     changed = [j.src for j, n in zip(job_list, sizes) if j.size is not None and j.size != n]
     if changed:
         shown = "; ".join(str(p) for p in changed[:_MISSING_SHOWN])
         raise FetchError(f"{len(changed)} file gốc trên NAS đã thay đổi so với danh mục: {shown}. "
-                         "Hãy quét lại ở máy chủ rồi lập lại timeline.")
+                         "Hãy lập lại timeline (app sẽ quét lại thư mục đó).")
     return sizes
 
 

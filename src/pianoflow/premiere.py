@@ -287,7 +287,7 @@ def build_plan(tl: Timeline, clips: list[ClipRecord], library_root: Path,
         rec = _find_record(u, library_root, by_rel, by_name)
         if rec is None:
             problems.append(f"{where}: không có trong danh sách clip của tool (file lạ, hoặc "
-                            "máy chủ chưa quét clip này).")
+                            "thư mục của clip này chưa được quét).")
             continue
         body_in = (u.src_in + (u.cut_in - u.start)) / float(fps)
         body_out = (u.src_in + (u.cut_out - u.start)) / float(fps)

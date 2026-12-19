@@ -93,7 +93,7 @@ class ReviewMixin:
         """Finished videos of the team, without this video itself."""
         if time.time() - self._hist[0] > HISTORY_TTL_S:
             try:
-                rows = SharedStore(settings.shared_dir, settings.machine_name).usages()
+                rows = SharedStore(settings.history_dir, settings.machine_name).usages()
             except OSError:
                 rows = []
             self._hist = (time.time(), rows)
@@ -246,7 +246,7 @@ class ReviewMixin:
                 notes.append("Nhạc trong file phần đẹp không được dùng; nhạc của video vẫn xếp "
                              "ở phần Nhạc bên dưới.")
             try:
-                shared = SharedStore(settings.shared_dir, settings.machine_name)
+                shared = SharedStore(settings.history_dir, settings.machine_name)
                 ratings, last_used = shared.ratings(), shared.last_used()
             except OSError:
                 ratings, last_used = {}, {}
@@ -333,7 +333,7 @@ class ReviewMixin:
         finally:
             cat.close()
         try:
-            ratings = SharedStore(settings.shared_dir, settings.machine_name).ratings()
+            ratings = SharedStore(settings.history_dir, settings.machine_name).ratings()
         except OSError:
             ratings = {}
         have = review.section_ids(plan, index)

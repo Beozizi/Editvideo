@@ -1,3 +1,3 @@
-"""Desktop apps (local web UI): one for the server, one for render machines."""
+"""Desktop app (local web UI) for the render machines."""
 
-APP_VERSION = "0.7.0"
+APP_VERSION = "0.8.0"

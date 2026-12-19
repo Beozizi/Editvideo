@@ -80,7 +80,7 @@ def test_unreachable_library_is_named(tmp_path):
 
 
 def test_source_changed_since_the_scan(nas, tmp_path):
-    with pytest.raises(FetchError, match="quét lại ở máy chủ"):
+    with pytest.raises(FetchError, match="Hãy lập lại timeline"):
         fetch.fetch(_jobs(nas, tmp_path / "cache", sizes={"a.mov": 3000, "b.mp4": 4999}))
     assert not (tmp_path / "cache" / "id0.mov").exists()
 

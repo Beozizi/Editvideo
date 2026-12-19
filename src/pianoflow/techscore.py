@@ -131,11 +131,18 @@ def tech_score(m: TechMetrics) -> float:
     return s
 
 
-def score_catalog(ff: FFmpeg, catalog: Catalog, root: Path,
-                  log: Callable[[str], None]) -> int:
-    """Score clips that have no tech score yet, reading a few frames of the original."""
+def score_catalog(ff: FFmpeg, catalog: Catalog, root: Path, log: Callable[[str], None],
+                  topics: set[str] | None = None,
+                  on_progress: Callable[[int, int], None] | None = None) -> int:
+    """Score clips that have no tech score yet, reading a few frames of the original.
+
+    topics: only clips of these topics (None = all). on_progress(i, n) is called before
+    clip i of n is read."""
+    todo = [r for r in catalog.needs_score() if topics is None or r.topic in topics]
     done = 0
-    for rec in catalog.needs_score():
+    for i, rec in enumerate(todo, 1):
+        if on_progress is not None:
+            on_progress(i, len(todo))
         path = Path(root) / rec.rel_path
         try:
             m = measure(sample_frames(ff, path, rec.duration))
