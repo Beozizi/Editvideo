@@ -95,14 +95,16 @@ async function pickInto(input, kind) {
 }
 
 // ---- the job card (progress of the one long task) ----
-let lastLogTotal = -1;
+const lastLogTotals = {};
+// opts.prefix: the ids of the card start with it ("job": laying out; "rj": rendering)
 function renderJob(job, opts = {}) {
-  const card = $("#job-card");
+  const p = opts.prefix || "job";
+  const el = (part) => $(`#${p}-${part}`);
   const has = !!job.title;
-  card.style.display = has ? "" : "none";
+  el("card").style.display = has ? "" : "none";
   if (!has) return;
-  $("#job-title").textContent = job.title;
-  const badge = $("#job-badge");
+  el("title").textContent = job.title;
+  const badge = el("badge");
   const states = {
     run: ["run", "Đang chạy"], ok: ["ok", opts.okLabel || "Hoàn tất"], fail: ["fail", "Có lỗi"],
     cancelled: ["warn", "Đã dừng"], confirm: ["warn", "Cần xác nhận"],
@@ -111,26 +113,36 @@ function renderJob(job, opts = {}) {
   const st = states[job.running ? "run" : job.result] || ["", ""];
   badge.className = "badge " + st[0];
   badge.textContent = st[1];
-  const bar = $("#job-bar");
+  const bar = el("bar");
   bar.classList.toggle("busy", job.running && job.pct === null);
   const finished = !job.running && (job.result === "ok" || job.result === "review");
   bar.classList.toggle("done", finished);
   bar.firstElementChild.style.width = (finished ? 100 : job.pct ?? 0) + "%";
-  $("#job-stage").textContent = job.running ? job.stage : (finished ? "Xong" : "");
-  $("#job-meta").textContent = (job.running && job.pct !== null ? job.pct + "% · " : "") + "đã chạy " + hms(job.elapsed);
-  const msg = $("#job-message");
+  el("stage").textContent = job.running ? job.stage : (finished ? "Xong" : "");
+  el("meta").textContent = (job.running && job.pct !== null ? job.pct + "% · " : "") + "đã chạy " + hms(job.elapsed);
+  const msg = el("message");
   const kind = { ok: "ok", fail: "fail", cancelled: "warn", confirm: "warn", review: "ok" }[job.result] || "";
   msg.style.display = !job.running && job.message ? "" : "none";
   msg.className = "note " + kind;
   msg.textContent = job.message || "";
-  $("#job-stop").style.display = job.running ? "" : "none";
-  if (job.log_total !== lastLogTotal) {
-    lastLogTotal = job.log_total;
-    const log = $("#job-log");
+  el("stop").style.display = job.running ? "" : "none";
+  if (job.log_total !== lastLogTotals[p]) {
+    lastLogTotals[p] = job.log_total;
+    const log = el("log");
     const stick = log.scrollTop + log.clientHeight >= log.scrollHeight - 30;
     log.textContent = job.log.join("\n");
     if (stick) log.scrollTop = log.scrollHeight;
   }
+}
+
+// the Stop button and the log switch of a job card; which: what "stop" stops on the server
+function wireJobCard(prefix, which) {
+  $(`#${prefix}-stop`).onclick = () => act(() => api("stop", { which }));
+  $(`#${prefix}-log-toggle`).onclick = () => {
+    const open = $(`#${prefix}-log`).classList.toggle("open");
+    $(`#${prefix}-log-toggle`).textContent = open ? "Ẩn nhật ký" : "Xem nhật ký";
+    if (open) $(`#${prefix}-log`).scrollTop = $(`#${prefix}-log`).scrollHeight;
+  };
 }
 
 function startPolling(render) {
@@ -153,12 +165,7 @@ function startPolling(render) {
 function wireCommon() {
   fillIcons();
   $$(".nav button[data-view]").forEach((b) => { b.onclick = () => showView(b.dataset.view); });
-  $("#job-stop").onclick = () => act(() => api("stop"));
-  $("#job-log-toggle").onclick = () => {
-    const open = $("#job-log").classList.toggle("open");
-    $("#job-log-toggle").textContent = open ? "Ẩn nhật ký" : "Xem nhật ký";
-    if (open) $("#job-log").scrollTop = $("#job-log").scrollHeight;
-  };
+  wireJobCard("job", "prepare");
   $("#quit").onclick = async () => {
     const text = document.body.dataset.quitText || "Đóng ứng dụng?";
     if (!(await askConfirm("Thoát Render Video HM", text, "Thoát"))) return;

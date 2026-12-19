@@ -91,6 +91,14 @@ driver mới, và trình duyệt Edge hoặc Chrome (Windows có sẵn Edge).
    Trong thư mục đó còn có file báo cáo và file .xml để mở timeline trong Premiere hoặc
    DaVinci Resolve (file .xml đang được hoàn thiện, chưa nên dựa vào).
 
+HÀNG CHỜ DỰNG:
+   Trong lúc một video đang dựng, bạn vẫn điền form, bấm "Lập timeline" và duyệt các video
+   sau. Ở màn hình Duyệt, nút "Dựng video" lúc đó là "Thêm vào hàng chờ". Mục "Hàng chờ dựng"
+   ở màn hình chính cho đổi thứ tự và bỏ video khỏi hàng. Video đang dựng xong thì tool tự
+   dựng video kế tiếp; một video lỗi không chặn các video sau. Bấm "Dừng dựng" thì hàng chờ
+   tạm ngưng, bấm "Tiếp tục hàng chờ" để chạy tiếp. Tắt ứng dụng mở lại hàng chờ vẫn còn.
+   Lập timeline cho thư mục chưa chấm điểm trong lúc đang dựng sẽ làm cả hai chậm hơn.
+
 GHÉP VIDEO (tool riêng, mở bằng  "Ghep Video HM.bat"):
    Nối nhiều video đã dựng xong thành một file, kể cả video dài 1-10 giờ.
      a. Bấm "Thêm video…", chọn các video cần nối. Dùng nút lên/xuống để xếp thứ tự.

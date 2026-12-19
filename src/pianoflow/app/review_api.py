@@ -24,10 +24,11 @@ from ..names import validate_video_name
 from ..planner import (BEAUTY_PREMIERE, Plan, _usable, eligible_clips, pick_beauty,
                        rebuild_rounds)
 from ..shared import SharedStore
-from .core import UserError, config_path, error_text, home, norm_path, run_cli
+from .core import Job, UserError, config_path, error_text, home, norm_path, run_cli
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 UNDO_KEEP = 30
+QUEUE_DONE_KEEP = 20          # finished renders listed under the queue
 CANDIDATES_MAX = 80
 HISTORY_TTL_S = 20.0
 THUMB_WIDTH = 320
@@ -71,6 +72,28 @@ class ReviewMixin:
         self._previews: dict[str, float] = {}
         self._thumb_gate = threading.Semaphore(3)
         self._edit_lock = threading.Lock()
+        # Rendering is a job of its own, so that the next videos can be laid out and
+        # reviewed meanwhile. Videos sent to render while one runs wait in a queue, which
+        # is kept on disk; a queue found at start waits for the editor ("paused").
+        self.render_job = Job()
+        self._rendering = ""                      # the video render_job is (or was) about
+        self._preparing = ""                      # the video self.job is (or was) about
+        self._queue_lock = threading.RLock()
+        self._queue: list[dict] = [q for q in self.memory.get("queue", []) or []
+                                   if isinstance(q, dict) and q.get("name")]
+        self._queue_paused = bool(self._queue)
+        self._queue_done: list[dict] = []
+
+    def is_busy(self) -> bool:
+        return self.job.running or self.render_job.running
+
+    def _busy_with(self, name: str) -> str:
+        """Why the timeline of ``name`` may not be changed right now ('' = it may)."""
+        if self.render_job.running and self._rendering == name:
+            return f"“{name}” đang được dựng"
+        if self.job.running and self._preparing == name:
+            return f"“{name}” đang được lập timeline"
+        return ""
 
     # ---------------------------------------------------------------- plan file
 
@@ -215,8 +238,9 @@ class ReviewMixin:
     def _import_premiere(self, data: dict) -> dict:
         """Replace the timeline by the one the editor exported from Premiere."""
         name = _name(data)
-        if self.job.running:
-            raise UserError("Đang có việc chạy, chưa nhập timeline được. Hãy chờ xong hoặc bấm Dừng.")
+        if self._busy_with(name):
+            raise UserError(f"{self._busy_with(name)}, chưa nhập timeline được. Hãy chờ xong "
+                            "hoặc bấm Dừng.")
         xml = Path(norm_path(data.get("path", "")))
         if not xml.is_file():
             raise UserError("Chưa chọn file XML, hoặc file không còn ở đó.")
@@ -277,8 +301,9 @@ class ReviewMixin:
         """Put the beauty part the editor made in Premiere at the head of the video and lay
         out the rounds after it anew."""
         name = _name(data)
-        if self.job.running:
-            raise UserError("Đang có việc chạy, chưa nhập phần đẹp được. Hãy chờ xong hoặc bấm Dừng.")
+        if self._busy_with(name):
+            raise UserError(f"{self._busy_with(name)}, chưa nhập phần đẹp được. Hãy chờ xong "
+                            "hoặc bấm Dừng.")
         xml = Path(norm_path(data.get("path", "")))
         if not xml.is_file():
             raise UserError("Chưa chọn file XML, hoặc file không còn ở đó.")
@@ -332,8 +357,9 @@ class ReviewMixin:
 
     def _edit(self, data: dict) -> dict:
         name = _name(data)
-        if self.job.running:
-            raise UserError("Đang có việc chạy, chưa sửa timeline được. Hãy chờ xong hoặc bấm Dừng.")
+        if self._busy_with(name):
+            raise UserError(f"{self._busy_with(name)}, chưa sửa timeline được. Hãy chờ xong "
+                            "hoặc bấm Dừng.")
         op = str(data.get("op", ""))
         with self._edit_lock:
             settings, plan, mp, text = self._read_plan(name)
@@ -531,8 +557,8 @@ class ReviewMixin:
         os.startfile(str(src))  # noqa: S606 - a footage file of the library, opened in the player
         return {}
 
-    def _render_start(self, data: dict) -> dict:
-        name = _name(data)
+    def _render_args(self, name: str, data: dict) -> list[str] | dict:
+        """The checks before a render: the command line, or the question the page asks first."""
         settings, plan, mp, _ = self._read_plan(name)
         if not plan.items:
             raise UserError("Timeline không có clip nào.")
@@ -548,19 +574,44 @@ class ReviewMixin:
         done = (folder / f"{name}.mp4").is_file() and _report_passed(folder / f"{name}_baocao.txt")
         if done and not data.get("overwrite"):
             return {"exists": True}
-        if not self.job.begin(f"Dựng video “{name}”"):
-            raise UserError("Đang có một việc chạy. Hãy chờ xong hoặc bấm Dừng.")
-        self.last_name = name
         args = ["render", str(plan_file(settings, name))]
         if plan.shortfall_s > 0:
             args.append("--allow-short")
         if done:
             args.append("--overwrite")
-        threading.Thread(target=self._run_render, args=(args,), daemon=True).start()
+        return args
+
+    def _render_start(self, data: dict) -> dict:
+        """Render now, or (a render is running) wait in the queue."""
+        name = _name(data)
+        with self._queue_lock:
+            if self.render_job.running and self._rendering == name:
+                raise UserError(f"“{name}” đang được dựng.")
+            if any(q["name"] == name for q in self._queue):
+                raise UserError(f"“{name}” đã có trong hàng chờ.")
+            got = self._render_args(name, data)
+            if isinstance(got, dict):
+                return got
+            if self.render_job.running:
+                self._queue.append({"name": name, "overwrite": bool(data.get("overwrite")),
+                                    "uneven_ok": bool(data.get("uneven_ok"))})
+                self._save_queue()
+                return {"queued": True, "position": len(self._queue)}
+            self._begin_render(name, got)
         return {}
 
-    def _run_render(self, args: list[str]) -> None:
-        job = self.job
+    def _save_queue(self) -> None:
+        self.memory.set("queue", [dict(q) for q in self._queue])
+
+    def _begin_render(self, name: str, args: list[str]) -> None:
+        if not self.render_job.begin(f"Dựng video “{name}”"):
+            raise UserError("Đang dựng một video khác.")
+        self._rendering = name
+        self._queue_paused = False
+        threading.Thread(target=self._run_render, args=(name, args), daemon=True).start()
+
+    def _run_render(self, name: str, args: list[str]) -> None:
+        job = self.render_job
         try:
             job.set_stage("Đang chuẩn bị dựng ...")
             rc, lines = run_cli(job, args, config_path())
@@ -574,6 +625,65 @@ class ReviewMixin:
                 job.finish("fail", error_text(lines, "Dựng video không thành công."))
         except Exception as e:  # noqa: BLE001 - the page must always get a result
             job.finish("fail", f"Lỗi không mong muốn: {type(e).__name__}: {e}")
+        snap = job.snapshot()
+        self._note_done(name, snap["result"] or "fail", snap["message"])
+        self._next_in_queue(stopped=snap["result"] == "cancelled")
+
+    def _note_done(self, name: str, result: str, message: str) -> None:
+        with self._queue_lock:
+            self._queue_done.append({"name": name, "result": result, "message": message,
+                                     "when": time.time()})
+            del self._queue_done[:-QUEUE_DONE_KEEP]
+
+    def _next_in_queue(self, stopped: bool = False) -> None:
+        """Start the first waiting video that can be rendered. A render the editor stopped
+        holds the queue; a failed one does not: the videos after it are still made."""
+        with self._queue_lock:
+            if stopped:
+                self._queue_paused = bool(self._queue)
+                return
+            while self._queue and not self.render_job.running:
+                nxt = self._queue.pop(0)
+                self._save_queue()
+                try:
+                    got = self._render_args(nxt["name"], nxt)
+                except UserError as e:
+                    self._note_done(nxt["name"], "fail", str(e))
+                    continue
+                if isinstance(got, dict):   # the timeline was changed while it waited
+                    self._note_done(nxt["name"], "fail", "Timeline đã đổi trong lúc chờ và cần "
+                                    "xác nhận lại. Mở màn hình Duyệt rồi bấm Dựng video.")
+                    continue
+                self._begin_render(nxt["name"], got)
+            self._queue_paused = False
+
+    def _queue_post(self, action: str, data: dict) -> dict | None:
+        if action not in ("queue_remove", "queue_move", "queue_resume"):
+            return None
+        with self._queue_lock:
+            if action == "queue_resume":
+                self._next_in_queue()
+                return {}
+            name = str(data.get("name", ""))
+            at = next((i for i, q in enumerate(self._queue) if q["name"] == name), None)
+            if at is None:
+                raise UserError(f"“{name}” không còn trong hàng chờ.")
+            item = self._queue.pop(at)
+            if action == "queue_move":
+                try:
+                    to = max(0, min(len(self._queue), int(data.get("to", 0))))
+                except (TypeError, ValueError):
+                    to = at
+                self._queue.insert(to, item)
+            self._queue_paused = self._queue_paused and bool(self._queue)
+            self._save_queue()
+        return {}
+
+    def queue_state(self) -> dict:
+        with self._queue_lock:
+            return {"render": self.render_job.snapshot(), "rendering": self._rendering,
+                    "queue": [{"name": q["name"]} for q in self._queue],
+                    "queue_paused": self._queue_paused, "queue_done": list(self._queue_done)}
 
     # ---------------------------------------------------------------- files for the page
 

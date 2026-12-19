@@ -915,7 +915,7 @@ def test_render_asks_before_rendering_uneven_repeats(render_app, tmp_path, monke
     r = app.post("plan_render", {"name": "V1"})
     assert r["uneven"] is True and app.job.snapshot()["running"] is False
     started = []
-    monkeypatch.setattr(review_api.ReviewMixin, "_run_render", lambda self, args: started.append(args))
+    monkeypatch.setattr(review_api.ReviewMixin, "_run_render", lambda self, name, args: started.append(args))
     assert app.post("plan_render", {"name": "V1", "uneven_ok": True}) == {}
     for _ in range(50):
         if started:
@@ -966,3 +966,116 @@ def test_version_2_plans_without_a_beauty_part_and_runs_beside_version_1(render_
     # the two versions are two apps: opening one must not close the other
     assert seen["2"][2] != seen[""][2] and seen["2"][3] != seen[""][3]
     assert seen[""][2:] == ("pianoflow-render", mod.PORT)
+
+
+# ------------------------------------------------------------------ render queue
+
+def _queue_setup(app, tmp_path, monkeypatch, results):
+    """Timelines V1..V3 and a render that waits for ``gate``; results: name -> exit code."""
+    import shutil
+    import threading
+    from pathlib import Path
+
+    from pianoflow.app import review_api
+    out, _plan = _review_setup(app, tmp_path)
+    for n in ("V2", "V3"):
+        shutil.copy(out / "_kehoach" / "V1.json", out / "_kehoach" / f"{n}.json")
+    gate, ran = threading.Event(), []
+
+    def fake_cli(job, args, cfg):
+        name = Path(args[1]).stem
+        ran.append(name)
+        assert gate.wait(10)
+        return results.get(name, 0), ["Lỗi: hỏng giữa chừng"]
+
+    monkeypatch.setattr(review_api, "run_cli", fake_cli)
+    return gate, ran
+
+
+def _idle(app):
+    import time
+    for _ in range(400):
+        s = app.state()
+        if not s["render"]["running"] and (not s["queue"] or s["queue_paused"]):
+            return s
+        time.sleep(0.02)
+    raise AssertionError("the queue did not come to rest")
+
+
+def test_render_queue_takes_videos_while_one_renders_and_runs_them_in_turn(render_app, tmp_path,
+                                                                            monkeypatch):
+    app, _home = render_app
+    gate, ran = _queue_setup(app, tmp_path, monkeypatch, {"V3": 1})
+    assert app.post("plan_render", {"name": "V1"}) == {}
+    assert app.post("plan_render", {"name": "V2"}) == {"queued": True, "position": 1}
+    assert app.post("plan_render", {"name": "V3"}) == {"queued": True, "position": 2}
+    for name, why in (("V1", "đang được dựng"), ("V2", "đã có trong hàng chờ")):
+        with pytest.raises(UserError, match=why):
+            app.post("plan_render", {"name": name})
+    s = app.state()
+    assert s["rendering"] == "V1" and s["render"]["running"] is True
+    assert [q["name"] for q in s["queue"]] == ["V2", "V3"] and s["queue_paused"] is False
+    # the next videos can be set up meanwhile: laying out a timeline is a job of its own
+    assert s["job"]["running"] is False
+    # the video being rendered is locked; one that waits can still be changed
+    with pytest.raises(UserError, match="đang được dựng"):
+        app.post("plan_edit", {"name": "V1", "op": "m_remove", "i": 1})
+    app.post("plan_edit", {"name": "V2", "op": "m_remove", "i": 1})
+    app.post("plan_edit", {"name": "V2", "op": "undo"})
+    form = {"name": "V1", "topics": ["Alps"], "duration": "0:01:30", "replan": True}
+    music = tmp_path / "music"
+    music.mkdir()
+    (music / "a.mp3").write_bytes(b"x")
+    with pytest.raises(UserError, match="đang được dựng"):
+        app.post("start", {**form, "music": str(music)})
+    with pytest.raises(UserError, match="chưa đổi cài đặt"):
+        app.post("settings", {"library_root": str(tmp_path / "lib"),
+                              "output_root": str(tmp_path / "out")})
+    assert app.is_busy() is True
+
+    app.post("queue_move", {"name": "V3", "to": 0})
+    assert [q["name"] for q in app.state()["queue"]] == ["V3", "V2"]
+    app.post("queue_remove", {"name": "V2"})
+    assert app.post("plan_render", {"name": "V2"}) == {"queued": True, "position": 2}
+    # the queue survives the app being closed
+    assert [q["name"] for q in app.memory.get("queue")] == ["V3", "V2"]
+    gate.set()
+    s = _idle(app)
+    # V3 failed: it is told, and the video after it is still rendered
+    assert ran == ["V1", "V3", "V2"] and s["queue"] == [] and app.memory.get("queue") == []
+    done = {d["name"]: d["result"] for d in s["queue_done"]}
+    assert done == {"V1": "ok", "V3": "fail", "V2": "ok"}
+    assert "hỏng giữa chừng" in next(d for d in s["queue_done"] if d["name"] == "V3")["message"]
+    assert app.is_busy() is False
+
+
+def test_stopping_a_render_holds_the_queue_until_resumed(render_app, tmp_path, monkeypatch):
+    from pianoflow.app.render_app import RenderApp
+    app, _home = render_app
+    gate, ran = _queue_setup(app, tmp_path, monkeypatch, {"V1": -1})
+    app.post("plan_render", {"name": "V1"})
+    app.post("plan_render", {"name": "V2"})
+    gate.set()
+    s = _idle(app)
+    assert ran == ["V1"] and s["queue_paused"] is True
+    assert [q["name"] for q in s["queue"]] == ["V2"] and s["queue_done"][-1]["result"] == "cancelled"
+    # a newly opened app does not start rendering by itself either
+    again = RenderApp()
+    assert [q["name"] for q in again.state()["queue"]] == ["V2"]
+    assert again.state()["queue_paused"] is True and again.state()["render"]["running"] is False
+    app.post("queue_resume", {})
+    s = _idle(app)
+    assert ran == ["V1", "V2"] and s["queue"] == [] and s["queue_paused"] is False
+
+
+def test_a_waiting_video_whose_timeline_is_gone_is_skipped(render_app, tmp_path, monkeypatch):
+    app, _home = render_app
+    gate, ran = _queue_setup(app, tmp_path, monkeypatch, {})
+    app.post("plan_render", {"name": "V1"})
+    app.post("plan_render", {"name": "V2"})
+    app.post("plan_render", {"name": "V3"})
+    (tmp_path / "out" / "_kehoach" / "V2.json").unlink()
+    gate.set()
+    s = _idle(app)
+    assert ran == ["V1", "V3"]
+    assert {d["name"]: d["result"] for d in s["queue_done"]} == {"V1": "ok", "V2": "fail", "V3": "ok"}

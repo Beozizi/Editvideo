@@ -358,7 +358,8 @@ class _Handler(BaseHTTPRequestHandler):
         path = self.path.split("?", 1)[0]
         if path == "/api/ping":
             self._json({"app": app.app_id, "version": APP_VERSION, "home": str(home()),
-                        "busy": bool(app.job.snapshot()["running"])})
+                        "busy": bool(app.is_busy() if hasattr(app, "is_busy")
+                                     else app.job.snapshot()["running"])})
         elif path == "/api/state":
             self._json({**app.state(), "version": APP_VERSION})
         elif path in ("/", "/index.html"):

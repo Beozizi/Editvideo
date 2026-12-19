@@ -97,7 +97,7 @@ class RenderApp(ReviewMixin):
             raise UserError("Chưa chọn thư mục footage trên NAS.")
         if not output_root:
             raise UserError("Chưa chọn thư mục xuất video.")
-        if self.job.running:
+        if self.is_busy():
             raise UserError("Đang có việc chạy, chưa đổi cài đặt được. Hãy dừng trước.")
         # the footage folder is only read: nothing of this app may be written into it
         if _inside(output_root, library_root):
@@ -243,7 +243,7 @@ class RenderApp(ReviewMixin):
         out = {"app": "render", "machine": socket.gethostname(), "configured": self.configured(),
                "settings": self._settings_view(), "form": self.memory.get("form", {}),
                "job": self.job.snapshot(), "last_name": self.last_name,
-               "variant": self.variant,
+               "variant": self.variant, **self.queue_state(),
                "topics": [], "library_ok": True, "folders_read": False, "videos": []}
         if out["configured"]:
             try:
@@ -267,8 +267,8 @@ class RenderApp(ReviewMixin):
         if action == "quit":
             self.quit = True
             return {}
-        if action == "stop":
-            self.job.stop()
+        if action == "stop":   # which: the render, or the laying out of a timeline
+            (self.render_job if data.get("which") == "render" else self.job).stop()
             return {}
         if not self.configured():
             raise UserError("Chưa cài đặt. Hãy mở phần Cài đặt trước.")
@@ -280,7 +280,9 @@ class RenderApp(ReviewMixin):
             return {"folders": len(self._folders or [])}
         if action == "start":
             return self._start(data)
-        handled = self.review_post(action, data)
+        handled = self._queue_post(action, data)
+        if handled is None:
+            handled = self.review_post(action, data)
         if handled is not None:
             self._videos = (0.0, [])
             return handled
@@ -332,15 +334,19 @@ class RenderApp(ReviewMixin):
         if plan_file(load_settings(config_path()), name).is_file() and not data.get("replan"):
             if not data.get("remusic"):
                 return {"exists": True, **self._music_status(name, music)}
+            if self.render_job.running and self._rendering == name:
+                raise UserError(f"“{name}” đang được dựng, chưa đổi nhạc được.")
             # the saved clip order stays; only the music is taken again, from this folder
             if not self.job.begin(f"Lấy nhạc cho “{name}”"):
                 raise UserError("Đang có một việc chạy. Hãy chờ xong hoặc bấm Dừng.")
-            self.last_name = name
+            self.last_name = self._preparing = name
             threading.Thread(target=self._run_music, args=(name, music), daemon=True).start()
             return {}
+        if self.render_job.running and self._rendering == name:
+            raise UserError(f"“{name}” đang được dựng, chưa lập lại timeline được.")
         if not self.job.begin(f"Lập timeline “{name}”"):
             raise UserError("Đang có một việc chạy. Hãy chờ xong hoặc bấm Dừng.")
-        self.last_name = name
+        self.last_name = self._preparing = name
         self._undo.pop(name, None)
         threading.Thread(target=self._run, args=(form,), daemon=True).start()
         return {}
@@ -394,7 +400,7 @@ class RenderApp(ReviewMixin):
         pass
 
     def should_exit(self) -> bool:
-        return self.quit or (not self.job.running and time.time() - self.last_seen > IDLE_EXIT_S)
+        return self.quit or (not self.is_busy() and time.time() - self.last_seen > IDLE_EXIT_S)
 
 
 def main(argv: list[str] | None = None) -> int:

@@ -4,7 +4,9 @@
 let rv = null;          // the timeline as the server last sent it
 let rvName = "";
 let rvBusy = false;
-let rvJobRunning = false;
+let rvJobRunning = false;     // this video is being rendered or laid out: no changes now
+let rvRenderRunning = false;  // another video is being rendered: this one would wait its turn
+let rvQueued = false;         // this video already waits in the render queue
 const sel = new Set();  // selected clip positions
 let anchor = -1;        // last clicked clip (for Shift ranges)
 let dragKind = "";      // "clips" | "track"
@@ -151,8 +153,9 @@ function renderToolbar() {
   // version 2 has no beauty part: nothing to tick, nothing to send to Premiere
   $("#rv-card-pick").style.display = rv.beauty ? "" : "none";
   $("#rv-card-beauty").style.display = rv.beauty ? "" : "none";
-  $("#rv-render").disabled = rvJobRunning || rv.music.short_s > 0.05;
-  $("#rv-render-text").textContent = rv.done ? "Dựng lại video" : "Dựng video";
+  $("#rv-render").disabled = rvJobRunning || rvQueued || rv.music.short_s > 0.05;
+  $("#rv-render-text").textContent = rvQueued ? "Đang trong hàng chờ"
+    : rvRenderRunning ? "Thêm vào hàng chờ" : rv.done ? "Dựng lại video" : "Dựng video";
   $$("#rv-grid .tile").forEach((t) => t.classList.toggle("sel", sel.has(Number(t.dataset.i))));
 }
 
@@ -292,6 +295,7 @@ async function startRender(overwrite, unevenOk) {
     if (yes) startRender(true, unevenOk);
     return;
   }
+  if (r.queued) toast(`Đã thêm “${rvName}” vào hàng chờ dựng, vị trí ${r.position}.`);
   showView("make");
 }
 
@@ -491,8 +495,13 @@ function wireReview() {
 }
 
 // called by the page on every state poll
-function reviewOnState(jobRunning) {
-  if (jobRunning === rvJobRunning) return;
-  rvJobRunning = jobRunning;
+function reviewOnState(s) {
+  const busy = (s.render.running && s.rendering === rvName) || (s.job.running && s.last_name === rvName);
+  const other = s.render.running && s.rendering !== rvName;
+  const queued = s.queue.some((q) => q.name === rvName);
+  if (busy === rvJobRunning && other === rvRenderRunning && queued === rvQueued) return;
+  rvJobRunning = busy;
+  rvRenderRunning = other;
+  rvQueued = queued;
   if (rv) renderToolbar();
 }

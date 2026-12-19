@@ -54,9 +54,39 @@
             <div class="foot">Quét khi lập timeline</div><div class="sub">Lần đầu mỗi thư mục phải chấm điểm</div></div>
         </div>
 
+        <div class="card" id="rj-card" style="display:none">
+          <div class="card-head row-between">
+            <div><h2 id="rj-title"></h2><p>Dừng giữa chừng không mất phần đã dựng. Trong lúc dựng bạn vẫn lập timeline và duyệt các video sau được.</p></div>
+            <span class="badge" id="rj-badge"></span>
+          </div>
+          <div class="card-body">
+            <div class="progress" id="rj-bar"><i></i></div>
+            <div class="job-line"><span class="stage" id="rj-stage"></span><span class="muted" id="rj-meta"></span></div>
+            <div class="note" id="rj-message" style="display:none;margin-top:12px"></div>
+            <div class="job-actions">
+              <button class="btn danger" id="rj-stop"><i data-ic="stop"></i> Dừng dựng</button>
+              <button class="btn" id="rj-open" style="display:none"><i data-ic="folder"></i> Mở thư mục video</button>
+              <button class="btn" id="rj-report" style="display:none"><i data-ic="file"></i> Xem báo cáo</button>
+              <button class="btn ghost" id="rj-log-toggle">Xem nhật ký</button>
+            </div>
+            <pre class="log" id="rj-log"></pre>
+          </div>
+        </div>
+
+        <div class="card" id="queue-card" style="display:none">
+          <div class="card-head row-between">
+            <div><h2>Hàng chờ dựng</h2><p>Video đang dựng xong thì tool tự dựng video kế tiếp, theo thứ tự từ trên xuống. Một video lỗi không chặn các video sau.</p></div>
+            <button class="btn primary" id="queue-resume" style="display:none"><i data-ic="play"></i> Tiếp tục hàng chờ</button>
+          </div>
+          <div class="card-body">
+            <div class="note warn" id="queue-paused" style="display:none;margin-bottom:12px">Hàng chờ đang tạm ngưng (bạn đã bấm Dừng, hoặc vừa mở lại ứng dụng). Bấm “Tiếp tục hàng chờ” để dựng tiếp các video đang chờ.</div>
+            <div class="table-wrap"><table><tbody id="queue-rows"></tbody></table></div>
+          </div>
+        </div>
+
         <div class="card" id="job-card" style="display:none">
           <div class="card-head row-between">
-            <div><h2 id="job-title"></h2><p>Dừng giữa chừng không mất phần đã dựng.</p></div>
+            <div><h2 id="job-title"></h2><p>Dừng giữa chừng không mất phần đã làm.</p></div>
             <span class="badge" id="job-badge"></span>
           </div>
           <div class="card-body">
@@ -66,8 +96,6 @@
             <div class="job-actions">
               <button class="btn danger" id="job-stop"><i data-ic="stop"></i> Dừng</button>
               <button class="btn primary" id="job-review" style="display:none"><i data-ic="grid"></i> Mở màn hình duyệt</button>
-              <button class="btn" id="job-open" style="display:none"><i data-ic="folder"></i> Mở thư mục video</button>
-              <button class="btn" id="job-report" style="display:none"><i data-ic="file"></i> Xem báo cáo</button>
               <button class="btn ghost" id="job-log-toggle">Xem nhật ký</button>
             </div>
             <pre class="log" id="job-log"></pre>
@@ -355,6 +383,33 @@ function renderVideos(videos) {
   $("#video-empty").style.display = videos.length ? "none" : "";
 }
 
+let queueKey = "";
+function renderQueue(s) {
+  const key = JSON.stringify([s.queue, s.queue_done, s.queue_paused, s.render.running]);
+  if (key === queueKey) return;   // redrawn only on change: a click must find its button
+  queueKey = key;
+  $("#queue-card").style.display = s.queue.length || s.queue_done.length ? "" : "none";
+  const paused = s.queue_paused && s.queue.length > 0 && !s.render.running;
+  $("#queue-paused").style.display = paused ? "" : "none";
+  $("#queue-resume").style.display = paused ? "" : "none";
+  const n = s.queue.length;
+  const waiting = s.queue.map((q, i) => `<tr><td class="num" style="width:44px">${i + 1}</td>
+    <td><b>${esc(q.name)}</b></td><td><span class="badge run">Chờ dựng</span></td>
+    <td class="num"><button class="btn sm" data-qmove="${esc(q.name)}" data-to="${i - 1}" ${i ? "" : "disabled"} title="Dựng sớm hơn">↑</button>
+      <button class="btn sm" data-qmove="${esc(q.name)}" data-to="${i + 1}" ${i < n - 1 ? "" : "disabled"} title="Dựng muộn hơn">↓</button>
+      <button class="btn sm" data-review="${esc(q.name)}">Duyệt</button>
+      <button class="btn sm danger" data-qdel="${esc(q.name)}">Bỏ khỏi hàng</button></td></tr>`);
+  const label = { ok: ["ok", "ĐẠT"], fail: ["fail", "Lỗi"], cancelled: ["warn", "Đã dừng"] };
+  const done = s.queue_done.slice().reverse().map((d) => {
+    const b = label[d.result] || ["", d.result];
+    return `<tr><td></td><td><b>${esc(d.name)}</b>
+      <span class="muted" style="display:block;font-size:12.5px">${esc((d.message || "").split("\n")[0])}</span></td>
+      <td><span class="badge ${b[0]}">${b[1]}</span></td>
+      <td class="num"><button class="btn sm" data-open="${esc(d.name)}">Mở thư mục</button></td></tr>`;
+  });
+  $("#queue-rows").innerHTML = waiting.join("") + done.join("");
+}
+
 function render(s) {
   lastState = s;
   $("#machine").textContent = s.machine;
@@ -402,16 +457,18 @@ function render(s) {
   $("#lib-note").style.display = s.configured && !s.library_ok ? "" : "none";
 
   renderVideos(s.videos);
+  // two jobs side by side: laying out a timeline ("job") and rendering ("render")
   const job = s.job;
-  renderJob(job, { okLabel: "ĐẠT" });
+  renderJob(job, { okLabel: "Xong" });
+  renderJob(s.render, { okLabel: "ĐẠT", prefix: "rj" });
   $("#start").disabled = job.running;
-  $("#new-video").disabled = job.running;
-  const done = !job.running && !!s.last_name && ["ok", "fail"].includes(job.result);
-  $("#job-open").style.display = done ? "" : "none";
-  $("#job-report").style.display = done ? "" : "none";
+  const done = !s.render.running && !!s.rendering && ["ok", "fail"].includes(s.render.result);
+  $("#rj-open").style.display = done ? "" : "none";
+  $("#rj-report").style.display = done ? "" : "none";
+  renderQueue(s);
   const toReview = !job.running && job.result === "review" && !!s.last_name;
   $("#job-review").style.display = toReview ? "" : "none";
-  reviewOnState(job.running);
+  reviewOnState(s);
 
   // a timeline has just been laid out: go straight to the review screen (once)
   if (toReview && job.finished !== reviewShownFor) {
@@ -492,8 +549,18 @@ function wire() {
     if (b.dataset.open) act(() => api("open", { what: "video", name: b.dataset.open }));
     if (b.dataset.report) act(() => api("open", { what: "report", name: b.dataset.report }));
   };
-  $("#job-open").onclick = () => act(() => api("open", { what: "video", name: lastState.last_name }));
-  $("#job-report").onclick = () => act(() => api("open", { what: "report", name: lastState.last_name }));
+  wireJobCard("rj", "render");
+  $("#rj-open").onclick = () => act(() => api("open", { what: "video", name: lastState.rendering }));
+  $("#rj-report").onclick = () => act(() => api("open", { what: "report", name: lastState.rendering }));
+  $("#queue-resume").onclick = () => act(() => api("queue_resume"));
+  $("#queue-rows").onclick = (e) => {
+    const b = e.target.closest("button");
+    if (!b) return;
+    if (b.dataset.qmove) act(() => api("queue_move", { name: b.dataset.qmove, to: Number(b.dataset.to) }));
+    if (b.dataset.qdel) act(() => api("queue_remove", { name: b.dataset.qdel }));
+    if (b.dataset.review) openReview(b.dataset.review);
+    if (b.dataset.open) act(() => api("open", { what: "video", name: b.dataset.open }));
+  };
 }
 
 wire();
