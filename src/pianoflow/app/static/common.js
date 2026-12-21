@@ -43,10 +43,11 @@ function fillIcons(root = document) {
 }
 
 async function api(action, data) {
+  const body = data || {};
   const r = await fetch("/api/" + action, {
     method: "POST",
     headers: { "Content-Type": "application/json", "X-PianoFlow": "1" },
-    body: JSON.stringify(data || {}),
+    body: JSON.stringify(body),
   });
   const j = await r.json();
   if (!j.ok) throw new Error(j.error || "Có lỗi xảy ra.");

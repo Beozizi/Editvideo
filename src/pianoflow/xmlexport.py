@@ -39,7 +39,7 @@ from urllib.parse import quote
 from . import music as music_mod
 from .music import MusicPlan
 from .planner import Plan
-from .spec import DISSOLVE_S, OUT_HEIGHT, OUT_WIDTH, TRIM_TAIL_S
+from .spec import OUT_HEIGHT, OUT_WIDTH, TRIM_TAIL_S
 
 _AUDIO_RATE = 48000
 _MIN_XFADE_S = 0.05
@@ -99,7 +99,8 @@ def _transition(cut: int, dur_s: float, fps: Fraction, audio: bool) -> ET.Elemen
     return ti
 
 
-def _layout(lengths: list[float], overlaps: list[float], end_s: float, fps: Fraction):
+def _layout(lengths: list[float], overlaps: list[float], end_s: float, fps: Fraction,
+            *, video: bool = False):
     """Per item (start_f, end_f, lead_s, tail_s): butted cuts at overlap midpoints.
 
     overlaps[k] is the overlap between item k and item k + 1. The last item ends at end_s
@@ -111,14 +112,21 @@ def _layout(lengths: list[float], overlaps: list[float], end_s: float, fps: Frac
         starts.append(acc)
         if k < len(overlaps):
             acc += ln - overlaps[k]
+    def cut(k: int) -> int:
+        if video:
+            # Match the render's rounded xfade offset and Premiere's whole-frame
+            # lead. Rounding the midpoint instead can move odd transitions a frame.
+            return _frames(starts[k], fps) + _frames(overlaps[k - 1], fps) // 2
+        return _frames(starts[k] + overlaps[k - 1] / 2, fps)
+
     n = len(lengths)
     out = []
     for k in range(n):
         first, last = k == 0, k == n - 1
         lead = 0.0 if first else overlaps[k - 1] / 2
         tail = 0.0 if last else overlaps[k] / 2
-        s = 0 if first else _frames(starts[k] + lead, fps)
-        e = _frames(end_s, fps) if last else _frames(starts[k + 1] + tail, fps)
+        s = 0 if first else cut(k)
+        e = _frames(end_s, fps) if last else cut(k + 1)
         if s >= e:
             raise ValueError(f"zero/negative-length clipitem {k}: start={s} end={e}")
         out.append((s, e, lead, tail))
@@ -140,11 +148,13 @@ def _video_track(parent: ET.Element, plan: Plan, library_root: Path, path_of=Non
     fps = plan.fps
     track = ET.SubElement(parent, "track")
     n = len(plan.items)
-    lay = _layout([it.src_out - it.src_in for it in plan.items], [DISSOLVE_S] * (n - 1),
-                  plan.total_s, fps)
+    dissolve_s = plan.request.dissolve_s
+    lead_f = _frames(dissolve_s, fps) // 2
+    lay = _layout([it.src_out - it.src_in for it in plan.items], [dissolve_s] * (n - 1),
+                  plan.total_s, fps, video=True)
     seen: dict[str, str] = {}
     clips: list[ET.Element] = []
-    for k, (it, (s, e, lead, _tail)) in enumerate(zip(plan.items, lay)):
+    for k, (it, (s, e, _lead, _tail)) in enumerate(zip(plan.items, lay)):
         sf = it.src_fps
         rel = Path(it.rel_path.replace("\\", "/"))
         media_s = it.src_out + TRIM_TAIL_S  # the source file is at least this long
@@ -155,7 +165,9 @@ def _video_track(parent: ET.Element, plan: Plan, library_root: Path, path_of=Non
         _rate_el(ci, fps)
         _t(ci, "start", s)
         _t(ci, "end", e)
-        in_f = _frames(it.src_in + lead, fps)
+        # Align entered clips to their first source frame and add the exact same
+        # number of handle frames the importer will remove.
+        in_f = int(it.src_in * fps + 0.5) + lead_f if k else _frames(it.src_in, fps)
         _t(ci, "in", in_f)
         _t(ci, "out", in_f + (e - s))
         fid = seen.get(it.rel_path)
@@ -174,7 +186,7 @@ def _video_track(parent: ET.Element, plan: Plan, library_root: Path, path_of=Non
             _t(sc, "width", OUT_WIDTH)
             _t(sc, "height", OUT_HEIGHT)
         clips.append(ci)
-    _fill_track(track, clips, [x[0] for x in lay], [DISSOLVE_S] * n, fps, audio=False)
+    _fill_track(track, clips, [x[0] for x in lay], [dissolve_s] * n, fps, audio=False)
 
 
 def _music_layout(plan: Plan, music: MusicPlan):

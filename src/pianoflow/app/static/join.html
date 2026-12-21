@@ -11,6 +11,11 @@
   td .why { display: block; color: var(--muted-fg); font-size: 12px; }
   td.ops { white-space: nowrap; text-align: right; }
   .tag.keep { background: var(--ok-soft); }
+  .join-transition { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px;
+    padding: 12px 14px; margin-bottom: 16px; border-radius: var(--radius); background: var(--muted); }
+  .join-transition .field { margin: 0; min-width: 190px; flex: 1 1 210px; max-width: 280px; }
+  #transition-hint { flex: 2 1 320px; font-size: 13px; }
+  .overlap { display: block; font-size: 12px; color: var(--muted-fg); }
 </style>
 </head>
 <body data-quit-text="Đóng tool ghép video? Nếu đang ghép dở, việc ghép sẽ dừng lại; lần sau bấm Ghép video để làm tiếp.">
@@ -60,9 +65,20 @@
         <div class="card">
           <div class="card-head row-between">
             <div><h2>Các video cần ghép</h2><p>Ghép theo thứ tự từ trên xuống. Video nguồn không bị sửa hay xóa.</p></div>
-            <button class="btn primary" id="add"><i data-ic="plus"></i> Thêm video…</button>
+            <button class="btn primary" id="add" disabled><i data-ic="plus"></i> Thêm video…</button>
           </div>
           <div class="card-body">
+            <div class="join-transition">
+              <div class="field">
+                <label for="transition">Chuyển cảnh giữa các video</label>
+                <select class="input" id="transition" aria-describedby="transition-hint" disabled>
+                  <option value="1" selected>Hòa tan · 1 giây</option>
+                  <option value="0.5">Hòa tan · 0,5 giây</option>
+                  <option value="0">Cắt thẳng · Ghép nhanh</option>
+                </select>
+              </div>
+              <div id="transition-hint" aria-live="polite"></div>
+            </div>
             <div class="table-wrap">
               <table>
                 <thead><tr><th></th><th>Video</th><th class="num">Thời lượng</th><th class="num">Dung lượng</th><th>Tool sẽ làm gì</th><th></th></tr></thead>
@@ -70,19 +86,21 @@
               </table>
               <div class="empty" id="rows-empty">Chưa có video nào. Bấm “Thêm video…” và chọn từ hai video trở lên.</div>
             </div>
-            <div class="note fail" id="check-error" style="display:none;margin-top:12px;white-space:pre-line"></div>
+            <div class="note fail" id="check-error" role="alert" style="display:none;margin-top:12px;white-space:pre-line"></div>
+            <button class="btn sm" id="retry" style="display:none;margin-top:8px"><i data-ic="refresh"></i> Kiểm tra lại</button>
             <div class="facts" id="facts" style="margin-top:14px"></div>
           </div>
         </div>
 
         <div class="card">
-          <div class="card-head"><h2>Lưu video ghép</h2><p>Nên lưu trên ổ còn trống nhiều: video ghép nặng bằng tổng các video nguồn.</p></div>
+          <div class="card-head"><h2>Lưu video ghép</h2><p>Chọn ổ đủ chỗ cho cả video ghép và phần lưu tạm cần thêm.</p></div>
           <div class="card-body">
             <div class="field"><label for="out">File xuất (.mp4)</label>
-              <div class="with-btn"><input class="input" id="out" placeholder="D:\Video\ten-video-ghep.mp4" autocomplete="off">
-                <button class="btn" id="out-pick">Chọn…</button></div>
+              <div class="with-btn"><input class="input" id="out" placeholder="Chọn nơi lưu video ghép (.mp4)" autocomplete="off" disabled>
+                <button class="btn" id="out-pick" disabled>Chọn…</button></div>
             </div>
-            <button class="btn primary lg block" id="start"><i data-ic="play"></i> Ghép video</button>
+            <p class="muted" id="check-status" role="status"></p>
+            <button class="btn primary lg block" id="start" disabled><i data-ic="play"></i> Ghép video</button>
           </div>
         </div>
       </section>
@@ -92,10 +110,12 @@
           <div class="card-body">
             <ol>
               <li>Bấm <b>Thêm video…</b>, chọn các video cần nối (ví dụ phần đẹp bạn tự dựng, rồi video tool đã dựng). Dùng nút ↑ ↓ để xếp thứ tự.</li>
-              <li>Xem cột <b>Tool sẽ làm gì</b>: video nào đã đúng định dạng thì được <b>giữ nguyên</b> (chỉ chép, không giảm chất lượng, nhanh). Video khác định dạng được <b>mã hóa lại</b> một lần cho khớp.</li>
+              <li>Chọn <b>Hòa tan</b> để chuyển dần cả hình lẫn tiếng giữa hai video. Mỗi điểm nối rút ngắn tổng thời lượng bằng thời gian hai đoạn chồng lên nhau. Nếu một đoạn quá ngắn, ứng dụng tự giảm thời gian chuyển cảnh.</li>
+              <li>Chọn <b>Cắt thẳng</b> để nối nhanh. Ứng dụng có thể chép nguyên video phù hợp và chỉ mã hóa lại khi cần đổi định dạng.</li>
               <li>Chọn nơi lưu, bấm <b>Ghép video</b>.</li>
             </ol>
-            <p class="muted">Video dài nhất quyết định khung hình và tốc độ khung hình của video ghép, nên video dài (1–10 giờ) do tool dựng sẽ không bị mã hóa lại. Chỗ nối là cắt thẳng, không có hiệu ứng chuyển. Tiếng của từng video được giữ theo video đó; video không có tiếng được thêm tiếng im lặng. Sau khi ghép, tool tự kiểm tra độ dài và giải mã thử qua từng chỗ nối.</p>
+            <p class="muted">Ứng dụng tự chọn tốc độ khung hình (FPS) có tổng thời lượng lớn nhất trong danh sách. Ví dụ, hai video 30 FPS dài tổng cộng 4 giờ và một video 24 FPS dài 3 giờ sẽ ghép ở 30 FPS. Video không có tiếng được bổ sung khoảng lặng. Sau khi ghép, ứng dụng kiểm tra thời lượng và giải mã thử từng chỗ nối.</p>
+            <p class="muted">Để tiếp tục sau khi dừng, giữ nguyên thứ tự video, kiểu chuyển cảnh, nơi lưu và tên file xuất. Ứng dụng kiểm tra các đoạn đã xử lý trước khi dùng lại và tính phần dung lượng còn cần thêm.</p>
           </div>
         </div>
       </section>
@@ -114,112 +134,180 @@
 <script>
 "use strict";
 let files = [];          // paths, in join order
-let checked = null;      // answer of the last "check" for exactly these files
+let checked = null;      // last successful check, invalidated on any input change
 let checkSeq = 0;
+let checkTimer;
+let checkError = "";
 let formLoaded = false;
 let running = false;
+let starting = false;
 
 const gb = (bytes) => (bytes / 1e9).toFixed(bytes >= 1e10 ? 0 : 1) + " GB";
+const seconds = s => s.toLocaleString("vi-VN", { maximumFractionDigits: 2 }) + " giây";
+function clock(s) {
+  const ticks = Math.round(s * 100);
+  return hms(Math.floor(ticks / 100)) + (ticks % 100 ? "," + String(ticks % 100).padStart(2, "0") : "");
+}
+const busy = () => !formLoaded || starting || running;
+const transition = () => Number($("#transition").value);
+const inputs = () => ({ files: files.slice(), out: $("#out").value.trim(), transition_s: transition() });
+const isCurrent = (data) => data.out === $("#out").value.trim() &&
+  data.transition_s === transition() &&
+  data.files.length === files.length && data.files.every((path, i) => path === files[i]);
+const canStart = () => !busy() && checked && checked.data.out && isCurrent(checked.data);
+
+function updateControls() {
+  $("#transition").disabled = $("#add").disabled = $("#out").disabled = $("#out-pick").disabled = $("#retry").disabled = busy();
+  $("#start").disabled = !canStart();
+  $("#check-status").textContent = running ? "" : starting ? "Đang chuẩn bị ghép…" :
+    files.length < 2 ? "Chọn ít nhất hai video để ghép." :
+    checkError ? "Kiểm tra chưa đạt. Xem chi tiết bên dưới danh sách video." :
+    !checked ? "Đang kiểm tra các video…" :
+    !checked.data.out ? "Chọn nơi lưu video để bắt đầu ghép." : "";
+}
 
 function drawRows() {
-  const info = new Map((checked ? checked.rows : []).map((r) => [r.path, r]));
+  const c = checked && checked.result;
+  $("#transition-hint").textContent = transition()
+    ? "Hình và tiếng chuyển dần tại mỗi điểm nối. Các video cần mã hóa lại nên thời gian ghép sẽ lâu hơn. Đoạn ngắn sẽ tự giảm thời gian chuyển cảnh."
+    : "Nối trực tiếp, không chồng hình hoặc tiếng. Các video cùng định dạng phù hợp có thể giữ nguyên.";
   $("#rows-empty").style.display = files.length ? "none" : "";
   $("#rows").innerHTML = files.map((f, i) => {
-    const r = info.get(f);
-    const name = f.split("/").pop();
+    const r = c && c.rows[i];
+    const name = f.split(/[\\/]/).pop();
+    const pending = checkError || files.length < 2 || running ? "—" : "Đang đọc…";
     const what = r ? `<span class="tag ${r.why ? "warn" : "keep"}">${esc(r.action)}</span>` +
-      (r.why ? `<span class="why">${esc(r.why)}</span>` : "") : '<span class="muted">đang đọc…</span>';
+      (r.why ? `<span class="why">${esc(r.why)}</span>` : "") : `<span class="muted">${pending}</span>`;
+    const overlap = c?.overlaps?.[i];
     return `<tr><td class="order">${i + 1}</td>
       <td><b>${esc(name)}</b><span class="path">${esc(f)}</span></td>
-      <td class="num">${r ? hms(r.duration) : ""}</td><td class="num">${r ? gb(r.size) : ""}</td>
-      <td>${what}</td>
-      <td class="ops"><button class="btn sm" data-up="${i}" ${i ? "" : "disabled"} title="Đưa lên trên">↑</button>
-        <button class="btn sm" data-down="${i}" ${i < files.length - 1 ? "" : "disabled"} title="Đưa xuống dưới">↓</button>
-        <button class="btn sm danger" data-del="${i}" title="Bỏ khỏi danh sách">Bỏ</button></td></tr>`;
+      <td class="num">${r ? clock(r.duration) : ""}</td><td class="num">${r ? gb(r.size) : ""}</td>
+      <td>${what}${overlap ? `<span class="overlap">Hòa vào video tiếp theo trong ${seconds(overlap)}</span>` : ""}</td>
+      <td class="ops"><button class="btn sm" data-up="${i}" ${!busy() && i ? "" : "disabled"} title="Đưa lên trên">↑</button>
+        <button class="btn sm" data-down="${i}" ${!busy() && i < files.length - 1 ? "" : "disabled"} title="Đưa xuống dưới">↓</button>
+        <button class="btn sm danger" data-del="${i}" ${busy() ? "disabled" : ""} title="Bỏ khỏi danh sách">Bỏ</button></td></tr>`;
   }).join("");
-  const c = checked;
+  $("#check-error").textContent = checkError;
+  $("#check-error").style.display = $("#retry").style.display = checkError ? "" : "none";
   $("#facts").innerHTML = !c ? "" : [
-    ["Video ghép", `${hms(c.total_s)} · khoảng ${c.out_gb} GB`],
-    ["Khung hình", c.target],
-    ["Phải mã hóa lại", c.encode_s > 0 ? `${hms(c.encode_s)} · bằng ${c.backend}` : "không có, chỉ chép"],
-    ["Thời gian ước tính", "khoảng " + hms(c.est_s)],
-    ["Chỗ trống tạm cần thêm", c.work_gb > 0 ? `khoảng ${c.work_gb} GB (xóa sau khi ghép xong)` : "không cần"],
+    ["Video ghép", `${clock(c.total_s)} · khoảng ${c.out_gb} GB`],
+    ...(c.transition_s ? [["Hòa hình và tiếng", `${c.overlaps.length} điểm nối · giảm ${seconds(c.overlaps.reduce((a, b) => a + b, 0))}`]] : []),
+    ["Khung hình · FPS tự động", c.target],
+    ...(c.reused > 0 ? [["Dùng lại từ lần trước", `${c.reused} đoạn`]] : []),
+    ["Còn phải mã hóa hình", c.encode_s > 0 ? `${clock(c.encode_s)} · ${c.backend}` : "Không cần"],
+    ["Thời gian xử lý ước tính", hms(c.est_s)],
+    ["Dung lượng tạm cần thêm", `Khoảng ${c.work_gb} GB${c.work_drive ? " trên ổ " + c.work_drive : ""}`],
   ].map(([k, v]) => `<div><span class="muted">${k}</span><br><b>${esc(v)}</b></div>`).join("");
-  $("#start").disabled = running || files.length < 2;
+  updateControls();
 }
 
-// what will happen to every file; the first answer takes a few seconds (a test encode)
-async function check() {
+// Invalidate immediately even when waiting for the user to finish typing a path.
+function check(delay = 0) {
+  clearTimeout(checkTimer);
   const seq = ++checkSeq;
   checked = null;
-  $("#check-error").style.display = "none";
+  checkError = "";
   drawRows();
-  if (files.length < 2) return;
-  try {
-    const r = await api("check", { files });
-    if (seq !== checkSeq) return;
-    checked = r;
-  } catch (e) {
-    if (seq !== checkSeq) return;
-    $("#check-error").textContent = e.message;
-    $("#check-error").style.display = "";
-  }
-  drawRows();
+  if (files.length < 2 || busy()) return;
+  const data = inputs();
+  checkTimer = setTimeout(async () => {
+    try {
+      const result = await api("check", data);
+      if (seq !== checkSeq || !isCurrent(data)) return;
+      if (!Array.isArray(result.rows) || result.rows.length !== data.files.length) {
+        throw new Error("Chưa kiểm tra đủ video. Hãy thử lại.");
+      }
+      if (result.transition_s !== data.transition_s ||
+          (data.transition_s && result.overlaps?.length !== data.files.length - 1)) {
+        throw new Error("Chưa kiểm tra đủ các điểm nối. Hãy mở lại Join Video HM và thử lại.");
+      }
+      checked = { data, result };
+    } catch (e) {
+      if (seq !== checkSeq || !isCurrent(data)) return;
+      checkError = e.message || "Không kiểm tra được video.";
+    }
+    drawRows();
+  }, delay);
 }
 
-async function start(overwrite) {
-  const r = await act(() => api("start", { files, out: $("#out").value, overwrite: !!overwrite }));
-  if (!r) return;
-  if (r.exists) {
-    const yes = await askConfirm("File này đã có", "Đã có một file trùng tên ở nơi lưu. Ghép sẽ ghi đè lên file đó.",
-      "Ghi đè", "Đổi tên khác");
-    if (yes) start(true);
-    return;
+async function start() {
+  if (!canStart()) return;
+  const data = checked.data;
+  starting = true;
+  drawRows();
+  try {
+    const r = await api("start", { ...data, overwrite: false });
+    if (r.exists) {
+      const path = r.out || (/\.mp4$/i.test(data.out) ? data.out : data.out + ".mp4");
+      const yes = await askConfirm("File này đã có", "Thay thế file đã có tại " + path + "?",
+        "Ghi đè", "Đổi tên khác");
+      if (!yes || running || !isCurrent(data)) return;
+      await api("start", { ...data, overwrite: true });
+    }
+    running = true;
+    $(".content").scrollTop = 0;
+  } catch (e) {
+    checked = null;
+    checkError = e.message || "Không bắt đầu ghép được.";
+  } finally {
+    starting = false;
+    drawRows();
   }
-  $(".content").scrollTop = 0;
 }
 
 function render(s) {
   $("#machine").textContent = s.machine;
   $("#ver").textContent = s.version || "";
+  const was = running;
+  running = s.job.running;
   if (!formLoaded) {
     formLoaded = true;
     files = (s.form.files || []).slice();
     $("#out").value = s.form.out || "";
+    $("#transition").value = [0, 0.5, 1].includes(s.form.transition_s) ? String(s.form.transition_s) : "1";
+    check();
+  } else if (was !== running) {
+    // A stopped job may have left new reusable clips; a finished one released them.
     check();
   }
-  const was = running;
-  running = s.job.running;
   renderJob(s.job, { okLabel: "Đã ghép xong" });
   $("#job-open").style.display = !s.job.running && s.job.result === "ok" && s.last_out ? "" : "none";
-  $("#add").disabled = running;
-  if (was !== running) drawRows();
 }
 
 function wire() {
   wireCommon();
   $("#add").onclick = async () => {
     const r = await act(() => api("pick_videos", { initial: files[files.length - 1] || "" }));
-    if (!r || !r.paths.length) return;
+    if (!r || !r.paths.length || busy()) return;
     files = files.concat(r.paths);
     check();
   };
   $("#rows").onclick = (e) => {
     const b = e.target.closest("button");
-    if (!b || running) return;
+    if (!b || b.disabled || busy()) return;
     const swap = (i, j) => { [files[i], files[j]] = [files[j], files[i]]; };
     if (b.dataset.up) swap(+b.dataset.up, +b.dataset.up - 1);
     else if (b.dataset.down) swap(+b.dataset.down, +b.dataset.down + 1);
     else if (b.dataset.del) files.splice(+b.dataset.del, 1);
     else return;
-    // the order changes nothing about what happens to a file: no new check needed for a move
-    if (b.dataset.del) check(); else drawRows();
+    check();
   };
   $("#out-pick").onclick = async () => {
     const r = await act(() => api("pick_save", { initial: $("#out").value || files[0] || "" }));
-    if (r && r.path) $("#out").value = r.path;
+    if (r && r.path && !busy()) {
+      $("#out").value = r.path;
+      check();
+    }
   };
-  $("#start").onclick = () => start(false);
+  $("#out").oninput = () => check(400);
+  let saved = Promise.resolve();
+  $("#transition").onchange = () => {
+    const transition_s = transition();
+    saved = saved.then(() => act(() => api("transition", { transition_s })));
+    check();
+  };
+  $("#retry").onclick = () => check();
+  $("#start").onclick = start;
   $("#job-open").onclick = () => act(() => api("open"));
   startPolling(render);
 }

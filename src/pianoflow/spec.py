@@ -11,6 +11,7 @@ OUT_HEIGHT = 2160
 TRIM_HEAD_S = 0.5
 TRIM_TAIL_S = 0.5
 DISSOLVE_S = 1.0
+DISSOLVE_CHOICES_S = (0.5, DISSOLVE_S, 1.5)
 MIN_CLIP_S = 4.0
 
 # Timeline
@@ -42,15 +43,11 @@ AUDIO_PAD_S = 0.5  # music built past the video end, so -shortest never cuts the
 DURATION_TOL_S = 1.0
 BLACK_MAX_S = 0.5
 VMAF_MIN = 95.0
-COLOR_UV_TOL = 2.0  # 10-bit units
+COLOR_UV_TOL = 2.0  # 10-bit units: GPU colour path against the CPU reference (self-test)
 
 # Scheduling / IO
 NIGHT_START_H = 22
 NIGHT_END_H = 7
-
-# Normalisation clamps
-NORM_BRIGHTNESS_MAX = 0.08
-NORM_TEMP_MAX_K = 600
 
 # File classification
 VIDEO_EXT = {".mp4", ".mov", ".mxf"}

@@ -8,7 +8,9 @@ from __future__ import annotations
 import argparse
 import json
 import logging
-import shutil
+import os
+from concurrent.futures import ThreadPoolExecutor
+import re
 import sys
 import threading
 import time
@@ -18,15 +20,15 @@ from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
 
-from . import fetch, music, render, review, sources, verify, xmlexport
+from . import fetch, intro, lighting, music, render, review, sources, verify, xmlexport
 from .catalog import Catalog, scan_library
-from .config import Settings, load_settings
+from .config import Settings, load_settings, scratch_path
 from .ffmpeg import Cancelled, FFmpeg, FFmpegError
 from .names import validate_video_name
 from .planner import Plan, PlanRequest, build_plan, count_low_res
 from .shared import SharedStore
 from .spec import AUDIO_PAD_S, DEFAULT_DURATION_S
-from .techscore import score_catalog
+from .techscore import score_catalog, shared_scores
 
 EXIT_OK, EXIT_ERR, EXIT_SHORT, EXIT_CANCEL = 0, 1, 2, 130
 # The final mux uses -shortest: the audio bed must outlast the last video frame
@@ -92,15 +94,17 @@ def _load(args) -> tuple[Settings, FFmpeg]:
 
 def cmd_scan(args) -> int:
     settings, ff = _load(args)
-    root = Path(settings.library_root)
-    if not root.is_dir():
-        raise CliError(f"Không truy cập được thư viện footage: {root}")
+    libraries = sources.libraries(settings)
+    only = set(args.only) if args.only else None
+    selected = [lib for lib in libraries
+                if only is None or any(lib.raw_topic(t) is not None for t in only)]
+    if len(libraries) == 1 and not libraries[0].root.is_dir():
+        raise CliError(f"Không truy cập được thư viện footage: {libraries[0].root}")
     cat = Catalog(settings.cache_db)
     try:
-        only = set(args.only) if args.only else None
-        say(f"Đang quét thư viện {root}"
+        say(f"Đang quét thư viện {', '.join(str(lib.root) for lib in selected)}"
             + (f" (các thư mục: {', '.join(sorted(only))})" if only else "") + " ...")
-        st = scan_library(ff, root, cat, say, only)
+        st = scan_library(ff, libraries, cat, say, only)
         say(f"Xong quét: {st.added} clip mới, {st.updated} cập nhật, "
             f"{st.unchanged} không đổi, {st.skipped} bỏ qua.")
         if st.removed:
@@ -108,7 +112,9 @@ def cmd_scan(args) -> int:
         if st.orphaned:
             say(f"Đã bỏ {st.orphaned} dòng trùng: cùng file đó từng được quét theo một đường dẫn "
                 "khác (do đổi thư mục footage).")
-        say(f"Tổng trong danh mục: {len(cat.all())} clip, chủ đề: {', '.join(cat.topics())}")
+        counts = {t: n for t, (n, _) in cat.topic_counts().items()
+                  if any(lib.raw_topic(t) is not None for lib in libraries)}
+        say(f"Tổng trong danh mục: {sum(counts.values())} clip, chủ đề: {', '.join(counts)}")
     finally:
         cat.close()
     return EXIT_OK
@@ -119,13 +125,31 @@ def cmd_score(args) -> int:
     only = set(args.only) if getattr(args, "only", None) else None
     cat = Catalog(settings.cache_db)
     try:
-        todo = len([r for r in cat.needs_score() if only is None or r.topic in only])
+        locate = sources.resolver(settings)
+        libs = sources.libraries(settings)
+        groups = []
+        topics = only if only is not None else set(cat.topics())
+        for lib in libs:
+            subset = {t for t in topics if lib.raw_topic(t) is not None}
+            if subset:
+                groups.append((lib, subset))
+        active = set().union(*(subset for _, subset in groups))
+        if only and active != only:
+            raise CliError("Nguồn footage đã thay đổi. Hãy cập nhật danh sách thư mục.")
+        hits = sum(shared_scores(ff, cat, lib.root, subset, publish=False, path_of=locate)
+                   for lib, subset in groups)
+        if hits:
+            say(f"Dùng lại điểm phân tích của {hits} clip từ bộ nhớ đệm chung.")
+        todo = sum(r.topic in active for r in cat.needs_score())
         say(f"Cần chấm điểm {todo} clip ...")
 
         def progress(i: int, n: int) -> None:
             say(f"  [{(i - 1) * 100 // n:3d}%] Đang chấm điểm clip {i}/{n}")
 
-        n = score_catalog(ff, cat, settings.library_root, say, only, progress)
+        n = score_catalog(ff, cat, settings.library_root, say, active, progress,
+                          path_of=locate, settings=settings)
+        for lib, subset in groups:
+            shared_scores(ff, cat, lib.root, subset, publish=True, path_of=locate)
         say(f"Xong chấm điểm: {n}/{todo} clip.")
         if todo and n == 0:
             raise CliError(f"Không chấm được clip nào trong {todo} clip. Kiểm tra ổ mạng tới thư "
@@ -166,7 +190,12 @@ def cmd_plan(args) -> int:
         args.name = validate_video_name(args.name.strip())
     except ValueError as e:
         raise CliError(str(e)) from e
-    topics = [t.strip() for t in args.topics.split(",") if t.strip()]
+    if getattr(args, "topics_json", None):
+        topics = json.loads(args.topics_json)
+        if not isinstance(topics, list) or not all(isinstance(t, str) and t.strip() for t in topics):
+            raise CliError("Danh sách chủ đề không hợp lệ.")
+    else:
+        topics = [t.strip() for t in args.topics.split(",") if t.strip()]
     if not topics:
         raise CliError("Chưa chọn chủ đề (--topics \"A,B\").")
     try:
@@ -182,13 +211,14 @@ def cmd_plan(args) -> int:
 
     cat = Catalog(settings.cache_db)
     try:
-        known = cat.topics()
+        libs = sources.libraries(settings)
+        known = [t for t in cat.topics() if any(lib.raw_topic(t) is not None for lib in libs)]
         unknown = [t for t in topics if t not in known]
         if unknown:
             raise CliError(f"Chưa có clip nào của thư mục: {', '.join(unknown)} (thư mục trống, "
                            "không đọc được, hoặc chưa quét). Các thư mục đã quét: "
                            f"{', '.join(known) or '(chưa có)'}")
-        clips = cat.by_topics(topics)
+        clips = sources.active_clips(settings, cat.by_topics(topics))
     finally:
         cat.close()
     if args.no_shared:
@@ -202,9 +232,16 @@ def cmd_plan(args) -> int:
         past_pairs = review.past_pairs([u for u in shared.usages() if u[0] != args.name])
     req = PlanRequest(name=args.name, topics=topics, theme_text=args.theme, duration_s=duration,
                       lut=str(lut) if lut else None, music_dir=str(music_dir),
-                      beauty=not args.no_beauty)
+                      beauty=not args.no_beauty,
+                      dissolve_s=getattr(args, "dissolve", 1.0),
+                      lighting=lighting.controls(json.loads(args.lighting_json)
+                                                 if getattr(args, "lighting_json", None) else None),
+                      intro=json.loads(args.intro_json) if getattr(args, "intro_json", None) else None)
+    intro.validate_saved(req.intro, req.beauty)
     plan = build_plan(req, clips, ratings, last_used, settings.weights,
                       now=datetime.now(timezone.utc), past_pairs=set(past_pairs))
+    if req.intro and not plan.beauty_count:
+        raise CliError("Chưa có clip Phần đẹp để đặt intro. Hãy chọn thêm footage.")
     low_res = count_low_res(clips)
     if low_res:
         say(f"Loại {low_res} clip có độ phân giải dưới 3840×2160 (không phóng to footage).")
@@ -254,11 +291,40 @@ def _read_plan(path: Path) -> tuple[Plan, dict | None]:
         raise CliError(f"File kế hoạch hỏng ({path}): {e}") from e
 
 
+def _clean_work(work: Path) -> None:
+    """After successful verification, remove only the tool's working files."""
+    if work.is_symlink() or work.is_junction():
+        return
+    try:
+        files = [work / name for name in ("render.sig", "nhac.m4a", "nhac.m4a.sig")]
+        for segment in render._segment_files(work):
+            if render._read_receipt(segment):
+                files.extend([segment, segment.with_suffix(".hm.json")])
+        ref = work / "vmaf"
+        if not ref.is_symlink() and not ref.is_junction():
+            files.extend(p for p in ref.glob("vmaf_ref_*.mp4")
+                         if re.fullmatch(r"vmaf_ref_\d+\.\d{3}\.mp4", p.name))
+        for p in files:
+            try:
+                p.unlink(missing_ok=True)
+            except OSError:
+                continue
+        for folder in (ref, work / "selftest", work):
+            try:
+                folder.rmdir()
+            except OSError:
+                pass
+    except OSError:
+        say("Còn file tạm chưa dọn được. Video đã xuất vẫn được giữ nguyên.")
+
+
 def cmd_render(args, timings: dict[str, float] | None = None) -> int:
     """timings (optional): filled with seconds per stage (also used by tools/dryrun_3h.py)."""
     settings, ff = _load(args)
     plan, music_doc = _read_plan(Path(args.plan))
     req = plan.request
+    intro.validate_saved(req.intro, req.beauty and plan.beauty_count > 0)
+    intro.resolve_key(ff, req.intro)
     if not plan.items:
         raise CliError("Kế hoạch không có clip nào để dựng.")
     if plan.shortfall_s > 0 and not args.allow_short:
@@ -290,8 +356,8 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
     out_dir = Path(settings.output_root) / req.name
     if not out_dir.resolve().is_relative_to(out_root):
         raise CliError(f"Thư mục xuất {out_dir} nằm ngoài output_root ({out_root}).")
-    work = out_dir / "_work"
     out_mp4 = out_dir / f"{req.name}.mp4"
+    work = scratch_path(settings.work_root, out_mp4, "render", settings.library_roots or settings.library_root)
     report_path = out_dir / f"{req.name}_baocao.txt"
     if out_mp4.is_file() and _report_passed(report_path) and not args.overwrite:
         raise CliError(f"Video '{req.name}' đã dựng xong và ĐẠT kiểm tra ({out_mp4}). Không ghi "
@@ -304,13 +370,13 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
     cache = sources.cache_dir(settings, req.name)
     try:
         # 0. originals: copy what this video uses from the NAS to this machine
-        say("Đang tải nguồn từ NAS về máy này ...")
+        say("Đang chép các clip đã chọn từ thư mục footage ...")
         t0 = time.perf_counter()
         nas_of = sources.resolver(settings)
         try:
             got = fetch.fetch(
                 fetch.jobs(plan, cache, lambda it: nas_of(it.rel_path), _catalog_sizes(settings)),
-                reserve={out_dir: int(render.DISK_FACTOR * render.estimate_output_bytes(plan.total_s))},
+                reserve=render.disk_reserve(out_dir, work, plan.total_s),
                 on_progress=_Progress(), cancel=cancel)
         except fetch.FetchError as e:
             say(f"Lỗi: {e}")
@@ -318,8 +384,14 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
         say(f"  Nguồn: chép {got.copied} file ({got.bytes_copied / 1e9:.1f} GB), dùng lại "
             f"{got.reused} file đã có trên máy.")
         timings["Tải nguồn"] = time.perf_counter() - t0
+        if got.bytes_copied:
+            say(f"Tốc độ tải trung bình {got.bytes_copied / 1e6 / max(0.001, timings['Tải nguồn']):.1f} MB/s.")
 
-        # 1. backend + colour self-test (abort before the long render on a colour error)
+        lighting.prepare(ff, plan, cache, say, settings=settings)
+        say(f"Chuyển cảnh giữa các clip: hòa tan {req.dissolve_s:g} giây.")
+        if req.intro and req.intro.get("video_key"):
+            say("Đã tách nền xanh lá của video intro.")
+        # 1. Select a compatible backend. Grading is the editor's decision.
         if args.backend == "auto":
             first = cache / sources.local_name(plan.items[0])
             if not first.is_file():
@@ -332,10 +404,9 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
         else:
             backend = args.backend
         say(f"Chế độ dựng: {'Vulkan (GPU)' if backend == 'vulkan' else 'CUDA + CPU'}")
-        if backend == "cuda_cpu":
-            say("CẢNH BÁO: máy này dùng chế độ dự phòng CUDA + CPU — tắt cân màu giữa các clip "
-                "(độ sáng / nhiệt độ màu không được chỉnh cho đồng đều). Nên dựng trên máy "
-                "chạy được Vulkan nếu cần màu đồng đều.")
+        say(f"LUT do người dựng chọn: {lut.name}" if lut else "Không áp dụng LUT.")
+        # colour self-test: the GPU path against a CPU reference, before the long render
+        # (VMAF cannot catch a colour error, its reference is rendered by the same graph)
         say("Đang tự kiểm tra màu ...")
         t0 = time.perf_counter()
         try:
@@ -356,19 +427,53 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
         audio = work / "nhac.m4a"
         work.mkdir(parents=True, exist_ok=True)
         bed_sig = music.bed_signature(mp, audio_len, video_end)
-        if music.reusable_bed(ff, audio, bed_sig, min(audio_len, mp.total_s)):
-            say("Dùng lại nhạc nền đã dựng ở lần chạy trước.")
-        else:
-            say("Đang dựng nhạc nền ...")
+        reuse = music.reusable_bed(ff, audio, bed_sig, min(audio_len, mp.total_s))
+        overlap = (not reuse and plan.total_s >= 600 and backend == "vulkan"
+                   and (os.process_cpu_count() or 1) >= 8
+                   and os.environ.get("HM_PARALLEL_AUDIO", "1") != "0")
+
+        def build_bed():
+            start = time.perf_counter()
             (work / "nhac.m4a.sig").unlink(missing_ok=True)
             music.build_audio(ff, mp, audio_len, audio, cancel=cancel, fade_end_s=video_end)
             music.write_bed_signature(audio, bed_sig)
-        timings["Dựng nhạc"] = time.perf_counter() - t0
-        t0 = time.perf_counter()
-        say(f"Đang dựng video {_fmt_hms(plan.total_s)} ({len(plan.items)} clip) ...")
-        render.render_plan(ff, plan, cache, lut, audio, out_mp4, work, backend,
-                           on_progress=_Progress(), cancel=cancel, timings=timings)
-        timings["Dựng video (gồm ghép)"] = time.perf_counter() - t0
+            return time.perf_counter() - start
+
+        # Render each stream independently, but never mux until the complete bed is ready.
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="hm-audio") as pool:
+            future = None
+            if reuse:
+                say("Dùng lại nhạc nền đã dựng ở lần chạy trước.")
+                timings["Dựng nhạc"] = time.perf_counter() - t0
+            elif overlap:
+                say("Đang dựng nhạc nền song song với hình ảnh ...")
+                future = pool.submit(build_bed)
+            else:
+                say("Đang dựng nhạc nền ...")
+                timings["Dựng nhạc"] = build_bed()
+            progress = _Progress()
+
+            def check_audio(frac, label):
+                if future and future.done():
+                    future.result()
+                progress(frac, label)
+
+            def wait_audio():
+                if future:
+                    if not future.done():
+                        say("Đang chờ nhạc nền hoàn tất trước khi ghép ...")
+                    timings["Dựng nhạc (song song)"] = future.result()
+
+            t0 = time.perf_counter()
+            try:
+                say(f"Đang dựng video {_fmt_hms(plan.total_s)} ({len(plan.items)} clip) ...")
+                render.render_plan(ff, plan, cache, lut, audio, out_mp4, work, backend,
+                                   on_progress=check_audio, cancel=cancel, timings=timings,
+                                   before_mux=wait_audio)
+            except BaseException:
+                cancel.set()
+                raise
+            timings["Dựng video (gồm ghép)"] = time.perf_counter() - t0
     except (KeyboardInterrupt, Cancelled):
         cancel.set()
         say("")
@@ -405,7 +510,7 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
         return EXIT_ERR
     if getattr(args, "no_usage", False):  # tools/dryrun_3h.py: engine test, never published
         say("Không ghi lịch sử dùng clip (chạy thử engine).")
-        shutil.rmtree(work, ignore_errors=True)
+        _clean_work(work)
         sources.remove_cache(settings, req.name, plan.items)
         say(f"KẾT QUẢ: ĐẠT. Thành phẩm trong {out_dir}")
         return EXIT_OK
@@ -415,7 +520,7 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
     except Exception as e:  # noqa: BLE001 - the video itself is finished and verified
         say(f"Cảnh báo: không ghi được lịch sử dùng clip vào {settings.history_dir} ({e}). "
             "Video vẫn ĐẠT, nhưng các video sau có thể chọn lại các clip này.")
-    shutil.rmtree(work, ignore_errors=True)
+    _clean_work(work)
     sources.remove_cache(settings, req.name, plan.items)
     say(f"KẾT QUẢ: ĐẠT. Thành phẩm trong {out_dir}")
     return EXIT_OK
@@ -494,12 +599,18 @@ def build_parser() -> argparse.ArgumentParser:
 
     s = sub.add_parser("plan", parents=[common], help="lập kế hoạch một video")
     s.add_argument("--name", required=True, help="tên video (cũng là tên thư mục xuất)")
-    s.add_argument("--topics", required=True, help='các chủ đề, cách nhau dấu phẩy: "A,B"')
+    topic_args = s.add_mutually_exclusive_group(required=True)
+    topic_args.add_argument("--topics", help='các chủ đề, cách nhau dấu phẩy: "A,B"')
+    topic_args.add_argument("--topics-json", help=argparse.SUPPRESS)
     s.add_argument("--theme", default="", help="mô tả chủ đề video")
     s.add_argument("--duration", default=None, help="thời lượng H:MM:SS (mặc định 3:00:00)")
     s.add_argument("--lut", default=None, help="file LUT .cube (tùy chọn)")
     s.add_argument("--music", required=True, help="thư mục nhạc")
     s.add_argument("-o", "--output", required=True, help="file kế hoạch .json để lưu")
+    s.add_argument("--intro-json", help=argparse.SUPPRESS)
+    s.add_argument("--lighting-json", help=argparse.SUPPRESS)
+    s.add_argument("--dissolve", type=float, default=1.0, choices=(.5, 1., 1.5),
+                   help="thời gian hòa tan giữa hai clip, tính bằng giây")
     s.add_argument("--no-beauty", action="store_true",
                    help="không xếp phần đẹp ở đầu: video chỉ gồm các lượt trộn (bản 2)")
     s.add_argument("--no-shared", action="store_true",

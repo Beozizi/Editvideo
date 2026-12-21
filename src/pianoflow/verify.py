@@ -36,7 +36,6 @@ from .sources import local_name
 from .spec import (
     BLACK_MAX_S,
     COLOR_UV_TOL,
-    DISSOLVE_S,
     DURATION_TOL_S,
     OUT_HEIGHT,
     OUT_WIDTH,
@@ -135,10 +134,11 @@ def verify_output(ff: FFmpeg, out_mp4: Path, plan: Plan, color_deltas: list[floa
                   vmaf_reference: tuple[Path, float] | None, *,
                   log: Callable[[str], None] | None = None,
                   timings: dict[str, float] | None = None) -> VerifyReport:
-    """log: stage lines (Vietnamese) before each long step; timings: seconds per step."""
+    """log: stage lines (Vietnamese) before each long step; timings: seconds per step.
+    color_deltas: the self-test's samples, judged again here so the report carries them."""
     say = log or (lambda m: None)
     timings = timings if timings is not None else {}
-    expected_s = float(plan.total_s or timeline_length(plan.items))
+    expected_s = float(plan.total_s or timeline_length(plan.items, plan.request.dissolve_s))
     fps = Fraction(plan.fps)
     expected_frames = round(expected_s * fps)
     msgs: list[str] = []
@@ -214,7 +214,7 @@ def write_report(report: VerifyReport, path: Path) -> None:
                      f"{yn(w <= COLOR_UV_TOL)}")
         lines.append("  các mẫu: " + ", ".join(f"{d:.2f}" for d in r.color_deltas))
     else:
-        lines.append("Màu: chưa đo")
+        lines.append("Màu: chưa đo (không có clip BT.709 để so GPU với CPU)")
     if r.vmaf is None:
         lines.append("VMAF: không đo")
     else:
@@ -264,6 +264,7 @@ _STATS = "format=yuv420p10le,signalstats,metadata=print"
 
 def _gpu_frame_uv(ff: FFmpeg, plan: Plan, idx: int, src: Path, t: float, lut: Path | None,
                   backend: Backend) -> tuple[float, float]:
+    # the colour path alone: no legacy normalisation and no lighting (gamma stays 1.0)
     item = replace(plan.items[idx], norm_brightness=0.0, norm_temperature_k=0.0)
     piece = SegPiece(idx, src, t, t + 1.0, False)
     fps = Fraction(plan.fps)
@@ -308,10 +309,10 @@ def color_selftest(ff: FFmpeg, plan: Plan, src_root: Path, lut: Path | None,
     """max(|dU|,|dV|) (10-bit) between the GPU filter and a CPU zscale+lut3d reference,
     for up to n plan items spread across the timeline (frame at the middle of each item).
 
-    Ruling R18: only sources tagged BT.709 (or untagged, which means BT.709) are sampled;
-    libplacebo and zscale gamut-map wide-gamut (e.g. P3) sources differently, so those
-    would fail the 2.0 tolerance without any real error. Returns [] when the plan has no
-    BT.709/untagged source (the caller reports the self-test as skipped)."""
+    Only sources tagged BT.709 (or untagged, which means BT.709) are sampled; libplacebo
+    and zscale gamut-map wide-gamut (e.g. P3) sources differently, so those would fail the
+    tolerance without any real error. Returns [] when the plan has no BT.709/untagged
+    source (the caller reports the self-test as skipped)."""
     items = plan.items
     if not items or n <= 0:
         return []
@@ -360,15 +361,16 @@ def _reference_window(plan: Plan, start_s: float, seconds: float) -> tuple[float
     if not items:
         raise VerifyError("Kế hoạch không có clip nào.")
     fps = Fraction(plan.fps)
-    total = timeline_length(items)
+    dissolve_s = plan.request.dissolve_s
+    total = timeline_length(items, dissolve_s)
     want = max(0.0, min(float(start_s), total - float(seconds)))
     want_f = want * float(fps)
     best: tuple[float, int, int, float] | None = None  # (penalty, f, idx, t0)
     t0 = 0.0
     for i, it in enumerate(items):
         length = it.src_out - it.src_in
-        lo = t0 + (DISSOLVE_S if i > 0 else 0.0)
-        hi = t0 + length - (DISSOLVE_S if i < len(items) - 1 else 0.0)
+        lo = t0 + (dissolve_s if i > 0 else 0.0)
+        hi = t0 + length - (dissolve_s if i < len(items) - 1 else 0.0)
         lo_f, hi_f = math.ceil(lo * float(fps) - 1e-6), math.floor(hi * float(fps) + 1e-6)
         if lo_f <= hi_f:
             f = int(min(max(round(want_f), lo_f), hi_f))
@@ -385,7 +387,7 @@ def _reference_window(plan: Plan, start_s: float, seconds: float) -> tuple[float
             pen = abs(f - want_f) + 1e6 * late + (1e5 if off_phase else 0.0)
             if best is None or pen < best[0]:
                 best = (pen, f, i, t0)
-        t0 += length - DISSOLVE_S
+        t0 += length - dissolve_s
     if best is None:
         raise VerifyError("Không có clip nào đủ dài để lấy mẫu VMAF.")
     _, f, idx, t0 = best
@@ -397,20 +399,21 @@ def _reference_segment(plan: Plan, src_root: Path, start: float, idx: int, cut: 
                        seconds: float) -> Segment:
     items = plan.items
     fps = Fraction(plan.fps)
-    t0 = sum((it.src_out - it.src_in) - DISSOLVE_S for it in items[:idx])
+    dissolve_s = plan.request.dissolve_s
+    t0 = sum((it.src_out - it.src_in) - dissolve_s for it in items[:idx])
     # piece 0 is a continuation, exactly as at a segment join of the real render
     start_f = round(start * fps)
     src_out0 = cut + continuation_len(items[idx], t0, start_f, fps)
     pieces = [SegPiece(idx, Path(src_root) / local_name(items[idx]), cut, src_out0, False)]
     end = src_out0 - cut  # output time (relative to start) where piece 0 ends
     j = idx
-    # the next item is visible from its dissolve start (end - DISSOLVE_S), not from end
-    while end - DISSOLVE_S < seconds + 1e-6 and j + 1 < len(items):
+    # the next item is visible from its dissolve start (end - dissolve_s), not from end
+    while end - dissolve_s < seconds + 1e-6 and j + 1 < len(items):
         j += 1
         it = items[j]
         pieces.append(SegPiece(j, Path(src_root) / local_name(it), it.src_in, it.src_out, True))
-        end += (it.src_out - it.src_in) - DISSOLVE_S
-    return Segment(0, pieces, float(Fraction(round(min(seconds, end) * fps)) / fps))
+        end += (it.src_out - it.src_in) - dissolve_s
+    return Segment(0, pieces, float(Fraction(round(min(seconds, end) * fps)) / fps), start_f)
 
 
 def render_vmaf_reference(ff: FFmpeg, plan: Plan, src_root: Path, lut: Path | None,

@@ -1,24 +1,30 @@
 """Join finished videos (minutes to many hours each) into one file.
 
-A video that is already in the format this machine's encoder writes is taken as it is: its
+In cut mode a video already in the format this machine's encoder writes is taken as it is: its
 picture and sound are copied, which costs minutes and no quality. Any other video is encoded
-once to that format first (the beauty part made in another program, say). The longest video
-sets picture size and frame rate, so the big one is the one that is never encoded again.
+once to that format first. The longest clip sets the frame size. Frame rate is selected
+by total running time at each exact rate.
+
+In dissolve mode each resumable part starts with the preceding clip's last frames
+mixed into the new clip. Only two inputs are open at a time, even with long playlists.
+The audio is mixed on the same frame grid, stored losslessly and encoded to AAC once.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
 from typing import Callable, Literal
 
 from .ffmpeg import Cancelled, FFmpeg, FFmpegError
-from .render import (OUTPUT_COLOUR_ARGS, detect_backend, moov_reserve_bytes, output_encoder_args,
+from .render import (OUTPUT_COLOUR_ARGS, count_frames, detect_backend, moov_reserve_bytes, output_encoder_args,
                      write_concat_list)
 from .spec import (AUDIO_BITRATE, AUDIO_CHANNELS, AUDIO_CODEC, AUDIO_RATE, OUT_BITRATE,
                    OUT_MAXRATE)
@@ -30,6 +36,7 @@ MARGIN_BYTES = 2 * 2**30      # kept free on the output drive
 JOIN_CHECK_S = 4.0            # seconds decoded on each side of a join after writing
 ENCODE_WEIGHT = 12.0          # an encoded second costs about this many copied seconds
 _MAX_BYTES_PER_S = 45_000_000 / 8 * 1.03 + 320_000 / 8
+_MIX_BYTES_PER_S = _MAX_BYTES_PER_S + AUDIO_RATE * AUDIO_CHANNELS * 4
 
 
 class JoinError(RuntimeError):
@@ -53,6 +60,8 @@ class VideoInfo:
     achannels: int
     ahash: str | None
     plain: bool                # picture first, then at most one sound track, nothing else
+    stamp: tuple = ()
+    video_duration: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -67,15 +76,35 @@ class Target:
 
 
 @dataclass(frozen=True)
+class Mix:
+    """A finished part excludes its outgoing overlap. Times are output frames."""
+    frames: int
+    start: int
+    previous: VideoInfo | None
+    tail_start: int
+    overlap: int
+
+
+@dataclass(frozen=True)
 class Step:
     info: VideoInfo
     video: str                 # copy | encode
     audio: str                 # copy | encode | silence
     why: tuple[str, ...]       # for the editor: why the file is not taken as it is
+    cached: Path | None = None
+    mix: Mix | None = None
 
     @property
     def untouched(self) -> bool:
         return self.video == "copy" and self.audio == "copy" and self.info.plain
+
+    def duration_s(self, target: Target) -> float:
+        return float(self.mix.frames / target.fps) if self.mix else self.info.duration
+
+    def space(self, target: Target) -> int:
+        if self.mix:
+            return int(self.duration_s(target) * _MIX_BYTES_PER_S)
+        return int(self.info.duration * _MAX_BYTES_PER_S) if self.video == "encode" else self.info.size
 
 
 @dataclass(frozen=True)
@@ -86,26 +115,36 @@ class JoinPlan:
     encode_s: float
     out_bytes: int
     work_bytes: int
+    transition_s: float = 0.0
+    overlaps: tuple[float, ...] = ()
 
 
 def _frac(f: Fraction) -> str:
     return f"{f.numerator}/{f.denominator}"
 
 
+def _stamp(p: Path) -> tuple:
+    s = p.stat()
+    return s.st_dev, s.st_ino, s.st_size, s.st_mtime_ns
+
+
 def probe(ff: FFmpeg, path: Path) -> VideoInfo:
     p = Path(path)
     try:
-        size = p.stat().st_size
+        stamp = _stamp(p)
+        size = stamp[2]
     except OSError:
         raise JoinError(f"Không mở được file: {p}") from None
     try:
         r = subprocess.run(
             [str(ff.ffprobe), "-v", "error", "-show_entries",
              "stream=index,codec_type,codec_name,profile,pix_fmt,width,height,r_frame_rate,"
-             "avg_frame_rate,sample_rate,channels,extradata_hash:format=duration",
+             "avg_frame_rate,sample_rate,channels,extradata_hash,duration:format=duration",
              "-show_data_hash", "md5", "-of", "json", str(p)],
             capture_output=True, text=True, encoding="utf-8", errors="replace",
             creationflags=_NO_WINDOW, timeout=300)
+        if stamp != _stamp(p):
+            raise JoinError(f"File thay đổi trong lúc kiểm tra: {p.name}. Hãy kiểm tra lại.")
         doc = json.loads(r.stdout or "{}")
         streams = doc.get("streams") or []
         duration = float((doc.get("format") or {}).get("duration") or 0.0)
@@ -128,6 +167,10 @@ def probe(ff: FFmpeg, path: Path) -> VideoInfo:
         raise JoinError(f"Không đọc được tốc độ khung hình của video: {p.name}")
     plain = (len(streams) == 1 + bool(a) and int(v.get("index", -1)) == 0
              and (a is None or int(a.get("index", -1)) == 1))
+    try:
+        video_duration = float(v.get("duration") or 0)
+    except (TypeError, ValueError):
+        video_duration = 0.0
     return VideoInfo(
         path=p, size=size, duration=duration, vcodec=str(v.get("codec_name") or ""),
         profile=str(v.get("profile") or ""), pix_fmt=str(v.get("pix_fmt") or ""),
@@ -136,12 +179,23 @@ def probe(ff: FFmpeg, path: Path) -> VideoInfo:
         acodec=str(a.get("codec_name") or "") if a else None,
         arate=int(a.get("sample_rate") or 0) if a else 0,
         achannels=int(a.get("channels") or 0) if a else 0,
-        ahash=str(a.get("extradata_hash") or "") if a else None, plain=plain)
+        ahash=str(a.get("extradata_hash") or "") if a else None, plain=plain, stamp=stamp,
+        video_duration=video_duration if video_duration > 0 else 0.0)
 
 
 def reference(infos: list[VideoInfo]) -> VideoInfo:
-    """The longest video: the others are brought to its picture size and frame rate."""
-    return max(infos, key=lambda i: i.duration)
+    """Keep the longest clip's size. Ties in total duration favour the longest clip's rate."""
+    longest = max(infos, key=lambda i: i.duration)
+    durations: dict[Fraction, float] = {}
+    for i in infos:
+        durations[i.fps] = durations.get(i.fps, 0.0) + i.duration
+    fps = max(durations, key=lambda f: (durations[f], f == longest.fps, f))
+    matching = [i for i in infos if (i.width, i.height, i.fps) ==
+                (longest.width, longest.height, fps)]
+    if matching:
+        return max(matching, key=lambda i: i.duration)
+    # The encoder sample must not try to match setup data from a different rate.
+    return replace(longest, fps=fps, vhash="", vcodec="")
 
 
 def _video_why(i: VideoInfo, t: Target) -> list[str]:
@@ -160,16 +214,48 @@ def _video_why(i: VideoInfo, t: Target) -> list[str]:
 def _audio_mode(i: VideoInfo, t: Target) -> tuple[str, list[str]]:
     if i.acodec is None:
         return "silence", ["không có tiếng: thêm một đường tiếng im lặng"]
-    if (i.acodec, i.arate, i.achannels) != (AUDIO_CODEC, AUDIO_RATE, AUDIO_CHANNELS) \
-            or i.ahash != t.ahash:
+    if (i.acodec, i.arate, i.achannels) != (AUDIO_CODEC, AUDIO_RATE, AUDIO_CHANNELS):
         return "encode", [f"tiếng {i.acodec} {i.arate} Hz {i.achannels} kênh, cần AAC "
                           f"{AUDIO_RATE} Hz {AUDIO_CHANNELS} kênh"]
+    if i.ahash != t.ahash:
+        return "encode", ["Thông số AAC cùng tần số và số kênh, nhưng cấu hình giải mã khác. "
+                          "Cần mã hóa lại tiếng để ghép."]
     return "copy", []
 
 
-def plan_join(infos: list[VideoInfo], target: Target) -> JoinPlan:
+def _plan_mix(infos: list[VideoInfo], target: Target, transition_s: float) -> JoinPlan:
+    fps = target.fps
+    frames = [round((i.video_duration or i.duration) * fps) for i in infos]
+    wanted = round(transition_s * fps)
+    # In a short middle clip, the incoming and outgoing dissolves must not overlap.
+    fades = [min(wanted, a // 2, b // 2) for a, b in zip(frames, frames[1:])]
+    if min(fades) < 2:
+        raise JoinError("Video quá ngắn để chuyển cảnh. Hãy chọn cắt thẳng hoặc dùng đoạn dài hơn.")
+    steps = []
+    start = 0
+    for k, i in enumerate(infos):
+        overlap = fades[k-1] if k else 0
+        duration = frames[k] - (fades[k] if k < len(fades) else 0)
+        mix = Mix(duration, start, infos[k-1] if k else None,
+                  frames[k-1] - overlap if k else 0, overlap)
+        why = ["chuyển cảnh và hòa âm ở điểm nối"]
+        if not i.acodec:
+            why.append("nguồn không có tiếng, thêm khoảng lặng")
+        steps.append(Step(i, "encode", "encode" if i.acodec else "silence", tuple(why), mix=mix))
+        start += duration
+    total = float(start / fps)
+    return JoinPlan(target, steps, total, total, int(total * _MAX_BYTES_PER_S),
+                    sum(st.space(target) for st in steps), transition_s,
+                    tuple(float(n / fps) for n in fades))
+
+
+def plan_join(infos: list[VideoInfo], target: Target, transition_s: float = 0.0) -> JoinPlan:
     if len(infos) < 2:
         raise JoinError("Cần ít nhất hai video để ghép.")
+    if type(transition_s) not in (float, int) or transition_s not in (0, 0.5, 1):
+        raise JoinError("Thời lượng chuyển cảnh không hợp lệ.")
+    if transition_s:
+        return _plan_mix(infos, target, transition_s)
     steps: list[Step] = []
     out_bytes = work_bytes = 0
     for i in infos:
@@ -180,7 +266,7 @@ def plan_join(infos: list[VideoInfo], target: Target) -> JoinPlan:
             why.append("file có thêm đường dữ liệu khác: chép lại chỉ lấy hình và tiếng")
         st = Step(i, "encode" if v_why else "copy", audio, tuple(why))
         steps.append(st)
-        size = int(i.duration * _MAX_BYTES_PER_S) if st.video == "encode" else i.size
+        size = st.space(target)
         out_bytes += size
         if not st.untouched:
             work_bytes += size
@@ -244,8 +330,59 @@ def _encode_tail(size: tuple[int, int], t: Target, backend: JoinBackend) -> list
             *_video_encoder(backend, t.fps), *OUTPUT_COLOUR_ARGS]
 
 
+def _mix_args(st: Step, t: Target, backend: JoinBackend, dst: Path) -> list[str]:
+    m = st.mix
+    assert m is not None
+    args = _hw_init(backend)
+    filters = []
+    fps = t.fps
+
+    def samples(n: int) -> int:
+        return round(n * AUDIO_RATE / fps)
+
+    def source(index: int, info: VideoInfo, frames: int, length: int, seek: int) -> None:
+        if seek:
+            args.extend(["-ss", f"{float(seek / fps):.8f}"])
+        args.extend(["-t", f"{float(frames / fps) + 0.25:.8f}", "-i", str(info.path)])
+        # xfade accepts software video on CPU/NVENC and Vulkan frames on Vulkan.
+        chain = _video_filter((info.width, info.height), t,
+                              "vulkan" if backend == "vulkan" else "cpu")
+        filters.append(f"[{index}:v:0]setpts=PTS-STARTPTS,{chain},setsar=1,"
+                       f"tpad=stop_mode=clone:stop=2,trim=end_frame={frames},"
+                       f"settb={_frac(1 / fps)},setpts=N[v{index}]")
+        audio = (f"[{index}:a:0]aresample={AUDIO_RATE}:first_pts=0" if info.acodec
+                 else f"anullsrc=r={AUDIO_RATE}:cl=stereo")
+        filters.append(f"{audio},aformat=sample_fmts=fltp:channel_layouts=stereo,"
+                       f"apad=whole_len={length},atrim=end_sample={length},asetpts=N/SR/TB[a{index}]")
+
+    # Round absolute boundaries, not clip durations, to avoid accumulating
+    # sub-sample timing errors on long 23.976 and 29.97 fps playlists.
+    audio_len = samples(m.start + m.frames) - samples(m.start)
+    source(0, st.info, m.frames, audio_len, 0)
+    video, sound = "v0", "a0"
+    if m.previous:
+        fade_samples = samples(m.start + m.overlap) - samples(m.start)
+        source(1, m.previous, m.overlap, fade_samples, m.tail_start)
+        xf = "xfade_vulkan" if backend == "vulkan" else "xfade"
+        filters.append(f"[v1][v0]{xf}=transition=fade:duration={float(m.overlap / fps):.8f}:offset=0[vx]")
+        filters.append(f"[a1][a0]acrossfade=ns={fade_samples}:c1=tri:c2=tri[ax]")
+        video, sound = "vx", "ax"
+    tail = {"vulkan": f"setparams=chroma_location={t.chroma}",
+            "cuda_cpu": f"format=p010le,{_pin_tags(t.chroma)},hwupload_cuda",
+            "cpu": f"format=yuv420p10le,{_pin_tags(t.chroma)}"}[backend]
+    filters.append(f"[{video}]trim=end_frame={m.frames},setpts=N,{tail}[picture]")
+    # ALAC in each part has no AAC priming/padding. The final mux transcodes
+    # the continuous audio stream once, retaining video by stream copy.
+    return [*args, "-filter_complex", ";".join(filters), "-map", "[picture]", "-map", f"[{sound}]",
+            "-r", _frac(fps), *_video_encoder(backend, fps), *OUTPUT_COLOUR_ARGS,
+            "-c:a", "alac", "-sample_fmt", "s32p", "-ar", str(AUDIO_RATE), "-ac", "2",
+            "-movie_timescale", str(fps.numerator), "-map_metadata", "-1", "-f", "mp4", str(dst)]
+
+
 def step_args(st: Step, t: Target, backend: JoinBackend, dst: Path) -> list[str]:
     """One file brought to the target format: only what differs is encoded."""
+    if st.mix:
+        return _mix_args(st, t, backend, dst)
     i = st.info
     args = _hw_init(backend) if st.video == "encode" else []
     args += ["-i", str(i.path)]
@@ -261,7 +398,7 @@ def step_args(st: Step, t: Target, backend: JoinBackend, dst: Path) -> list[str]
 
 def _sample(ff: FFmpeg, backend: JoinBackend, t: Target, workdir: Path) -> Target:
     """One second encoded the way a file is brought to ``t``: what the encoder writes."""
-    sample = Path(workdir) / "_mau-chuan.mp4"
+    sample = _temporary(Path(workdir), ".mp4")
     try:
         ff.run([*_hw_init(backend), "-f", "lavfi", "-t", "1", "-i",
                 f"color=c=black:s={t.width}x{t.height}:r={_frac(t.fps)}",
@@ -304,6 +441,11 @@ def _unlink(p: Path) -> None:
 
 
 def _same_file(a: Path, b: Path) -> bool:
+    try:
+        if a.samefile(b):
+            return True
+    except OSError:
+        pass
     return os.path.normcase(str(Path(a).resolve())) == os.path.normcase(str(Path(b).resolve()))
 
 
@@ -332,14 +474,110 @@ def check_room(plan: JoinPlan, out: Path, workdir: Path) -> None:
 
 
 def _fits(got: VideoInfo, st: Step, t: Target) -> bool:
+    if st.mix:
+        return (got.vhash == t.vhash and got.acodec == "alac" and got.plain
+                and (got.width, got.height, got.fps) == (t.width, t.height, t.fps)
+                and (got.arate, got.achannels) == (AUDIO_RATE, AUDIO_CHANNELS)
+                and abs(got.duration - st.duration_s(t)) < 0.05)
     return (got.vhash == t.vhash and got.ahash == t.ahash and got.plain
             and (got.width, got.height, got.fps) == (t.width, t.height, t.fps)
             and abs(got.duration - st.info.duration) <= 0.5)
 
 
+def _temporary(folder: Path, suffix: str, prefix: str = "hm-") -> Path:
+    fd, name = tempfile.mkstemp(dir=folder, prefix=prefix, suffix=suffix)
+    os.close(fd)
+    return Path(name)
+
+
+KEY_CACHE_MAX = 512
+
+
+def _source_key(st: Step, t: Target, backend: JoinBackend,
+                cache: dict[tuple, str] | None = None) -> str:
+    """Match the source, not its playlist position. Bound reads on large NAS files.
+
+    cache (the app's repeated checks while the editor types): keys already computed for
+    the same file, stamp and encode settings are reused instead of reading the file
+    again. The join itself passes none, so it always samples the file."""
+    i = st.info
+    path = i.path
+    try:
+        stamp = _stamp(path)
+        if i.stamp and stamp != i.stamp:
+            raise JoinError(f"Video nguồn đã thay đổi: {path.name}. Hãy kiểm tra lại.")
+        args = step_args(st, t, backend, Path("output.mp4"))[:-1]
+        fields = [1, str(path.resolve()), stamp, t.vhash, t.ahash, t.chroma, backend, args]
+        prev_key = ""
+        if st.mix and st.mix.previous:
+            # The incoming dissolve depends on the preceding original as well.
+            prev = replace(st, info=st.mix.previous, mix=None)
+            prev_key = _source_key(prev, t, backend, cache)
+        memo = (json.dumps(fields, ensure_ascii=True), prev_key)
+        if cache is not None and memo in cache:
+            return cache[memo]
+        key = hashlib.sha256(memo[0].encode())
+        if prev_key:
+            key.update(prev_key.encode())
+        # Detect replacements even if a copy retained the timestamp and size.
+        block = 128 * 1024
+        with path.open("rb") as f:
+            for pos in sorted({0, max(0, (i.size-block)//2), max(0, i.size-block)}):
+                f.seek(pos)
+                key.update(f.read(block))
+        digest = key.hexdigest()[:32]
+        if cache is not None:
+            if len(cache) >= KEY_CACHE_MAX:
+                cache.clear()
+            cache[memo] = digest
+        return digest
+    except OSError as e:
+        raise JoinError(f"Không đọc được nguồn {path}: {e}") from e
+
+
+def _cached(ff: FFmpeg, workdir: Path, key: str, st: Step, target: Target,
+            protected: set[Path]) -> Path | None:
+    # Only an encoder that completed and passed validation creates the receipt.
+    # Never infer provenance from legacy chuan-NN.mp4 files or decoder tags alone.
+    for receipt in workdir.glob(f"hm-{key}-*.json"):
+        dst = receipt.with_suffix(".mp4")
+        try:
+            if (receipt.is_symlink() or dst.is_symlink() or dst.resolve() in protected
+                    or receipt.resolve() in protected or receipt.stat().st_size > 1024):
+                continue
+            data = json.loads(receipt.read_text(encoding="utf-8"))
+            if data == {"source": key, "file": list(_stamp(dst))} and _fits(probe(ff, dst), st, target):
+                return dst
+        except (OSError, ValueError, JoinError):
+            continue
+    return None
+
+
+def resume_plan(ff: FFmpeg, plan: JoinPlan, out: Path, workdir: Path,
+                backend: JoinBackend, key_cache: dict[tuple, str] | None = None) -> JoinPlan:
+    """Recompute from the inputs so repeat checks never subtract the same clip twice.
+    key_cache: see _source_key (only the app's checks pass one)."""
+    t = plan.target
+    base = plan_join([s.info for s in plan.steps], t, plan.transition_s)
+    if not workdir.is_dir():
+        return base
+    protected = {out.resolve(), *(s.info.path.resolve() for s in base.steps)}
+    steps = []
+    need = base.work_bytes
+    for st in base.steps:
+        if not st.untouched:
+            dst = _cached(ff, workdir, _source_key(st, t, backend, key_cache), st, t, protected)
+            if dst:
+                need -= st.space(t)
+                st = replace(st, cached=dst)
+        steps.append(st)
+    return replace(base, steps=steps, work_bytes=need, encode_s=sum(
+        s.duration_s(t) for s in steps if not s.cached and s.video == "encode"))
+
+
 def join(ff: FFmpeg, plan: JoinPlan, out: Path, workdir: Path, backend: JoinBackend, *,
          on_progress: Callable[[float, str], None] | None = None,
-         cancel: threading.Event | None = None) -> None:
+         cancel: threading.Event | None = None, overwrite: bool = False) -> None:
     """Write the joined video to ``out``. Files brought to the target format are kept in
     ``workdir`` until the join is done, so a stopped join does not encode them again."""
     out, workdir, t = Path(out), Path(workdir), plan.target
@@ -347,13 +585,18 @@ def join(ff: FFmpeg, plan: JoinPlan, out: Path, workdir: Path, backend: JoinBack
         raise JoinError("File xuất trùng với một video nguồn. Hãy chọn tên file xuất khác.")
     if cancel is not None and cancel.is_set():
         raise Cancelled()
+    original = _stamp(out) if out.exists() else None
+    if original is not None and not overwrite:
+        raise JoinError("File xuất đã tồn tại. Hãy xác nhận ghi đè hoặc chọn tên khác.")
+    plan = resume_plan(ff, plan, out, workdir, backend)
+    check_room(plan, out, workdir)
     workdir.mkdir(parents=True, exist_ok=True)
     out.parent.mkdir(parents=True, exist_ok=True)
 
     def cost(st: Step) -> float:
-        if st.untouched:
+        if st.untouched or st.cached:
             return 0.0
-        return st.info.duration * (ENCODE_WEIGHT if st.video == "encode" else 1.0)
+        return st.duration_s(t) * (ENCODE_WEIGHT if st.video == "encode" else 1.0)
 
     n = len(plan.steps)
     check_cost = 2 * JOIN_CHECK_S * n
@@ -365,49 +608,62 @@ def join(ff: FFmpeg, plan: JoinPlan, out: Path, workdir: Path, backend: JoinBack
             on_progress(min(0.999, (done + part * frac_of) / total), msg)
 
     parts: list[Path] = []
+    owned: set[Path] = set()
     for k, st in enumerate(plan.steps):
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
         if st.untouched:
             parts.append(st.info.path)
             continue
-        dst = workdir / f"chuan-{k + 1:02d}.mp4"
+        if st.cached:
+            tell(0, 0, f"Dùng lại đoạn đã kiểm tra: {st.info.path.name}")
+            parts.append(st.cached)
+            owned.add(st.cached)
+            continue
+        key = _source_key(st, t, backend)
+        dst = _temporary(workdir, ".mp4", f"hm-{key}-")
         verb = "Đang mã hóa lại" if st.video == "encode" else "Đang chép lại"
+        if st.mix:
+            verb = "Đang dựng chuyển cảnh và âm thanh cho"
         msg = f"{verb} {st.info.path.name} ({k + 1}/{n})"
-        reuse = False
-        if dst.is_file():
-            try:
-                reuse = _fits(probe(ff, dst), st, t)
-            except JoinError:
-                reuse = False
-        if not reuse:
-            part = dst.with_name(dst.stem + ".part.mp4")
-            _unlink(part)
-            try:
-                ff.run(step_args(st, t, backend, part), duration_s=st.info.duration,
-                       on_progress=lambda f, c=cost(st), m=msg: tell(f, c, m), cancel=cancel)
-                os.replace(part, dst)
-            except FFmpegError as e:
-                raise JoinError(f"Không chuẩn hóa được {st.info.path.name}: {e}\n"
-                                f"{e.stderr_tail}") from e
-            finally:
-                _unlink(part)
+        try:
+            ff.run(step_args(st, t, backend, dst), duration_s=st.duration_s(t),
+                   on_progress=lambda f, c=cost(st), m=msg: tell(f, c, m), cancel=cancel)
+            if _source_key(st, t, backend) != key:
+                raise JoinError(f"Video nguồn đã thay đổi lúc mã hóa: {st.info.path.name}.")
+            if st.mix and count_frames(ff, dst) != st.mix.frames:
+                raise JoinError(f"Số khung hình của đoạn ghép không khớp: {st.info.path.name}.")
             if not _fits(probe(ff, dst), st, t):
                 raise JoinError(f"{st.info.path.name} sau khi mã hóa lại vẫn không khớp định "
                                 "dạng với các video còn lại, không ghép được.")
+            with dst.with_suffix(".json").open("x", encoding="utf-8") as receipt:
+                json.dump({"source": key, "file": _stamp(dst)}, receipt)
+            owned.add(dst)
+        except FFmpegError as e:
+            raise JoinError(f"Không chuẩn hóa được {st.info.path.name}: {e}\n"
+                            f"{e.stderr_tail}") from e
+        finally:
+            if dst not in owned:
+                _unlink(dst)
         done += cost(st)
         parts.append(dst)
 
-    lst = workdir / "ghep.txt"
-    write_concat_list(parts, lst)
-    part = out.with_name(out.stem + ".part.mp4")
-    _unlink(part)
-    base = ["-f", "concat", "-safe", "0", "-i", str(lst), "-map", "0:v:0", "-map", "0:a:0",
-            "-c", "copy", "-map_metadata", "-1"]
+    if cancel is not None and cancel.is_set():
+        raise Cancelled()
+    part = _temporary(out.parent, ".mp4")
+    lst = None
     msg = f"Đang ghép {n} video thành một file"
 
     def copying(f: float) -> None:
         tell(f, plan.total_s, msg)
 
     try:
+        lst = _temporary(workdir, ".txt")
+        write_concat_list(parts, lst)
+        codecs = (["-c:v", "copy", "-af", "asetpts=N/SR/TB", *_AUDIO_ENCODE]
+                  if plan.transition_s else ["-c", "copy"])
+        base = ["-f", "concat", "-safe", "0", "-i", str(lst), "-map", "0:v:0", "-map", "0:a:0",
+                *codecs, "-map_metadata", "-1"]
         try:
             # room for the index at the start: the file is written once (see render)
             reserve = moov_reserve_bytes(round(plan.total_s * t.fps), plan.total_s)
@@ -416,17 +672,37 @@ def join(ff: FFmpeg, plan: JoinPlan, out: Path, workdir: Path, backend: JoinBack
         except FFmpegError as e:
             if "moov" not in (e.stderr_tail or "").lower():
                 raise
-            _unlink(part)
             ff.run([*base, "-movflags", "+faststart", str(part)], duration_s=plan.total_s,
                    on_progress=copying, cancel=cancel)
         done += plan.total_s
         _check(ff, plan, part, lambda f: tell(f, check_cost, "Đang kiểm tra các chỗ nối"), cancel)
-        os.replace(part, out)
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        if any(s.info.stamp and _stamp(s.info.path) != s.info.stamp for s in plan.steps):
+            raise JoinError("Video nguồn đã thay đổi trong khi ghép. Hãy kiểm tra lại.")
+        if original is None:
+            # Windows rename refuses to overwrite a file created during a long encode.
+            if os.name == "nt":
+                os.rename(part, out)
+            else:
+                os.link(part, out)
+        elif not out.exists() or _stamp(out) != original:
+            raise JoinError("File đích đã thay đổi trong khi ghép. Hãy chọn tên khác.")
+        else:
+            os.replace(part, out)
     except FFmpegError as e:
         raise JoinError(f"Lỗi khi ghép các video: {e}\n{e.stderr_tail}") from e
     finally:
         _unlink(part)
-    shutil.rmtree(workdir, ignore_errors=True)
+        if lst:
+            _unlink(lst)
+    for dst in owned:
+        _unlink(dst.with_suffix(".json"))
+        _unlink(dst)
+    try:
+        workdir.rmdir()
+    except OSError:
+        pass  # Other projects, older versions and user files are never recursively removed.
     if on_progress:
         on_progress(1.0, "Xong")
 
@@ -436,14 +712,19 @@ def _check(ff: FFmpeg, plan: JoinPlan, path: Path, on_progress: Callable[[float]
     """The written file has the expected length and decodes cleanly across every join."""
     got = probe(ff, path)
     slack = 0.5 + 0.2 * len(plan.steps)
+    if plan.transition_s:
+        slack = max(0.05, 1 / float(plan.target.fps))
+        if (got.acodec != AUDIO_CODEC or got.arate != AUDIO_RATE or got.achannels != AUDIO_CHANNELS
+                or count_frames(ff, path) != round(plan.total_s * plan.target.fps)):
+            raise JoinError("File ghép thiếu âm thanh hoặc sai số khung hình. Hãy kiểm tra các nguồn.")
     if abs(got.duration - plan.total_s) > slack:
         raise JoinError(f"File ghép dài {got.duration:.1f} giây, phải là {plan.total_s:.1f} giây. "
                         "Có video nguồn bị hỏng hoặc bị đổi trong lúc ghép.")
     at = 0.0
     joins = []
-    for st in plan.steps[:-1]:
-        at += st.info.duration
-        joins.append(at)
+    for k, st in enumerate(plan.steps[:-1]):
+        at += st.duration_s(plan.target)
+        joins.append(at + (plan.overlaps[k] / 2 if plan.overlaps else 0.0))
     for k, at in enumerate(joins):
         start = max(0.0, at - JOIN_CHECK_S)
         err = ff.run(["-v", "error", "-ss", f"{start:.3f}", "-t", f"{2 * JOIN_CHECK_S:.3f}",

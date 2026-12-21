@@ -3,15 +3,16 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Render Video HM · Dựng video</title>
+<title>Render Video HM · Team</title>
 <link rel="stylesheet" href="/static/style.css">
+<link rel="stylesheet" href="/static/lighting.css">
 </head>
 <body data-quit-text="Đóng ứng dụng dựng video? Nếu đang dựng dở, video sẽ dừng lại; lần sau bấm Dựng video để làm tiếp.">
 <div class="shell">
-  <aside class="sidebar">
+  <aside class="sidebar render-sidebar">
     <div class="brand">
       <span class="brand-mark"><svg viewBox="0 0 24 24"><path d="M5 5v14M10 5v9M14 5v9M19 5v14M5 19h14"/></svg></span>
-      <span><span id="brand-name">Render Video HM</span><small>Dựng video</small></span>
+      <span><span id="brand-name">Render Video HM</span><small>Team</small></span>
     </div>
     <button class="btn primary block" id="new-video"><i data-ic="plus"></i> Dựng video mới</button>
     <div class="nav">
@@ -42,15 +43,15 @@
 
       <!-- ============ Dựng video ============ -->
       <section class="view active" id="view-make">
-        <div class="note warn" id="setup-note" style="display:none">Lần đầu dùng: hãy mở <b>Cài đặt</b> và khai thư mục footage trên NAS và thư mục xuất video.</div>
-        <div class="note warn" id="lib-note" style="display:none">Không mở được thư mục footage trên NAS. Kiểm tra ổ mạng và phần <b>Cài đặt</b>, rồi bấm “Cập nhật danh sách thư mục”.</div>
+        <div class="note warn" id="setup-note" style="display:none">Mở <b>Cài đặt</b> để chọn thư mục xuất video và ít nhất một nguồn footage.</div>
+        <div class="note warn" id="lib-note" role="status" hidden></div>
         <div class="stats">
           <div class="stat"><div class="label">Thư mục footage</div><div class="value" id="st-topics">–</div>
-            <div class="foot">Trong thư mục footage trên NAS</div><div class="sub">Chọn ở bảng bên dưới</div></div>
+            <div class="foot" id="st-roots">Từ các nguồn đã chọn</div><div class="sub">Chọn ở bảng bên dưới</div></div>
           <div class="stat"><div class="label">Clip sẵn sàng</div><div class="value" id="st-clips">–</div>
             <div class="foot">Đã chấm điểm, dùng được để dựng</div><div class="sub">Các thư mục đã quét</div></div>
           <div class="stat"><div class="label">Tổng footage</div><div class="value" id="st-footage">–</div>
-            <div class="foot">Giờ : phút : giây</div><div class="sub">Không lặp clip trong một video</div></div>
+            <div class="foot">Giờ : phút : giây</div><div class="sub">Có thể trộn lại theo lượt</div></div>
           <div class="stat"><div class="label">Thư mục đã quét</div><div class="value" id="st-catalog">–</div>
             <div class="foot">Quét khi lập timeline</div><div class="sub">Lần đầu mỗi thư mục phải chấm điểm</div></div>
         </div>
@@ -108,13 +109,23 @@
           <div class="card">
             <div class="card-head"><h2>Thông tin video</h2><p>Điền xong bấm Lập timeline. Bạn sẽ duyệt thứ tự clip và nhạc trước khi dựng.</p></div>
             <div class="card-body">
-              <p class="muted" id="v2-note" style="display:none;margin:0 0 14px"><b>Bản 2:</b> video không có phần đẹp ở đầu, chỉ gồm các lượt trộn. Phần đẹp bạn dựng riêng, rồi nối hai video bằng tool “Join Video HM”. Thời lượng nhập ở đây là độ dài phần tool dựng.</p>
               <div class="field"><label for="f-name">Tên video</label>
                 <input class="input" id="f-name" placeholder="Ví dụ: Thụy Sĩ mùa đông" autocomplete="off">
                 <span class="hint">Cũng là tên thư mục và tên file xuất ra.</span></div>
+              <div class="field beauty-mode">
+                <div class="row-between">
+                  <label for="f-beauty">Phần đẹp <span id="beauty-state"></span></label>
+                  <div class="switch">
+                    <input type="checkbox" role="switch" id="f-beauty" aria-label="Phần đẹp" aria-describedby="beauty-note" disabled>
+                    <span aria-hidden="true"></span>
+                  </div>
+                </div>
+                <span class="hint" id="beauty-note" aria-live="polite"></span>
+              </div>
+              <div id="intro-main" class="intro-editor" hidden></div>
               <div class="field"><label for="f-theme">Mô tả chủ đề (không bắt buộc)</label>
                 <input class="input" id="f-theme" placeholder="Ví dụ: núi tuyết yên bình" autocomplete="off">
-                <span class="hint">Giúp chọn clip hợp nội dung cho 15 phút mở đầu.</span></div>
+                <span class="hint">Giúp chọn clip phù hợp với nội dung video.</span></div>
               <div class="field"><label for="f-duration">Thời lượng</label>
                 <input class="input" id="f-duration" value="3:00:00" autocomplete="off">
                 <div class="chips">
@@ -123,13 +134,22 @@
                   <button class="chip" data-dur="2:00:00">2 giờ</button>
                   <button class="chip" data-dur="3:00:00">3 giờ</button>
                 </div></div>
+              <div class="field"><label for="f-dissolve">Chuyển cảnh giữa clip</label>
+                <select class="input" id="f-dissolve">
+                  <option value="0.5">Hòa tan nhanh · 0,5 giây</option>
+                  <option value="1" selected>Hòa tan · 1 giây</option>
+                  <option value="1.5">Hòa tan chậm · 1,5 giây</option>
+                </select>
+                <span class="hint">Hai cảnh chồng hình rồi chuyển dần sang nhau, kể cả giữa các lượt trộn. Muốn đổi thời lượng, cần lập lại timeline.</span></div>
               <div class="field"><label for="f-music">Thư mục nhạc</label>
-                <div class="with-btn"><input class="input" id="f-music" placeholder="D:\Nhac\Piano" autocomplete="off">
+                <div class="with-btn"><input class="input" id="f-music" placeholder="Chọn thư mục chứa nhạc" autocomplete="off">
                   <button class="btn" id="pick-music">Chọn…</button></div></div>
+              <div class="field lighting" id="f-lighting"></div>
               <div class="field"><label for="f-lut">LUT màu (không bắt buộc)</label>
                 <div class="with-btn"><input class="input" id="f-lut" placeholder="File .cube" autocomplete="off">
-                  <button class="btn" id="pick-lut">Chọn…</button></div></div>
-              <button class="btn primary lg block" id="start"><i data-ic="grid"></i> Lập timeline</button>
+                  <button class="btn" id="pick-lut">Chọn…</button></div>
+                <span class="hint">Để trống nếu chỉ chỉnh ánh sáng hoặc muốn giữ màu gốc.</span></div>
+              <button class="btn primary lg block" id="start" disabled><i data-ic="grid"></i> Lập timeline</button>
             </div>
           </div>
 
@@ -139,7 +159,7 @@
               <button class="btn sm ghost" id="clear-topics">Bỏ chọn hết</button>
             </div>
             <div class="card-body">
-              <div class="field"><input class="input" id="topic-search" placeholder="Tìm thư mục…" autocomplete="off"></div>
+              <div class="field"><input class="input" id="topic-search" placeholder="Tìm theo thư mục, ổ đĩa hoặc đường dẫn…" aria-label="Tìm thư mục footage" autocomplete="off"></div>
               <div class="table-wrap scroll">
                 <table>
                   <thead><tr><th class="check"></th><th>Thư mục</th><th class="num">Số clip</th><th class="num">Thời lượng</th></tr></thead>
@@ -170,8 +190,18 @@
             <div class="card-body">
               <div class="facts" id="rv-facts"></div>
               <div class="notes" id="rv-notes"></div>
+              <div class="premiere" id="rv-card-intro" style="display:none">
+                <div><b id="rv-intro-summary">Chữ và logo intro</b>
+                  <span id="rv-intro-detail"></span></div>
+                <button class="btn" id="rv-edit-intro">Sửa intro</button>
+              </div>
               <div class="premiere">
-                <div><b>Chỉnh trong Premiere</b>
+                <div><b id="rv-lighting-summary">Ánh sáng footage</b>
+                  <span id="rv-lighting-detail"></span></div>
+                <button class="btn" id="rv-edit-lighting">Chỉnh ánh sáng</button>
+              </div>
+              <div class="premiere">
+                <div><b>Chỉnh toàn bộ timeline trong Premiere</b>
                   <span>Xuất timeline này ra file XML, mở trong Premiere để đổi thứ tự clip, cắt clip, xếp nhạc và chỗ nối. Xong thì trong Premiere chọn File › Export › Final Cut Pro XML, rồi nhập file đó vào đây để dựng bằng GPU.</span></div>
                 <div class="row-gap">
                   <button class="btn" id="rv-export"><i data-ic="file"></i> 1. Xuất XML cho Premiere</button>
@@ -259,20 +289,35 @@
       <!-- ============ Cài đặt ============ -->
       <section class="view" id="view-settings">
         <div class="card" style="max-width:720px">
-          <div class="card-head"><h2>Cài đặt máy render</h2><p>Chỉ cần khai một lần.</p></div>
+          <div class="card-head"><h2>Cài đặt máy render</h2><p>Chọn nơi xuất video và một hoặc nhiều nguồn footage. Hai thư mục tạm có thể để trống.</p></div>
           <div class="card-body">
             <div class="field"><label for="s-output">Thư mục xuất video</label>
-              <div class="with-btn"><input class="input" id="s-output" placeholder="D:\RenderVideoHM\Video" autocomplete="off">
+              <div class="with-btn"><input class="input" id="s-output" placeholder="Chọn nơi lưu video trên máy này" autocomplete="off">
                 <button class="btn" id="pick-output">Chọn…</button></div>
               <span class="hint">Nên là ổ SSD, còn trống ít nhất 130 GB cho một video 3 giờ.</span></div>
-            <div class="field"><label for="s-library">Thư mục footage trên NAS</label>
-              <div class="with-btn"><input class="input" id="s-library" placeholder="W:\4K Piano" autocomplete="off">
-                <button class="btn" id="pick-library">Chọn…</button></div>
-              <span class="hint">Thư mục chứa các thư mục footage (mỗi thư mục con là một chủ đề để chọn khi dựng), ví dụ <b>W:\4K Piano</b>. App chỉ đọc thư mục này, không ghi gì vào đó.</span></div>
+            <div class="field">
+              <div class="row-between library-head">
+                <label for="s-library">Thư mục footage</label>
+                <button class="btn sm" id="add-library"><i data-ic="plus"></i> Thêm nguồn footage</button>
+              </div>
+              <div id="library-roots">
+                <div class="with-btn library-row">
+                  <input class="input" id="s-library" placeholder="Chọn hoặc dán đường dẫn trên máy hay NAS" autocomplete="off" spellcheck="false">
+                  <button class="btn browse-root" id="pick-library">Chọn…</button>
+                  <button class="btn ghost danger remove-root" title="Bỏ khỏi danh sách, giữ nguyên file gốc">Bỏ</button>
+                </div>
+              </div>
+              <span class="hint">Mỗi dòng là một thư mục cha, có thể ở các ổ khác nhau hoặc trên NAS. Mỗi thư mục con là một chủ đề. Bỏ nguồn khỏi danh sách vẫn giữ nguyên file gốc.</span>
+              <div class="note warn" id="settings-lib-note" role="status" hidden></div>
+            </div>
             <div class="field"><label for="s-cache">Thư mục chứa nguồn tạm</label>
-              <div class="with-btn"><input class="input" id="s-cache" placeholder="Để trống: thư mục _nguon-tam trong thư mục xuất video" autocomplete="off">
+              <div class="with-btn"><input class="input" id="s-cache" placeholder="Để trống để dùng thư mục _nguon-tam" autocomplete="off">
                 <button class="btn" id="pick-cache">Chọn…</button></div>
-              <span class="hint">Khi bấm Dựng video, app chép file gốc của video từ NAS về đây rồi mới dựng; dựng xong và ĐẠT thì tự xóa. Cần ổ nhanh, còn trống khoảng 60–140 GB cho mỗi giờ footage (footage ProRes nặng nhất).</span></div>
+              <span class="hint">Khi bấm Dựng video, app chép file gốc vào đây và tự xóa bản tạm khi video đạt kiểm tra. Cần ổ nhanh, còn trống khoảng 60–140 GB cho mỗi giờ footage (footage ProRes nặng nhất).</span></div>
+            <div class="field"><label for="s-work">Thư mục lưu đoạn tạm khi dựng và ghép</label>
+              <div class="with-btn"><input class="input" id="s-work" placeholder="Để trống để dùng ổ xuất video" autocomplete="off">
+                <button class="btn" id="pick-work">Chọn…</button></div>
+              <span class="hint">Nếu có hai ổ vật lý, hãy chọn một thư mục riêng trên SSD khác ổ xuất video. Giữ nguyên đường dẫn khi tiếp tục dự án đang dở. Chỉ các đoạn tạm được chuyển sang đây.</span></div>
             <button class="btn primary" id="save-settings">Lưu cài đặt</button>
           </div>
         </div>
@@ -284,11 +329,18 @@
           <div class="card-head"><h2>Cách dựng một video</h2></div>
           <div class="card-body">
             <ol class="steps">
+              <li>Trong <b>Cài đặt</b>, chọn thư mục xuất video và thư mục footage đầu tiên. Bấm <b>Thêm nguồn footage</b> cho mỗi thư mục cha khác, kể cả trên ổ khác hoặc NAS. Chọn thư mục hoặc dán đường dẫn, rồi bấm <b>Lưu cài đặt</b>.</li>
               <li>Đặt <b>tên video</b> và, nếu muốn, viết vài chữ mô tả chủ đề.</li>
+              <li>Bật <b>Phần đẹp</b> để thêm đoạn mở đầu vào thời lượng đã chọn. Tắt để chỉ dựng các lượt trộn. Khi mở lại timeline hoặc chỉ thay nhạc, ứng dụng giữ chế độ đã lưu. Muốn đổi chế độ, chọn <b>Lập lại từ đầu</b> hoặc dùng tên video mới để giữ bản cũ.</li>
+              <li>Trong <b>Phần đẹp</b>, bật <b>Chữ và logo intro</b> để đặt tiêu đề hoặc logo lên cảnh đầu. Chữ gõ trực tiếp có nền trong suốt. Có thể bật <b>Đổ bóng chữ</b> và tăng cỡ đến 500%. Logo PNG sẽ thay cho chữ. Với video hoặc PNG có phông xanh lá, chọn <b>Nền intro → Tự nhận diện</b>. Nếu còn nền, chọn <b>Xóa nền xanh lá</b>. Chọn <b>Giữ nền gốc</b> để tắt. Vào <b>Duyệt timeline → Sửa intro</b> để đổi hoặc bỏ intro. File XML cho Premiere không chứa hiệu ứng intro.</li>
               <li>Chọn <b>thời lượng</b>. Lần đầu nên thử 20 phút.</li>
+              <li>Chọn <b>Chuyển cảnh giữa clip</b> khi lập timeline. Mặc định hai clip hòa vào nhau trong 1 giây.</li>
+              <li>Trong <b>Ánh sáng footage</b>, chọn <b>AI theo từng clip</b> để phân tích nhiều khung hình trên máy. AI có thể tăng, giảm hoặc giữ nguyên độ sáng riêng cho từng clip. Kéo thanh <b>Cường độ AI</b> đến 100% để áp dụng toàn bộ đề xuất hoặc về 0% để giữ nguyên. Mỗi clip dùng một mức ổn định suốt cảnh.</li>
+              <li>Vào <b>Duyệt timeline → Chỉnh ánh sáng</b> để so sánh trước và sau. Với cảnh đêm hoặc hoàng hôn muốn giữ tối, đánh dấu <b>Giữ ánh sáng gốc cho clip này</b> rồi lưu. Lựa chọn này áp dụng cho mọi lần dùng cùng clip trong timeline ở chế độ AI. File nguồn luôn giữ nguyên.</li>
+              <li>Nếu chỉ muốn nâng các clip tối, chọn <b>Tự nâng clip tối</b>. Chọn <b>Chỉnh thủ công</b> để chỉnh đồng loạt, hoặc <b>Giữ nguyên</b> để tắt.</li>
               <li>Chọn <b>thư mục nhạc</b> trên máy mình và <b>LUT màu</b> nếu cần.</li>
-              <li>Tích các <b>thư mục footage</b> muốn trộn vào video (chọn nhiều thư mục để đủ thời lượng). Dòng tóm tắt cho biết footage đã chọn có đủ thời lượng không.</li>
-              <li>Bấm <b>Lập timeline</b>. Tool xếp clip (không clip nào lặp lại trong một video) và xếp nhạc.</li>
+              <li>Tích các <b>thư mục footage</b> muốn trộn vào video. Có thể tìm theo tên thư mục hoặc ký tự ổ đĩa rồi chọn từ nhiều nguồn cùng lúc. Dòng tóm tắt cho biết footage đã chọn có đủ thời lượng không.</li>
+              <li>Bấm <b>Lập timeline</b> để xếp clip và nhạc. Nếu thiếu footage, ứng dụng trộn lại các clip theo lượt.</li>
               <li>Ở màn hình <b>Duyệt timeline</b>: kéo thả để đổi thứ tự clip; đổi thứ tự bài nhạc; ở mỗi chỗ nối hai bài, chỉnh số giây <b>cắt đuôi</b> và <b>hòa tiếng</b> rồi bấm <b>Nghe thử</b>.</li>
               <li>Với video dài, chỉnh trong Premiere tiện hơn: bấm <b>1. Xuất XML cho Premiere</b>, mở file đó trong Premiere (File › Import), chỉnh xong chọn File › Export › Final Cut Pro XML, rồi bấm <b>2. Nhập file từ Premiere</b>. Tool dựng được thứ tự, cắt clip, xóa clip, nhạc và chỗ nối; đổi tốc độ, khoảng trống hay hiệu ứng thì không.</li>
               <li>Ưng rồi bấm <b>Dựng video</b>. Khi xong, kết quả hiện <b>ĐẠT</b> hoặc báo lỗi. Bấm “Mở thư mục video” để lấy file.</li>
@@ -317,10 +369,52 @@
   <div class="tile-grid cand" id="cand-grid"></div>
   <div class="actions"><button class="btn" id="cand-close">Đóng</button></div>
 </div></div>
+<div class="modal-back" id="intro-modal" role="dialog" aria-modal="true" aria-labelledby="intro-modal-title">
+  <div class="modal">
+    <h3 id="intro-modal-title">Sửa intro</h3>
+    <div id="intro-review" class="intro-editor"></div>
+    <div class="actions">
+      <button class="btn" id="intro-cancel">Hủy</button>
+      <button class="btn primary" id="intro-save">Lưu intro</button>
+    </div>
+  </div>
+</div>
+<div class="modal-back" id="lighting-modal" role="dialog" aria-modal="true" aria-labelledby="lighting-title">
+  <div class="modal">
+    <h3 id="lighting-title">Chỉnh ánh sáng</h3>
+    <div id="lighting-body">
+      <div class="field">
+        <label for="lighting-clip">Clip xem thử</label>
+        <div class="with-btn">
+          <button class="btn" id="lighting-prev" aria-label="Clip trước">←</button>
+          <select class="input" id="lighting-clip"></select>
+          <button class="btn" id="lighting-next" aria-label="Clip tiếp theo">→</button>
+        </div>
+        <div id="lighting-comparison">
+          <figure><figcaption>Gốc</figcaption><canvas id="lighting-before" aria-label="Ảnh gốc"></canvas></figure>
+          <figure><figcaption>Sau khi chỉnh</figcaption><canvas id="lighting-after" aria-label="Ảnh sau khi chỉnh"></canvas></figure>
+        </div>
+        <span id="lighting-status" role="status"></span>
+        <span class="hint">Ảnh thu nhỏ chỉ mô phỏng ánh sáng, chưa áp dụng LUT hay intro.</span>
+      </div>
+      <div class="field lighting" id="rv-lighting"></div>
+      <div id="lighting-ai" hidden>
+        <label for="lighting-keep"><input id="lighting-keep" type="checkbox" aria-describedby="lighting-keep-hint"> Giữ ánh sáng gốc cho clip này</label>
+        <span id="lighting-keep-hint">Dùng cho cảnh đêm hoặc hoàng hôn cần giữ tối. Áp dụng cho mọi lần dùng clip này trong timeline.</span>
+      </div>
+    </div>
+    <div class="actions">
+      <button class="btn" id="lighting-cancel">Hủy</button>
+      <button class="btn primary" id="lighting-save">Lưu cho cả timeline</button>
+    </div>
+  </div>
+</div>
 <div class="toast" id="toast"></div>
 <div class="offline" id="offline"><div><b>Ứng dụng đã đóng.</b><br>Hãy mở lại Render Video HM từ thư mục cài đặt.</div></div>
 
 <script src="/static/common.js"></script>
+<script src="/static/intro.js"></script>
+<script src="/static/lighting.js"></script>
 <script src="/static/review.js"></script>
 <script>
 "use strict";
@@ -331,25 +425,100 @@ let formLoaded = false;
 let settingsLoaded = false;
 let reviewShownFor = 0;
 let lastState = null;
+let starting = false;
+let saving = false;
+const introEditor = new IntroEditor($("#intro-main"), "intro");
+const lightingEditor = new LightingEditor($("#f-lighting"));
+let restoredIntroName = "";
 
 function formData() {
+  const listed = new Set(topics.map((t) => t.topic));
   return { name: $("#f-name").value.trim(), theme: $("#f-theme").value.trim(),
            duration: $("#f-duration").value.trim(), music: $("#f-music").value.trim(),
-           lut: $("#f-lut").value.trim(), topics: [...selected] };
+           lighting: lightingEditor.payload(), dissolve_s: Number($("#f-dissolve").value),
+           lut: $("#f-lut").value.trim(), topics: [...selected].filter(t => listed.has(t)),
+           beauty: $("#f-beauty").checked };
+}
+
+function windowsPath(path) {
+  return (path || "").replaceAll("/", "\\");
+}
+
+function libraryValues() {
+  return $$("#library-roots input").map(input => input.value);
+}
+
+function showLibraryRoots(paths, focus = null) {
+  const list = $("#library-roots");
+  const template = list.firstElementChild;
+  if (!paths.length) paths = [""];
+  const rows = paths.map((path, i) => {
+    const row = document.importNode(template, true);
+    const input = $("input", row);
+    const browse = $(".browse-root", row);
+    const remove = $(".remove-root", row);
+    const suffix = i ? "-" + (i + 1) : "";
+    const label = "nguồn footage " + (i + 1);
+    input.id = "s-library" + suffix;
+    input.value = windowsPath(path);
+    input.setAttribute("aria-label", "Đường dẫn " + label);
+    browse.id = "pick-library" + suffix;
+    browse.setAttribute("aria-label", "Chọn " + label);
+    browse.onclick = () => pickInto(input, "folder");
+    remove.setAttribute("aria-label", "Bỏ " + label);
+    remove.onclick = () => {
+      const next = libraryValues();
+      next.splice(i, 1);
+      showLibraryRoots(next, i);
+    };
+    return row;
+  });
+  list.replaceChildren(...rows);
+  if (focus !== null) $("input", rows[Math.min(focus, rows.length - 1)]).focus();
+}
+
+function libraryStatus(s, roots) {
+  const missing = s.unavailable_roots || [];
+  $("#st-roots").textContent = roots.length ? num(roots.length) + " nguồn đã lưu" : "Chưa chọn nguồn";
+  const warning = missing.length ? "Chưa truy cập được các nguồn sau\n" + missing.map(windowsPath).join("\n")
+    : s.configured && !s.library_ok ? "Không mở được thư mục footage." : "";
+  const message = warning && warning + "\nKiểm tra đường dẫn và kết nối, rồi bấm “Cập nhật danh sách thư mục”.";
+  for (const el of [$("#lib-note"), $("#settings-lib-note")]) {
+    if (el.textContent !== message) el.textContent = message;
+    el.hidden = !warning;
+  }
+}
+
+function settingsData() {
+  const roots = libraryValues().map(path => path.trim()).filter(Boolean);
+  return { output_root: $("#s-output").value, library_roots: roots, library_root: roots[0] || "",
+           source_cache: $("#s-cache").value, work_root: $("#s-work").value };
+}
+
+function updateBeauty() {
+  const enabled = $("#f-beauty").checked;
+  introEditor.setVisible(enabled);
+  $("#beauty-state").textContent = enabled ? "Bật" : "Tắt";
+  $("#beauty-note").textContent = enabled
+    ? "Thời lượng đã gồm đoạn mở đầu. Khi duyệt, bạn có thể chọn lại clip mở đầu hoặc chỉnh riêng đoạn này trong Premiere."
+    : "Chỉ dựng các lượt trộn. Nếu dựng đoạn mở đầu riêng, bạn có thể ghép sau bằng Join Video HM.";
 }
 
 function renderTopics() {
-  const q = $("#topic-search").value.trim().toLowerCase();
-  const rows = topics.filter((t) => !q || t.topic.toLowerCase().includes(q));
+  const q = windowsPath($("#topic-search").value.trim()).toLowerCase();
+  const rows = topics.filter((t) => !q || windowsPath(t.topic).toLowerCase().includes(q)
+    || windowsPath(t.source).toLowerCase().includes(q));
   $("#topic-rows").innerHTML = rows.map((t) => `
     <tr class="pick" data-topic="${esc(t.topic)}">
       <td class="check"><input type="checkbox" ${selected.has(t.topic) ? "checked" : ""} tabindex="-1"></td>
-      <td>${esc(t.topic)}</td><td class="num">${!t.scanned ? "chưa quét" : t.known > t.clips ? `${num(t.clips)}/${num(t.known)} đã chấm` : num(t.clips)}</td><td class="num">${t.scanned ? hms(t.seconds) : "–"}</td>
+      <td class="topic-name">${esc(t.source ? t.topic.split(" | ")[0] : t.topic)}
+        ${t.source ? `<span class="topic-source" title="${esc(windowsPath(t.source))}">${esc(windowsPath(t.source))}</span>` : ""}</td>
+      <td class="num">${!t.scanned ? "chưa quét" : t.known > t.clips ? `${num(t.clips)}/${num(t.known)} đã chấm` : num(t.clips)}</td><td class="num">${t.scanned ? hms(t.seconds) : "–"}</td>
     </tr>`).join("");
   const empty = $("#topic-empty");
   empty.style.display = rows.length ? "none" : "";
   empty.textContent = topics.length ? "Không có thư mục nào khớp." :
-    "Chưa thấy thư mục nào. Kiểm tra ô “Thư mục footage trên NAS” trong Cài đặt, rồi bấm “Cập nhật danh sách thư mục”.";
+    "Chưa thấy thư mục nào. Kiểm tra các nguồn footage trong Cài đặt, rồi bấm “Cập nhật danh sách thư mục”.";
   renderSummary();
 }
 
@@ -418,21 +587,17 @@ function render(s) {
   lastState = s;
   $("#machine").textContent = s.machine;
   $("#ver").textContent = s.version || "";
-  if (s.variant === 2 && !document.body.dataset.v2) {
-    // version 2: no beauty part; the editor renders it apart and joins the two videos
-    document.body.dataset.v2 = "1";
-    $("#brand-name").textContent = "Render Video HM V2";
-    document.title = "Render Video HM V2 · Dựng video";
-    $("#v2-note").style.display = "";
-  }
   $("#setup-note").style.display = s.configured ? "none" : "";
   if (!s.configured && !settingsLoaded) showView("settings");
 
+  const roots = s.settings.library_roots || [s.settings.library_root].filter(Boolean);
+  libraryStatus(s, roots);
   if (!settingsLoaded) {
     settingsLoaded = true;
     $("#s-output").value = s.settings.output_root.replaceAll("/", "\\");
-    $("#s-library").value = s.settings.library_root.replaceAll("/", "\\");
+    showLibraryRoots(roots);
     $("#s-cache").value = (s.settings.source_cache || "").replaceAll("/", "\\");
+    $("#s-work").value = (s.settings.work_root || "").replaceAll("/", "\\");
   }
   if (!formLoaded) {
     formLoaded = true;
@@ -440,32 +605,40 @@ function render(s) {
     $("#f-name").value = f.name || "";
     $("#f-theme").value = f.theme || "";
     $("#f-duration").value = f.duration || "3:00:00";
+    restoreDissolve(f.dissolve_s);
+    lightingEditor.reset(f.lighting);
     $("#f-music").value = (f.music || "").replaceAll("/", "\\");
     $("#f-lut").value = (f.lut || "").replaceAll("/", "\\");
+    $("#f-beauty").checked = f.beauty ?? true;
+    $("#f-beauty").disabled = false;
+    updateBeauty();
+    introEditor.reset($("#f-beauty").checked ? f.intro : null);
+    restoredIntroName = f.intro ? f.name || "" : "";
     (f.topics || []).forEach((t) => selected.add(t));
   }
 
-  const key = JSON.stringify(s.topics);
+  const key = JSON.stringify([s.topics, s.folders_read]);
   if (key !== topicsKey) {
     topicsKey = key;
     topics = s.topics;
     const known = new Set(topics.map((t) => t.topic));
     // only the real folder list may untick a remembered folder (not the first, partial answer)
-    if (topics.length && s.folders_read) [...selected].forEach((t) => { if (!known.has(t)) selected.delete(t); });
+    if (s.folders_read) [...selected].forEach((t) => { if (!known.has(t)) selected.delete(t); });
     renderTopics();
   }
   $("#st-topics").textContent = num(topics.length);
   $("#st-clips").textContent = num(topics.reduce((a, t) => a + t.clips, 0));
   $("#st-footage").textContent = hms(topics.reduce((a, t) => a + t.seconds, 0));
   $("#st-catalog").textContent = topics.filter((t) => t.scanned).length + "/" + topics.length;
-  $("#lib-note").style.display = s.configured && !s.library_ok ? "" : "none";
 
   renderVideos(s.videos);
   // two jobs side by side: laying out a timeline ("job") and rendering ("render")
   const job = s.job;
   renderJob(job, { okLabel: "Xong" });
   renderJob(s.render, { okLabel: "ĐẠT", prefix: "rj" });
-  $("#start").disabled = job.running;
+  $("#start").disabled = !s.configured || job.running || starting;
+  $("#refresh").disabled = !s.configured;
+  $("#new-video").disabled = !s.configured;
   const done = !s.render.running && !!s.rendering && ["ok", "fail"].includes(s.render.result);
   $("#rj-open").style.display = done ? "" : "none";
   $("#rj-report").style.display = done ? "" : "none";
@@ -481,33 +654,63 @@ function render(s) {
   }
 }
 
-async function startPlan(replan, remusic) {
-  const r = await act(() => api("start", { ...formData(), replan: !!replan, remusic: !!remusic }));
+async function startPlan() {
+  if (!formLoaded || !lastState?.configured || starting || lastState.job.running) return;
+  starting = true;
+  $("#start").disabled = true;
+  try {
+    const layer = introEditor.payload();
+    if (layer) await submitPlan({ ...formData(), ...layer });
+  } finally {
+    starting = false;
+    $("#start").disabled = !lastState.configured || lastState.job.running;
+  }
+}
+
+async function submitPlan(form, replan = false, remusic = false) {
+  const r = await act(() => api("start", { ...form, replan, remusic }));
   if (!r) return;
   if (r.exists) {
-    const name = $("#f-name").value.trim();
+    const name = form.name;
+    const mode = (on) => on ? "có phần đẹp" : "không có phần đẹp";
+    const existing = typeof r.saved_beauty === "boolean" ? `Timeline đã lưu ${mode(r.saved_beauty)}. ` : "";
     if (r.music_changed) {
       // the saved timeline keeps its own music: a newly chosen folder must be asked for
       const now = r.tracks ? `đang dùng ${r.tracks} bài nhạc từ thư mục ${r.old_music}`
         : "chưa có bài nhạc nào" + (r.old_music ? ` (lập với thư mục ${r.old_music})` : "");
       const take = await askConfirm("Lấy nhạc từ thư mục đang chọn?",
-        `Timeline đã có của “${name}” ${now}. Thư mục nhạc đang chọn là ${$("#f-music").value.trim()}. ` +
-        "Lấy nhạc từ thư mục đang chọn cho timeline này? Thứ tự clip giữ nguyên.",
-        "Lấy nhạc từ thư mục này", "Không, giữ nhạc cũ");
-      if (take) { startPlan(false, true); return; }
+        `“${name}” ${now}. Thư mục mới là ${form.music}.\n\n` + existing +
+        "Đổi nhạc sẽ giữ thứ tự clip, phần đẹp, intro, ánh sáng và chuyển cảnh đã lưu. Để đổi chế độ, chọn “Tùy chọn khác” rồi lập lại từ đầu.",
+        "Chỉ đổi nhạc", "Tùy chọn khác");
+      if (take) return submitPlan({ ...form, intro: null, intro_image: undefined,
+        beauty: r.saved_beauty ?? form.beauty }, false, true);
     }
-    const keep = await askConfirm("Đã có timeline tên này", `Video “${name}” đã có timeline, có thể đã ` +
-      "được chỉnh. Mở lại để duyệt tiếp, hay lập lại từ đầu (mất các chỉnh sửa)?",
-      "Mở timeline đã có", "Lập lại từ đầu");
-    if (keep) openReview(name); else startPlan(true);
+    const redo = await askConfirm(`Đã có timeline “${name}”`, existing +
+      "Mở lại sẽ giữ các chỉnh sửa đã lưu. Có thể sửa intro và ánh sáng trong màn hình duyệt. Để đổi thời lượng chuyển cảnh, cần lập lại timeline.\n\n" +
+      `Lập lại từ đầu sẽ thay thế timeline cũ bằng timeline ${mode(form.beauty)} và xóa các chỉnh sửa trước đó.`,
+      "Lập lại từ đầu", "Mở timeline đã có");
+    if (redo) return submitPlan(form, true);
+    await openReview(name);
     return;
   }
+  if (remusic) {
+    $("#f-beauty").checked = form.beauty;
+    updateBeauty();
+  }
+  restoredIntroName = form.intro || remusic ? form.name : "";
   showView("make");
   $(".content").scrollTop = 0;
 }
 
 function wire() {
   wireCommon();
+  $("#f-beauty").onchange = updateBeauty;
+  $("#f-name").oninput = () => {
+    if (restoredIntroName && restoredIntroName !== $("#f-name").value.trim()) {
+      restoredIntroName = "";
+      introEditor.reset(null);
+    }
+  };
   $("#topic-search").oninput = renderTopics;
   $("#f-duration").oninput = renderSummary;
   $("#topic-rows").onclick = (e) => {
@@ -523,26 +726,44 @@ function wire() {
   $("#pick-music").onclick = () => pickInto($("#f-music"), "folder");
   $("#pick-lut").onclick = () => pickInto($("#f-lut"), "file");
   $("#pick-output").onclick = () => pickInto($("#s-output"), "folder");
-  $("#pick-library").onclick = () => pickInto($("#s-library"), "folder");
+  $("#add-library").onclick = () => {
+    const paths = libraryValues();
+    showLibraryRoots([...paths, ""], paths.length);
+  };
   $("#pick-cache").onclick = () => pickInto($("#s-cache"), "folder");
-  $("#start").onclick = () => startPlan(false);
+  $("#pick-work").onclick = () => pickInto($("#s-work"), "folder");
+  $("#start").onclick = startPlan;
   $("#job-review").onclick = () => openReview(lastState.last_name);
   wireReview();
   $("#new-video").onclick = () => {
     showView("make");
+    restoredIntroName = "";
+    introEditor.reset(null);
+    lightingEditor.reset(null);
+    $("#f-dissolve").value = "1";
     $("#f-name").value = "";
     $("#f-theme").value = "";
     $("#f-name").focus();
   };
   $("#refresh").onclick = async () => {
     const r = await act(() => api("refresh"));
-    if (r) toast(`Đã đọc lại thư mục footage: ${r.folders} thư mục.`);
+    if (r?.warning) toast(r.warning, "fail");
+    else if (r) toast(`Đã cập nhật ${r.folders} thư mục footage.`);
   };
   $("#save-settings").onclick = async () => {
-    const r = await act(() => api("settings", { output_root: $("#s-output").value, library_root: $("#s-library").value,
-      source_cache: $("#s-cache").value }));
+    if (!lastState || saving) return;
+    const data = settingsData();
+    if (!data.library_roots.length) {
+      $("#s-library").focus();
+      return toast("Hãy chọn ít nhất một nguồn footage.", "fail");
+    }
+    saving = true;
+    $("#save-settings").disabled = true;
+    const r = await act(() => api("settings", data));
+    saving = false;
+    $("#save-settings").disabled = false;
     if (!r) return;
-    if (r.warning) toast("Đã lưu cài đặt, nhưng: " + r.warning, "fail");
+    if (r.warning) toast("Đã lưu cài đặt. " + r.warning, "fail");
     else { toast("Đã lưu cài đặt."); showView("make"); }
   };
   $("#open-output").onclick = () => act(() => api("open", { what: "output" }));

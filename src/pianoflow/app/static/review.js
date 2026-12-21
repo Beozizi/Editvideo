@@ -24,17 +24,36 @@ const mmss = (s) => {
 const clock = (s) => (s >= 3600 ? hms(s) : mmss(s));
 const secs = (x) => String(Math.round((x || 0) * 10) / 10);
 
+function restoreDissolve(seconds) {
+  const select = $("#f-dissolve");
+  select.value = Number(seconds ?? 1);
+  if (!select.value) select.value = "1";
+}
+
 async function openReview(name) {
   const r = await act(() => api("plan_view", { name }));
   if (!r) return false;
   rvName = name;
   anchor = -1;
-  applyView(r.view, []);
+  applyView(r.view, [], true);
   showView("review");
   return true;
 }
 
-function applyView(view, selected) {
+function applyView(view, selected, opening = false) {
+  // An intro edit, undo, or full XML import can change the saved layer.
+  // Avoid resetting a separate project or reloading assets on each clip move.
+  if (rv && rv.name === view.name && $("#f-name").value.trim() === view.name &&
+      $("#f-beauty").checked && JSON.stringify(rv.intro) !== JSON.stringify(view.intro)) {
+    introEditor.reset(view.intro);
+    restoredIntroName = view.intro ? view.name : "";
+  }
+  if ($("#f-name").value.trim() === view.name) {
+    if (opening || JSON.stringify(rv?.lighting) !== JSON.stringify(view.lighting)) {
+      lightingEditor.reset(view.lighting);
+    }
+    if (opening || rv?.dissolve_s !== view.dissolve_s) restoreDissolve(view.dissolve_s);
+  }
   rv = view;
   sel.clear();
   (selected || []).forEach((i) => sel.add(i));
@@ -52,12 +71,132 @@ async function edit(op, extra) {
 
 // ---------------------------------------------------------------- drawing
 
+// Only the saved timeline controls these actions, even when the new-video form differs.
+function hasBeauty(view = rv) {
+  return !!view && view.beauty_source !== "none" && view.beauty !== false;
+}
+
+function renderIntroSummary() {
+  const visible = hasBeauty() && !!rv.beauty_count;
+  $("#rv-card-intro").style.display = visible ? "" : "none";
+  if (!visible) return;
+  const v = rv.intro;
+  const parts = [];
+  if (v) {
+    if (v.png) parts.push(introName(v.png));
+    else if (v.text) parts.push("“" + introTitle(v) + "”");
+    if (v.video) parts.push(introName(v.video));
+    if (v.png || v.text) parts.push(introPositions[v.position], v.size + " %");
+    parts.push(secs(Math.min(v.duration, rv.beauty_s)) + " giây");
+  }
+  $("#rv-intro-summary").textContent = v ? "Intro · " + parts.join(" · ") : "Intro đang tắt";
+  $("#rv-intro-detail").textContent = v
+    ? "Chỉ áp dụng khi dựng video. XML cho Premiere không chứa lớp intro."
+    : "Thêm chữ, logo PNG hoặc video nền mà vẫn giữ thứ tự clip và nhạc.";
+}
+
+function wireIntroReview() {
+  const modal = $("#intro-modal");
+  const editor = new IntroEditor($("#intro-review"), "rv-intro");
+  let submitting = false;
+  let name = "";
+  function close() {
+    if (submitting) return;
+    modal.classList.remove("show");
+    $(".shell").inert = false;
+    editor.reset(null);
+    $("#rv-edit-intro").focus();
+  }
+  $("#rv-edit-intro").onclick = () => {
+    if (rvBusy || rvJobRunning || rvQueued || !hasBeauty() || !rv.beauty_count) return;
+    name = rvName;
+    $("#intro-modal-title").textContent = "Sửa intro · " + name;
+    editor.reset(rv.intro);
+    $(".shell").inert = true;
+    modal.classList.add("show");
+    $("#intro-review").scrollTop = 0;
+    editor.el("enabled").focus();
+  };
+  $("#intro-cancel").onclick = close;
+  modal.onkeydown = (e) => { if (e.key === "Escape") close(); };
+  $("#intro-save").onclick = async () => {
+    if (submitting) return;
+    if (!rv || name !== rvName || rvBusy || rvJobRunning || rvQueued || !hasBeauty() || !rv.beauty_count) {
+      toast("Timeline đã thay đổi hoặc đang được xử lý. Hãy đóng cửa sổ này và kiểm tra lại.", "fail");
+      return;
+    }
+    const data = editor.payload();
+    if (!data) return;
+    submitting = true;
+    $("#intro-review").inert = $("#intro-save").disabled = $("#intro-cancel").disabled = true;
+    let result;
+    try {
+      result = await edit("intro", data);
+    } finally {
+      submitting = false;
+      $("#intro-review").inert = $("#intro-save").disabled = $("#intro-cancel").disabled = false;
+    }
+    if (!result) return;
+    close();
+    toast(data.intro ? "Đã lưu intro. Thứ tự clip và nhạc giữ nguyên." : "Đã tắt intro cho timeline này.");
+  };
+}
+
+function wireLightingReview() {
+  const modal = $("#lighting-modal");
+  const preview = new LightingPreview();
+  const button = $("#rv-edit-lighting");
+  const cancel = $("#lighting-cancel");
+  const save = $("#lighting-save");
+  let current = null;
+  let submitting = false;
+  function close() {
+    if (submitting) return;
+    current = null;
+    preview.close();
+    modal.classList.remove("show");
+    $(".shell").inert = false;
+    button.focus();
+  }
+  button.onclick = () => {
+    if (rvBusy || rvJobRunning || rvQueued || !rv?.items.length) return;
+    current = rv;
+    $("#lighting-title").textContent = "Chỉnh ánh sáng · " + rv.name;
+    preview.open(rv, sel.values().next().value);
+    $(".shell").inert = true;
+    modal.classList.add("show");
+    $("#lighting-body").scrollTop = 0;
+    preview.editor.mode.focus({preventScroll: true});
+  };
+  cancel.onclick = close;
+  modal.onkeydown = (event) => { if (event.key === "Escape") close(); };
+  save.onclick = async () => {
+    if (submitting) return;
+    if (!current || current !== rv || rvBusy || rvJobRunning || rvQueued) {
+      toast("Timeline đã thay đổi hoặc đang được xử lý. Hãy đóng cửa sổ này và kiểm tra lại.", "fail");
+      return;
+    }
+    const lighting = preview.payload();
+    submitting = save.disabled = cancel.disabled = $("#lighting-body").inert = true;
+    let result;
+    try {
+      result = await edit("lighting", {lighting});
+    } finally {
+      submitting = save.disabled = cancel.disabled = $("#lighting-body").inert = false;
+    }
+    if (!result) return;
+    close();
+    toast(lighting ? "Đã lưu ánh sáng cho cả timeline." : "Đã tắt chỉnh ánh sáng.");
+  };
+}
+
 function renderReview() {
   $("#rv-empty").style.display = rv ? "none" : "";
   $("#rv-body").style.display = rv ? "" : "none";
   if (!rv) return;
   const m = rv.music;
   const rounds = rv.sections.slice(1);
+  const beauty = hasBeauty();
   $("#rv-name").textContent = rv.name;
   $("#rv-sub").textContent = rv.done ? "Video này đã dựng xong và ĐẠT. Dựng lại sẽ ghi đè bản cũ."
     : "Sửa xong bấm Dựng video. Mọi thay đổi được lưu ngay.";
@@ -65,10 +204,11 @@ function renderReview() {
     ["Clip", num(rv.items.length)],
     ["Độ dài video", clock(rv.total_s)],
     ["Tốc độ khung hình", rv.fps + " fps"],
+    ["Chuyển cảnh giữa clip", "Hòa tan · " + num(rv.dissolve_s ?? 1) + " giây"],
     ["Nhạc", `${num(m.tracks.filter((t) => t.needed).length)} bài · ${clock(m.total_s)}`],
-    ["Phần đẹp", rv.beauty_count
-      ? `${clock(rv.beauty_s)} · ${{ premiere: "dựng trong Premiere", picked: "bạn tích chọn" }[rv.beauty_source] || "app tự chọn"}`
-      : (rv.beauty ? "không có" : "không có (bản 2: dựng riêng rồi ghép)")],
+    ["Phần đẹp", !beauty ? "Tắt · chỉ trộn clip" : rv.beauty_count
+      ? `Bật · ${clock(rv.beauty_s)} · ${{ premiere: "Premiere", picked: "tự chọn" }[rv.beauty_source] || "ứng dụng chọn"}`
+      : "Bật · chưa tách đoạn mở đầu"],
     ["Số lần lặp", rv.balance.min === rv.balance.max ? `mỗi nguồn ${rv.balance.max} lần`
       : `mỗi nguồn ${rv.balance.min}–${rv.balance.max} lần`],
     ["Lượt trộn", num(rounds.length) + (rounds.length > 1 ? ` · mỗi lượt đủ ${clock(Math.max(...rounds.map((s) => s.len_s)))}` : "")],
@@ -84,9 +224,10 @@ function renderReview() {
     notes.push(["fail", `Nhạc thiếu ${clock(Math.ceil(m.short_s))} so với video. Hãy thêm bài ở phần Nhạc ` +
       "bên dưới, hoặc giảm số giây cắt đuôi / hòa tiếng. Chưa đủ nhạc thì chưa dựng được."]);
   }
-  if (!rv.balance.even) notes.push(["fail", unevenText() + " Bấm “Chọn nguồn mở đầu…” rồi Áp dụng " +
-    "để tool xếp lại cho đều, hoặc bấm Hoàn tác."]);
-  if (rv.beauty_source === "picked" && !rounds.length) {
+  if (!rv.balance.even) notes.push(["fail", unevenText() + (beauty
+    ? " Bấm “Chọn nguồn mở đầu…” rồi Áp dụng để xếp lại cho đều, hoặc bấm Hoàn tác."
+    : " Hãy đổi clip hoặc lập lại timeline để cân bằng số lần xuất hiện.")]);
+  if (beauty && rv.beauty_source === "picked" && !rounds.length) {
     notes.push(["warn", "Các nguồn mở đầu bạn tích đã chiếm gần hết hoặc quá thời lượng video, nên không còn " +
       "chỗ cho lượt trộn nào: video chỉ gồm phần mở đầu."]);
   }
@@ -97,6 +238,9 @@ function renderReview() {
   }
   $("#rv-notes").innerHTML = notes.map(([k, t]) => `<div class="note ${k}">${esc(t)}</div>`).join("");
 
+  renderIntroSummary();
+  $("#rv-lighting-summary").textContent = "Ánh sáng footage · " + lightingSummary(rv.lighting);
+  $("#rv-lighting-detail").textContent = lightingDetail(rv);
   renderTiles();
   renderMusic();
   renderToolbar();
@@ -147,12 +291,14 @@ function renderToolbar() {
   $("#rv-shuffle").disabled = rvJobRunning;
   $("#rv-undo").disabled = rvJobRunning || !rv.can_undo;
   $("#rv-import").disabled = rvJobRunning;
-  $("#rv-import-beauty").disabled = rvJobRunning;
-  $("#rv-pick").disabled = rvJobRunning;
-  $("#rv-export-beauty").disabled = !rv.beauty_count;
-  // version 2 has no beauty part: nothing to tick, nothing to send to Premiere
-  $("#rv-card-pick").style.display = rv.beauty ? "" : "none";
-  $("#rv-card-beauty").style.display = rv.beauty ? "" : "none";
+  const beauty = hasBeauty();
+  $("#rv-edit-intro").disabled = !beauty || !rv.beauty_count || rvJobRunning || rvQueued;
+  $("#rv-edit-lighting").disabled = !rv.items.length || rvJobRunning || rvQueued;
+  $("#rv-import-beauty").disabled = !beauty || rvJobRunning;
+  $("#rv-pick").disabled = !beauty || rvJobRunning;
+  $("#rv-export-beauty").disabled = !beauty || !rv.beauty_count;
+  $("#rv-card-pick").style.display = beauty ? "" : "none";
+  $("#rv-card-beauty").style.display = beauty ? "" : "none";
   $("#rv-render").disabled = rvJobRunning || rvQueued || rv.music.short_s > 0.05;
   $("#rv-render-text").textContent = rvQueued ? "Đang trong hàng chờ"
     : rvRenderRunning ? "Thêm vào hàng chờ" : rv.done ? "Dựng lại video" : "Dựng video";
@@ -247,6 +393,7 @@ async function openCandidates() {
 // ---------------------------------------------------------------- sources that open the video
 
 async function openSources() {
+  if (!hasBeauty()) return;
   const r = await act(() => api("plan_sources", { name: rvName }));
   if (!r) return;
   srcClips = r.clips;
@@ -261,9 +408,9 @@ function renderSources() {
   const q = $("#src-search").value.trim().toLowerCase();
   const at = new Map(srcPicked.map((id, k) => [id, k + 1]));
   const by = new Map(srcClips.map((c) => [c.id, c]));
-  // one second of every join is shared by two clips (the dissolve)
+  // Each dissolve overlaps adjacent clips by the saved timeline duration.
   const total = srcPicked.reduce((a, id) => a + (by.get(id) ? by.get(id).usable : 0), 0)
-    - Math.max(0, srcPicked.length - 1);
+    - Math.max(0, srcPicked.length - 1) * (rv.dissolve_s ?? 1);
   let text = `Tích những nguồn đẹp sẽ mở đầu video, theo đúng thứ tự muốn chiếu (số trên ô là thứ tự). ` +
     `Bấm “Xem” trên ô để mở clip. Có ${num(srcClips.length)} nguồn dùng được. ` +
     (srcPicked.length ? `Đã tích ${num(srcPicked.length)} nguồn · khoảng ${clock(total)}.`
@@ -302,6 +449,8 @@ async function startRender(overwrite, unevenOk) {
 // ---------------------------------------------------------------- wiring
 
 function wireReview() {
+  wireIntroReview();
+  wireLightingReview();
   const grid = $("#rv-grid");
   grid.onclick = (e) => {
     const t = e.target.closest(".tile");
@@ -354,7 +503,7 @@ function wireReview() {
   $("#rv-shuffle").onclick = async () => {
     if (sel.size >= 2) { edit("shuffle", { indices: [...sel] }); return; }
     const yes = await askConfirm("Xáo lại thứ tự", "Xáo lại thứ tự clip trong từng lượt trộn? " +
-      "Phần đẹp giữ nguyên. Bấm Hoàn tác nếu không ưng.", "Xáo lại");
+      (hasBeauty() && rv.beauty_count ? "Phần đẹp giữ nguyên. " : "") + "Bạn có thể hoàn tác sau đó.", "Xáo lại");
     if (yes) edit("shuffle", { indices: [] });
   };
   $("#rv-undo").onclick = () => edit("undo");
@@ -380,10 +529,12 @@ function wireReview() {
       "muốn quay về timeline trước đó." + notes, "Xem timeline", "Đóng");
   };
   $("#rv-export-beauty").onclick = async () => {
+    if (!hasBeauty() || !rv.beauty_count) return;
     const r = await act(() => api("plan_export_beauty", { name: rvName }));
     if (r) toast("Đã xuất phần đẹp: " + r.path + "\nTrong Premiere: File › Import, chọn file này.");
   };
   $("#rv-import-beauty").onclick = async () => {
+    if (!hasBeauty()) return;
     const pick = await act(() => api("pick", { kind: "xml", initial: lastXmlPath }));
     if (!pick || !pick.path) return;
     lastXmlPath = pick.path;
@@ -420,6 +571,7 @@ function wireReview() {
     $("#src-grid").scrollTop = top;
   };
   $("#src-apply").onclick = async () => {
+    if (!hasBeauty()) return;
     if (rv.beauty_source === "premiere") {
       const yes = await askConfirm("Thay phần đã dựng trong Premiere?", rv.beauty_count
         ? "Phần đẹp của video này được dựng trong Premiere. Áp dụng sẽ thay nó bằng các nguồn đã tích: " +

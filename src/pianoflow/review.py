@@ -14,8 +14,8 @@ from pathlib import PureWindowsPath
 
 from . import music
 from .catalog import ClipRecord
-from .planner import Plan, _usable, item_for, timeline_length, video_means
-from .spec import AUDIO_PAD_S, DISSOLVE_S, OPENING_S
+from .planner import Plan, _usable, item_for, timeline_length
+from .spec import AUDIO_PAD_S, OPENING_S
 
 Usage = tuple[str, list[str], datetime]  # video name, clip ids in order, when
 
@@ -129,7 +129,7 @@ def section_ids(plan: Plan, index: int) -> set[str]:
 
 def refresh(plan: Plan) -> Plan:
     """Totals after the item list changed."""
-    total = timeline_length(plan.items)
+    total = timeline_length(plan.items, plan.request.dissolve_s)
     short = max(0.0, float(plan.request.duration_s) - total)
     # the beauty part and the rounds are positions: an edit moves clips, not the borders
     beauty = min(plan.beauty_count, len(plan.items))
@@ -232,10 +232,10 @@ def _separated(items: list, idx: list[int], rng: random.Random) -> list:
 
 
 def replace_item(plan: Plan, index: int, rec: ClipRecord, score: float,
-                 recs: dict[str, ClipRecord]) -> Plan:
+                 recs: dict[str, ClipRecord] | None = None) -> Plan:
     """Put another clip in place of item ``index``. It is shown for the same time when it is
     long enough, else for its whole usable length (the video gets that much shorter).
-    recs: catalog records of the clips already in the plan (for the colour matching)."""
+    The legacy recs parameter is accepted for older integrations."""
     n = len(plan.items)
     if not 0 <= index < n:
         raise EditError("Clip cần đổi không còn trong timeline. Hãy tải lại màn hình.")
@@ -244,10 +244,8 @@ def replace_item(plan: Plan, index: int, rec: ClipRecord, score: float,
                         "Clip này đã có trong lượt này (mỗi lượt dùng một clip một lần).")
     old = plan.items[index]
     length = min(old.src_out - old.src_in, _usable(rec))
-    others = [recs[it.clip_id] for i, it in enumerate(plan.items)
-              if i != index and it.clip_id in recs]
     items = list(plan.items)
-    items[index] = item_for(rec, length, score, video_means(others + [rec]))
+    items[index] = item_for(rec, length, score)
     return refresh(replace(plan, items=items))
 
 
@@ -347,7 +345,7 @@ def view(plan: Plan, mp: music.MusicPlan, history: list[Usage], pool=None) -> di
                       "topic": it.topic, "start": t, "len": length,
                       "fps": round(float(it.src_fps), 3), "used": used.get(it.clip_id, []),
                       "repeat": repeats.get(i, "")})
-        t += length - DISSOLVE_S
+        t += length - plan.request.dissolve_s
     sections = []
     for k, (a, b) in enumerate(section_bounds(plan)):
         end = items[b]["start"] if b < len(items) else plan.total_s
@@ -369,7 +367,7 @@ def view(plan: Plan, mp: music.MusicPlan, history: list[Usage], pool=None) -> di
             "shortfall_s": plan.shortfall_s, "opening_count": plan.opening_count,
             "opening_s": float(OPENING_S), "items": items, "repeats": len(repeats),
             "beauty_count": plan.beauty_count, "beauty_source": plan.beauty_source,
-            "beauty": plan.request.beauty,
+            "beauty": plan.request.beauty, "dissolve_s": plan.request.dissolve_s,
             "beauty_s": sections[0]["len_s"], "sections": sections,
             "balance": balance(plan, pool),
             "music": {"tracks": tracks, "total_s": total, "need_s": need,

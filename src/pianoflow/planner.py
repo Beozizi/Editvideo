@@ -18,10 +18,9 @@ from .shared import Rating
 from .spec import (
     BEAUTY_MAX_FOOTAGE_FRACTION,
     DEFAULT_DURATION_S,
+    DISSOLVE_CHOICES_S,
     DISSOLVE_S,
     MIN_CLIP_S,
-    NORM_BRIGHTNESS_MAX,
-    NORM_TEMP_MAX_K,
     OPENING_S,
     OUT_HEIGHT,
     OUT_WIDTH,
@@ -29,7 +28,6 @@ from .spec import (
     TRIM_TAIL_S,
 )
 
-TEMP_K_PER_UV = 4000.0  # kelvin per unit of (v - u) difference
 SIMILAR_COSINE = 0.92
 SIMILAR_JACCARD = 0.5
 _EPS = 1e-9
@@ -52,6 +50,13 @@ def count_low_res(clips: list[ClipRecord]) -> int:
     return sum(1 for r in clips if not is_4k(r))
 
 
+def validate_dissolve(value: object) -> float:
+    """Keep two overlaps and a plain body inside the shortest planned clip."""
+    if type(value) not in (int, float) or value not in DISSOLVE_CHOICES_S:
+        raise ValueError("Thời lượng chuyển cảnh phải là 0,5, 1 hoặc 1,5 giây.")
+    return float(value)
+
+
 @dataclass
 class PlanRequest:
     name: str
@@ -63,6 +68,12 @@ class PlanRequest:
     # False (version 2): no beauty part; the video is rounds over the footage only, the
     # editor renders the beauty part apart and joins the two videos afterwards
     beauty: bool = True
+    intro: dict | None = None
+    dissolve_s: float = DISSOLVE_S
+    lighting: dict | None = None
+
+    def __post_init__(self) -> None:
+        self.dissolve_s = validate_dissolve(self.dissolve_s)
 
 
 @dataclass
@@ -77,6 +88,8 @@ class PlanItem:
     topic: str
     norm_brightness: float
     norm_temperature_k: float
+    source_luma: float | None = None
+    ai_gamma: float | None = None  # resolved before rendering, included in resume signature
 
 
 def _frac_str(f: Fraction) -> str:
@@ -103,6 +116,10 @@ class Plan:
         for it in self.items:
             d = asdict(it)
             d["src_fps"] = _frac_str(it.src_fps)
+            if it.source_luma is None:
+                d.pop("source_luma")
+            if it.ai_gamma is None:
+                d.pop("ai_gamma")
             items.append(d)
         doc = {
             "request": asdict(self.request),
@@ -116,6 +133,12 @@ class Plan:
             "beauty_source": self.beauty_source,
             "rounds": list(self.rounds),
         }
+        if self.request.intro is None:
+            doc["request"].pop("intro", None)  # stable fingerprints for previous timelines
+        if self.request.dissolve_s == DISSOLVE_S:
+            doc["request"].pop("dissolve_s")
+        if self.request.lighting is None:
+            doc["request"].pop("lighting")
         return json.dumps(doc, ensure_ascii=False, indent=2)
 
     @staticmethod
@@ -146,10 +169,10 @@ def _usable(rec: ClipRecord) -> float:
     return rec.duration - TRIM_HEAD_S - TRIM_TAIL_S
 
 
-def timeline_length(items: list[PlanItem]) -> float:
+def timeline_length(items: list[PlanItem], dissolve_s: float = DISSOLVE_S) -> float:
     if not items:
         return 0.0
-    return sum(it.src_out - it.src_in for it in items) - DISSOLVE_S * (len(items) - 1)
+    return sum(it.src_out - it.src_in for it in items) - dissolve_s * (len(items) - 1)
 
 
 def clip_score(rec: ClipRecord, rating: Rating | None, last_used: dict[str, datetime],
@@ -182,23 +205,6 @@ def choose_fps(recs: list[ClipRecord]) -> Fraction:
     for r in recs:
         totals[r.fps] = totals.get(r.fps, 0.0) + max(0.0, _usable(r))
     return max(totals, key=lambda f: (totals[f], f))
-
-
-def _clamp(x: float, lim: float) -> float:
-    return max(-lim, min(lim, x))
-
-
-def normalisation(rec: ClipRecord, video_mean_luma: float | None, video_mean_u: float | None,
-                  video_mean_v: float | None) -> tuple[float, float]:
-    vals = (rec.mean_luma, rec.mean_u, rec.mean_v, video_mean_luma, video_mean_u, video_mean_v)
-    if any(v is None for v in vals):
-        return (0.0, 0.0)
-    brightness = _clamp(video_mean_luma - rec.mean_luma, NORM_BRIGHTNESS_MAX)
-    warmth_gap = (rec.mean_v - rec.mean_u) - (video_mean_v - video_mean_u)
-    # Ruling R17: warmer than average -> POSITIVE kelvin offset. Measured on both backends:
-    # a positive temperature offset (6500 K + k) cools the picture, a negative one warms it.
-    temp_k = _clamp(TEMP_K_PER_UV * warmth_gap, NORM_TEMP_MAX_K)
-    return (float(brightness), float(temp_k))
 
 
 # ---------------------------------------------------------------- similarity
@@ -268,15 +274,15 @@ def _theme_sims(recs: list[ClipRecord], embeddings: dict[str, np.ndarray] | None
     return out
 
 
-def _length_of(lengths: list[float]) -> float:
-    return sum(lengths) - DISSOLVE_S * (len(lengths) - 1) if lengths else 0.0
+def _length_of(lengths: list[float], dissolve_s: float = DISSOLVE_S) -> float:
+    return sum(lengths) - dissolve_s * (len(lengths) - 1) if lengths else 0.0
 
 
-def _trim(lengths: list[float], target: float) -> list[float] | None:
+def _trim(lengths: list[float], target: float, dissolve_s: float = DISSOLVE_S) -> list[float] | None:
     """Shorten from the end so the timeline equals ``target``, keeping every clip
     >= MIN_CLIP_S. Returns the lengths unchanged when already <= target, or None
     when trimming alone cannot absorb the excess."""
-    excess = _length_of(lengths) - target
+    excess = _length_of(lengths, dissolve_s) - target
     if excess <= _EPS:
         return list(lengths)
     trial = list(lengths)
@@ -290,7 +296,7 @@ def _trim(lengths: list[float], target: float) -> list[float] | None:
 
 
 def _fit_to_duration(chosen: list[ClipRecord], unused: list[ClipRecord],
-                     target: float) -> tuple[list[ClipRecord], list[float]]:
+                     target: float, dissolve_s: float = DISSOLVE_S) -> tuple[list[ClipRecord], list[float]]:
     """Make ``chosen`` land exactly on ``target`` (or as close as possible below it).
 
     When trimming cannot absorb the excess (clips already at MIN_CLIP_S), first try
@@ -303,15 +309,15 @@ def _fit_to_duration(chosen: list[ClipRecord], unused: list[ClipRecord],
     unused = list(unused)
     while True:
         lens = [_usable(r) for r in chosen]
-        fitted = _trim(lens, target)
+        fitted = _trim(lens, target, dissolve_s)
         if fitted is not None:
             return chosen, fitted
-        excess = _length_of(lens) - target
+        excess = _length_of(lens, dissolve_s) - target
         slack = sum(max(0.0, ln - MIN_CLIP_S) for ln in lens)
         removed = False
         for i in range(len(lens) - 1, -1, -1):
             rest = lens[:i] + lens[i + 1:]
-            new_excess = _length_of(rest) - target
+            new_excess = _length_of(rest, dissolve_s) - target
             new_slack = slack - max(0.0, lens[i] - MIN_CLIP_S)
             if -_EPS <= new_excess <= new_slack + _EPS:
                 chosen.pop(i)
@@ -320,17 +326,17 @@ def _fit_to_duration(chosen: list[ClipRecord], unused: list[ClipRecord],
         if removed:
             continue
         chosen.pop()
-        while unused and _length_of([_usable(r) for r in chosen]) < target:
+        while unused and _length_of([_usable(r) for r in chosen], dissolve_s) < target:
             chosen.append(unused.pop(0))
 
 
-def _count_starting_before(items: list[PlanItem], t: float) -> int:
+def _count_starting_before(items: list[PlanItem], t: float, dissolve_s: float = DISSOLVE_S) -> int:
     start, n = 0.0, 0
     for it in items:
         if start >= t:
             break
         n += 1
-        start += (it.src_out - it.src_in) - DISSOLVE_S
+        start += (it.src_out - it.src_in) - dissolve_s
     return n
 
 
@@ -351,23 +357,13 @@ def eligible_clips(topics: list[str], clips: list[ClipRecord], ratings: dict[str
     return eligible
 
 
-def item_for(rec: ClipRecord, length: float, score: float, means) -> PlanItem:
+def item_for(rec: ClipRecord, length: float, score: float, means=None) -> PlanItem:
     """Plan item showing ``length`` seconds of the clip from its trimmed head."""
-    b, k = normalisation(rec, *means)
+    # Keep the previous timeline schema, but leave all grading to the editor.
     return PlanItem(clip_id=rec.clip_id, rel_path=rec.rel_path, clone_rel=rec.clone_rel or "",
                     src_in=TRIM_HEAD_S, src_out=TRIM_HEAD_S + length, src_fps=rec.fps,
-                    score=score, topic=rec.topic, norm_brightness=b, norm_temperature_k=k)
-
-
-def video_means(recs: list[ClipRecord]) -> tuple[float | None, float | None, float | None]:
-    """Mean luma / U / V of the clips of one video (None when no clip was measured)."""
-    metric = [r for r in recs
-              if r.mean_luma is not None and r.mean_u is not None and r.mean_v is not None]
-    if not metric:
-        return (None, None, None)
-    n = len(metric)
-    return (sum(r.mean_luma for r in metric) / n, sum(r.mean_u for r in metric) / n,
-            sum(r.mean_v for r in metric) / n)
+                    score=score, topic=rec.topic, norm_brightness=0.0, norm_temperature_k=0.0,
+                    source_luma=getattr(rec, "mean_luma", None))
 
 
 def build_plan(req: PlanRequest, clips: list[ClipRecord], ratings: dict[str, Rating],
@@ -394,15 +390,15 @@ def build_plan(req: PlanRequest, clips: list[ClipRecord], ratings: dict[str, Rat
     sim = _Sim(eligible, embeddings)
 
     if not req.beauty:
-        return _with_rounds(req, fps, [], BEAUTY_NONE, eligible, ranked, scores, sim, past, now)
+        return _with_rounds(req, fps, [], BEAUTY_NONE, ranked, scores, sim, past, now)
 
     def net(r: ClipRecord) -> float:
-        return _usable(r) - DISSOLVE_S
+        return _usable(r) - req.dissolve_s
 
     target = float(req.duration_s)
     # Footage shorter than the video: it is shown again and again, in rounds. The beauty
     # part then is a small share of it, so that the first round still has clips of its own.
-    footage = _length_of([_usable(r) for r in eligible])
+    footage = _length_of([_usable(r) for r in eligible], req.dissolve_s)
     looping = footage < target - _EPS
     # timeline length = sum(usable) - DISSOLVE*(n-1) = sum(usable - DISSOLVE) + DISSOLVE
     opening_goal = min(float(OPENING_S), target)
@@ -412,10 +408,10 @@ def build_plan(req: PlanRequest, clips: list[ClipRecord], ratings: dict[str, Rat
     # Opening: best scores, skipping a candidate similar to the previous pick.
     remaining = list(ranked)
     opening: list[ClipRecord] = []
-    length = DISSOLVE_S  # empty-sum baseline (see identity above)
+    length = req.dissolve_s  # empty-sum baseline (see identity above)
     # Keep adding while the NEXT clip would start before the goal (start = length - DISSOLVE),
     # so nothing outside the opening starts inside the first OPENING_S seconds.
-    while remaining and (not opening or length - DISSOLVE_S < opening_goal):
+    while remaining and (not opening or length - req.dissolve_s < opening_goal):
         idx = 0
         if opening:
             prev = opening[-1].clip_id
@@ -428,9 +424,8 @@ def build_plan(req: PlanRequest, clips: list[ClipRecord], ratings: dict[str, Rat
         length += net(pick)
 
     if looping:
-        means = video_means(eligible)
-        beauty = [item_for(r, _usable(r), scores[r.clip_id], means) for r in opening]
-        return _with_rounds(req, fps, beauty, BEAUTY_AUTO, eligible, ranked, scores, sim,
+        beauty = [item_for(r, _usable(r), scores[r.clip_id]) for r in opening]
+        return _with_rounds(req, fps, beauty, BEAUTY_AUTO, ranked, scores, sim,
                             past, now)
 
     # Rest: next ranked clips until the timeline is long enough.
@@ -456,16 +451,15 @@ def build_plan(req: PlanRequest, clips: list[ClipRecord], ratings: dict[str, Rat
 
     chosen = opening + ordered
     unused = remaining[len(rest):]
-    chosen, lengths = _fit_to_duration(chosen, unused, target)
+    chosen, lengths = _fit_to_duration(chosen, unused, target, req.dissolve_s)
 
-    means = video_means(chosen)
-    items = [item_for(r, ln, scores[r.clip_id], means) for r, ln in zip(chosen, lengths)]
+    items = [item_for(r, ln, scores[r.clip_id]) for r, ln in zip(chosen, lengths)]
 
-    total = timeline_length(items)
+    total = timeline_length(items, req.dissolve_s)
     shortfall = max(0.0, target - total)
     if shortfall <= _EPS:
         shortfall = 0.0
-    count = _count_starting_before(items, OPENING_S)
+    count = _count_starting_before(items, OPENING_S, req.dissolve_s)
     return Plan(request=req, fps=fps, items=items, total_s=total, shortfall_s=shortfall,
                 opening_count=count, created=now, beauty_count=count,
                 rounds=[count] if len(items) > count else [])
@@ -513,8 +507,7 @@ def _order_round(pool: list[ClipRecord], prev: str | None, seen: set[tuple[str, 
 
 
 def _append_rounds(req: PlanRequest, beauty: list[PlanItem], ranked: list[ClipRecord],
-                   scores: dict[str, float], sim: _Sim, past: set[tuple[str, str]],
-                   means) -> tuple[list[PlanItem], list[int]]:
+                   scores: dict[str, float], sim: _Sim, past: set[tuple[str, str]]) -> tuple[list[PlanItem], list[int]]:
     """Items after the beauty part: passes over the footage until the video is long enough.
     The first pass leaves out the clips of the beauty part; the last one stops where the
     video is long enough and is trimmed to land on the duration."""
@@ -523,7 +516,7 @@ def _append_rounds(req: PlanRequest, beauty: list[PlanItem], ranked: list[ClipRe
     seen = set(zip(ids, ids[1:]))
     in_beauty = set(ids)
     cur = ids[-1] if ids else None
-    total = timeline_length(beauty)
+    total = timeline_length(beauty, req.dissolve_s)
     chosen: list[ClipRecord] = []
     starts: list[int] = []
     k = 0
@@ -541,7 +534,7 @@ def _append_rounds(req: PlanRequest, beauty: list[PlanItem], ranked: list[ClipRe
                 if room >= target - _EPS:
                     break
                 keep.append(r)
-                room += _usable(r) - (DISSOLVE_S if (beauty or keep[:-1]) else 0.0)
+                room += _usable(r) - (req.dissolve_s if (beauty or keep[:-1]) else 0.0)
             pool = keep
         pool.sort(key=lambda r: r.clip_id)
         order: list[ClipRecord] = []
@@ -552,7 +545,7 @@ def _append_rounds(req: PlanRequest, beauty: list[PlanItem], ranked: list[ClipRe
             if length >= target - _EPS:
                 break
             order.append(r)
-            length += _usable(r) - (DISSOLVE_S if (beauty or chosen or order[:-1]) else 0.0)
+            length += _usable(r) - (req.dissolve_s if (beauty or chosen or order[:-1]) else 0.0)
         starts.append(len(beauty) + len(chosen))
         for r in order:
             if cur is not None:
@@ -561,26 +554,26 @@ def _append_rounds(req: PlanRequest, beauty: list[PlanItem], ranked: list[ClipRe
         chosen += order
         total = length
     lengths = [_usable(r) for r in chosen]
-    room = target - timeline_length(beauty) + (DISSOLVE_S if beauty else 0.0)
+    room = target - timeline_length(beauty, req.dissolve_s) + (req.dissolve_s if beauty else 0.0)
     while lengths:
-        fitted = _trim(lengths, room)
+        fitted = _trim(lengths, room, req.dissolve_s)
         if fitted is not None:
             lengths = fitted
             break
         lengths.pop()  # clips already at their shortest: drop the last one instead
         chosen.pop()
     starts = [s for s in starts if s < len(beauty) + len(chosen)]
-    items = [item_for(r, ln, scores[r.clip_id], means) for r, ln in zip(chosen, lengths)]
+    items = [item_for(r, ln, scores[r.clip_id]) for r, ln in zip(chosen, lengths)]
     return items, starts
 
 
 def _with_rounds(req: PlanRequest, fps: Fraction, beauty: list[PlanItem], source: str,
-                 eligible: list[ClipRecord], ranked: list[ClipRecord],
+                 ranked: list[ClipRecord],
                  scores: dict[str, float], sim: _Sim, past: set[tuple[str, str]],
                  now: datetime) -> Plan:
-    rest, starts = _append_rounds(req, beauty, ranked, scores, sim, past, video_means(eligible))
+    rest, starts = _append_rounds(req, beauty, ranked, scores, sim, past)
     items = beauty + rest
-    total = timeline_length(items)
+    total = timeline_length(items, req.dissolve_s)
     shortfall = max(0.0, float(req.duration_s) - total)
     return Plan(request=req, fps=fps, items=items, total_s=total,
                 shortfall_s=0.0 if shortfall <= 1e-6 else shortfall,
@@ -603,15 +596,8 @@ def rebuild_rounds(plan: Plan, clips: list[ClipRecord], ratings: dict[str, Ratin
                                     theme.get(r.clip_id), plan.fps)
               for r in eligible}
     ranked = sorted(eligible, key=lambda r: (-scores[r.clip_id], r.clip_id))
-    # one colour balance for the whole video: a clip of the beauty part looks the same
-    # when a round shows it again
-    means = video_means(eligible)
-    by_id = {r.clip_id: r for r in eligible}
-    for i, it in enumerate(beauty):
-        if it.clip_id in by_id:
-            b, k = normalisation(by_id[it.clip_id], *means)
-            beauty[i] = replace(it, norm_brightness=b, norm_temperature_k=k)
-    return _with_rounds(plan.request, plan.fps, beauty, plan.beauty_source, eligible, ranked,
+    beauty = [replace(it, norm_brightness=0.0, norm_temperature_k=0.0) for it in beauty]
+    return _with_rounds(plan.request, plan.fps, beauty, plan.beauty_source, ranked,
                         scores, _Sim(eligible, embeddings), past_pairs or set(), now)
 
 
@@ -633,8 +619,7 @@ def pick_beauty(plan: Plan, clip_ids: list[str], clips: list[ClipRecord],
     missing = [c for c in order if c not in by_id]
     if missing:
         raise ValueError(", ".join(missing))
-    means = video_means(eligible)
-    beauty = [item_for(by_id[c], _usable(by_id[c]), (by_id[c].tech_score or 0.0) / 100.0, means)
+    beauty = [item_for(by_id[c], _usable(by_id[c]), (by_id[c].tech_score or 0.0) / 100.0)
               for c in order]
     base = replace(plan, items=beauty, beauty_count=len(beauty), beauty_source=BEAUTY_PICKED,
                    rounds=[])

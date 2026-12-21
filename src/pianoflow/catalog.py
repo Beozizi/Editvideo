@@ -3,8 +3,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import sqlite3
+import stat
+import sys
 import threading
 from dataclasses import dataclass
 from fractions import Fraction
@@ -13,6 +16,7 @@ from typing import Callable, Iterator
 from urllib.parse import quote
 
 from .ffmpeg import FFmpeg, FFmpegError
+from .sources import Library
 from .spec import JUNK_DIR_NAMES, JUNK_SUFFIXES, VIDEO_EXT
 
 MAX_SUBDIRS = 2  # subfolders allowed between a topic folder and the file
@@ -21,52 +25,84 @@ _STAMP = re.compile(r"\d{4}(-\d{2}){5}")
 _DROP = {"4k", "utc", "hd", "uhd", "fps"}
 
 
+def _entries(folder: Path, fresh: bool = False) -> list[os.DirEntry | Path]:
+    # For a full refresh that can prune every topic, use fresh stats. For normal
+    # desktop scans, Windows already returns size and mtime in the SMB listing.
+    if fresh:
+        return sorted(folder.iterdir(), key=lambda p: p.name.lower())
+    with os.scandir(folder) as entries:
+        return sorted(entries, key=lambda e: e.name.lower())
+
+
+def _kind(entry: os.DirEntry | Path) -> tuple[bool, os.stat_result | None]:
+    """(directory, nonempty video metadata). At most one stat per clip."""
+    if isinstance(entry, Path):
+        st = entry.stat()
+        if stat.S_ISDIR(st.st_mode):
+            return True, None
+    else:
+        if entry.is_dir():
+            return True, None
+        st = None
+    suffix = os.path.splitext(entry.name)[1].lower()
+    if suffix in JUNK_SUFFIXES or suffix not in VIDEO_EXT:
+        return False, None
+    if st is None:
+        st = entry.stat()
+    return False, st if stat.S_ISREG(st.st_mode) and st.st_size > 0 else None
+
+
+def _discover(root: Path, only: set[str] | None, errors: list[Path] | None,
+              *, loose: bool = True, fresh: bool = False
+              ) -> tuple[bool, Iterator[tuple[Path, str, os.stat_result]]]:
+    """List root once, preserving the old order (topics before loose clips)."""
+    def unreadable(folder: Path) -> None:
+        if errors is not None and folder not in errors:
+            errors.append(folder)
+
+    def read(folder: Path):
+        try:
+            return _entries(folder, fresh)
+        except OSError:
+            unreadable(folder)
+            return []
+
+    def walk(folder, entries, topic, depth):
+        # Depth 0 is the first-level topic folder. Depth -1 is the library.
+        pending = []
+        for e in entries:
+            if e.name.startswith(".") or e.name in JUNK_DIR_NAMES:
+                continue
+            if depth < 0 and only is not None and e.name not in only and topic not in only:
+                continue
+            try:
+                is_dir, st = _kind(e)
+            except OSError:
+                # An unavailable entry must never be interpreted as a deleted clip.
+                unreadable(folder)
+                continue
+            if is_dir:
+                if depth >= MAX_SUBDIRS or (depth < 0 and only is not None and e.name not in only):
+                    continue
+                child = folder / e.name
+                yield from walk(child, read(child), e.name if depth < 0 else topic, depth + 1)
+            elif st is not None:
+                if depth >= 0:
+                    yield folder / e.name, topic, st
+                elif loose and (only is None or topic in only):
+                    pending.append((folder / e.name, topic, st))
+        yield from pending
+
+    entries = read(root)
+    return bool(entries), walk(root, entries, loose_topic(root), -1)
+
+
 def iter_source_files(root: Path, only: set[str] | None = None,
                       errors: list[Path] | None = None) -> Iterator[Path]:
-    """only: names of the first-level folders to walk (None = all of them).
-    errors: gets every folder below root that could not be listed."""
-    root = Path(root)
-
-    def walk(d: Path, depth: int) -> Iterator[Path]:
-        # depth = number of folders below the topic folder (topic folder itself = 0)
-        try:
-            entries = sorted(d.iterdir(), key=lambda p: p.name.lower())
-        except OSError:
-            if errors is not None:
-                errors.append(d)
-            return
-        for p in entries:
-            name = p.name
-            if name.startswith("."):
-                continue
-            if p.is_dir():
-                if name in JUNK_DIR_NAMES:
-                    continue
-                if depth < MAX_SUBDIRS:
-                    yield from walk(p, depth + 1)
-            elif p.is_file():
-                suffix = p.suffix.lower()
-                if suffix in JUNK_SUFFIXES or suffix not in VIDEO_EXT:
-                    continue
-                try:
-                    if p.stat().st_size == 0:
-                        continue
-                except OSError:
-                    continue
-                yield p
-
-    try:
-        tops = sorted(root.iterdir(), key=lambda p: p.name.lower())
-    except OSError:
-        if errors is not None:
-            errors.append(root)
-        return
-    for t in tops:
-        if t.name.startswith(".") or t.name in JUNK_DIR_NAMES:
-            continue
-        if t.is_dir() and (only is None or t.name in only):
-            yield from walk(t, 0)
-        # files directly under root: see iter_library
+    """Only clips inside first-level topic folders, excluding loose root files."""
+    _, rows = _discover(Path(root), only, errors, loose=False)
+    for path, _, _ in rows:
+        yield path
 
 
 def topic_of(path: Path, root: Path) -> str:
@@ -162,16 +198,34 @@ class Catalog:
         self._db.commit()
 
     def upsert(self, rec: ClipRecord) -> None:
-        vals = (rec.clip_id, rec.rel_path, rec.topic, rec.size, rec.mtime, rec.duration,
-                rec.fps.numerator, rec.fps.denominator, rec.width, rec.height, rec.transfer,
-                rec.primaries, json.dumps(rec.keywords, ensure_ascii=False), rec.tech_score,
-                rec.mean_luma, rec.mean_u, rec.mean_v, rec.clone_rel, rec.clone_failed,
-                rec.embedding)
+        self.upsert_many([rec])
+
+    def upsert_many(self, records: list[ClipRecord]) -> None:
+        if not records:
+            return
+        vals = [(rec.clip_id, rec.rel_path, rec.topic, rec.size, rec.mtime, rec.duration,
+                 rec.fps.numerator, rec.fps.denominator, rec.width, rec.height, rec.transfer,
+                 rec.primaries, json.dumps(rec.keywords, ensure_ascii=False), rec.tech_score,
+                 rec.mean_luma, rec.mean_u, rec.mean_v, rec.clone_rel, rec.clone_failed,
+                 rec.embedding) for rec in records]
         sql = (f"INSERT OR REPLACE INTO clips ({','.join(_COLS)}) "
                f"VALUES ({','.join('?' * len(_COLS))})")
+        with self._lock, self._db:
+            self._db.executemany(sql, vals)
+
+    def _scan_index(self, *, topics: bool = False) -> dict[str, tuple[int, float, str | None]]:
+        # A scan does not need score data, embeddings or deserialized keyword lists.
+        # Intern labels so the source path is not held once for every single clip.
+        label = "topic" if topics else "NULL"
         with self._lock:
-            self._db.execute(sql, vals)
-            self._db.commit()
+            return {cid: (size, mtime, sys.intern(topic) if topic is not None else None)
+                    for cid, size, mtime, topic in self._db.execute(
+                        f"SELECT clip_id, size, mtime, {label} FROM clips")}
+
+    def _relabel(self, changes: list[tuple[str, str, str]]) -> None:
+        if changes:
+            with self._lock, self._db:
+                self._db.executemany("UPDATE clips SET topic=? WHERE clip_id=? AND topic=?", changes)
 
     def _query(self, where: str = "", args: tuple = ()) -> list[ClipRecord]:
         with self._lock:
@@ -199,16 +253,19 @@ class Catalog:
     def needs_score(self) -> list[ClipRecord]:
         return self._query("WHERE tech_score IS NULL")
 
-    def remove_missing(self, seen: set[str], topics: set[str] | None = None) -> int:
+    def remove_missing(self, seen: set[str], topics: set[str] | None = None,
+                       *, owners: list[Library] | None = None) -> int:
         """Drop rows not in ``seen`` (files deleted from the library): a video is rendered
         from the original, so such a clip is not usable any more. topics: only rows of
         these topics are considered."""
         with self._lock:
-            rows = self._db.execute("SELECT clip_id, topic FROM clips").fetchall()
+            rows = self._db.execute("SELECT clip_id, topic, rel_path FROM clips")
             gone = [(r[0],) for r in rows
-                    if r[0] not in seen and (topics is None or r[1] in topics)]
-            self._db.executemany("DELETE FROM clips WHERE clip_id = ?", gone)
-            self._db.commit()
+                    if r[0] not in seen and (topics is None or r[1] in topics)
+                    and (owners is None or any(lib.owns(r[2]) for lib in owners))]
+            if gone:
+                self._db.executemany("DELETE FROM clips WHERE clip_id = ?", gone)
+                self._db.commit()
         return len(gone)
 
     def remove_duplicates_of(self, seen: set[str],
@@ -223,8 +280,9 @@ class Catalog:
             fresh = {key(r) for r in rows if r[0] in seen}
             gone = [(r[0],) for r in rows if r[0] not in seen and key(r) in fresh
                     and not (exists is not None and exists(r[1]))]
-            self._db.executemany("DELETE FROM clips WHERE clip_id = ?", gone)
-            self._db.commit()
+            if gone:
+                self._db.executemany("DELETE FROM clips WHERE clip_id = ?", gone)
+                self._db.commit()
         return len(gone)
 
     def topic_counts(self) -> dict[str, tuple[int, int]]:
@@ -239,71 +297,113 @@ class Catalog:
             self._db.close()
 
 
-def scan_library(ff: FFmpeg, root: Path, catalog: Catalog,
+def scan_library(ff: FFmpeg, root: Path | tuple[Library, ...], catalog: Catalog,
                  log: Callable[[str], None], only: set[str] | None = None) -> ScanStats:
-    """only: topics (first-level folders) to scan; the rest of the catalog is left alone."""
-    root = Path(root)
+    """Scan selected topics. Source-qualified paths keep identical filenames independent.
+
+    A bare Path retains the old best-effort scan behavior. With configured libraries,
+    fail if a requested source cannot be read rather than plan from stale cached clips.
+    """
+    legacy = not isinstance(root, tuple)
+    libraries = (Library(Path(root)),) if legacy else root
+    selected: list[tuple[Library, set[str] | None]] = []
+    remaining = set(only or ())
+    for lib in libraries:
+        if only is None or legacy:
+            selected.append((lib, only))
+            remaining.clear()
+            continue
+        names = {name: raw for name in remaining if (raw := lib.raw_topic(name)) is not None}
+        if names:
+            selected.append((lib, set(names.values())))
+            remaining.difference_update(names)
+    if remaining:
+        raise ValueError("Nguồn footage không còn trong cài đặt: " + ", ".join(sorted(remaining)))
+
     stats = ScanStats()
     seen: set[str] = set()
-    unread: list[Path] = []
-    for path, topic in iter_library(root, only, unread):
-        rel = path.relative_to(root).as_posix()
-        cid = clip_id_for(rel)
-        seen.add(cid)
-        try:
-            st = path.stat()
-        except OSError:
-            log(f"Bỏ qua (không đọc được): {rel}")
-            stats.skipped += 1
-            continue
-        old = catalog.get(cid)
-        if old is not None and old.size == st.st_size and old.mtime == st.st_mtime:
-            stats.unchanged += 1
-            continue
-        try:
-            info = ff.probe(path)
-        except FFmpegError:
-            log(f"Bỏ qua (không đọc được): {rel}")
-            stats.skipped += 1
-            continue
-        # a changed file gets a fresh record: stale clone/score data is reset
-        catalog.upsert(ClipRecord(
-            clip_id=cid, rel_path=rel, topic=topic, size=st.st_size,
-            mtime=st.st_mtime, duration=info.duration, fps=info.fps, width=info.width,
-            height=info.height, transfer=info.transfer, primaries=info.primaries,
-            keywords=keywords_of(path),
-        ))
-        if old is None:
-            stats.added += 1
-        else:
-            stats.updated += 1
-    # only after a complete walk (a stopped scan must not look like "files are gone"), and
-    # never when nothing at all was found: that is a network problem, not an empty library
-    if unread:
-        # a folder that could not be listed is a network hiccup, not deleted footage: its
-        # clips (and their scores) stay, and nothing is dropped in this run
-        log(f"Không đọc được thư mục {unread[0]}"
-            + (f" (và {len(unread) - 1} thư mục khác)" if len(unread) > 1 else "")
-            + ". Lượt này không bỏ clip nào khỏi danh mục; hãy chạy lại khi NAS ổn định.")
-    elif seen or (only is not None and _has_entries(root)):
-        # A scan of chosen folders that finds nothing means those folders were emptied or
-        # deleted (the library itself was listed and is not empty): their clips go too.
-        stats.removed = catalog.remove_missing(seen, only)
-        # The same file may already be in the catalog under another path: it was scanned
-        # earlier with a different library folder (e.g. the folder "Iceland" itself, now its
-        # parent). Keeping both would put the same footage twice into one video. A scan of
-        # chosen folders checks that the other file is really gone: one clip copied into two
-        # folders must keep both rows and their scores.
-        gone = (lambda rel: _is_file(root / rel)) if only is not None else None
-        stats.orphaned = catalog.remove_duplicates_of(seen, gone) if seen else 0
-    return stats
+    known = catalog._scan_index(topics=not legacy)
+    relabeled: list[tuple[str, str, str]] = []
+    complete: list[Library] = []
+    failed: list[Path] = []
 
+    def discover() -> Iterator[tuple[Path, str, str, os.stat_result]]:
+        for lib, chosen in selected:
+            unread: list[Path] = []
+            populated, rows = _discover(lib.root, chosen, unread, fresh=only is None and bool(known))
+            found = False
+            labels = {}
+            for path, topic, st in rows:
+                found = True
+                rel = lib.rel(path.relative_to(lib.root).as_posix())
+                if topic not in labels:
+                    labels[topic] = lib.topic(topic)
+                yield path, rel, labels[topic], st
+            if unread:
+                failed.append(lib.root)
+                msg = (f"Không đọc được thư mục {unread[0]}"
+                       + (f" (và {len(unread) - 1} thư mục khác)" if len(unread) > 1 else "")
+                       + ". Đã giữ danh mục của nguồn này. Kiểm tra lại kết nối ổ đĩa hoặc NAS.")
+                if not legacy and only is not None:
+                    raise ValueError(msg)
+                log(msg)
+            elif found or (only is not None and populated):
+                complete.append(lib)
+            elif not legacy and only is not None:
+                # An empty mount may be a disconnected network drive.
+                raise ValueError(f"Nguồn footage đang trống: {lib.root}. Kiểm tra lại thư mục.")
 
-def _has_entries(root: Path) -> bool:
+    batch: list[ClipRecord] = []
     try:
-        return any(True for _ in root.iterdir())
-    except OSError:
-        return False
+        for path, rel, topic, st in discover():
+            cid = clip_id_for(rel)
+            seen.add(cid)
+            old = known.get(cid)
+            if old and old[0] == st.st_size and old[1] == st.st_mtime:
+                # A Windows root re-added with different casing keeps its stable ID
+                # but its human-readable topic may now have a different suffix.
+                if old[2] is not None and old[2] != topic:
+                    relabeled.append((topic, cid, old[2]))
+                stats.unchanged += 1
+                continue
+            try:
+                info = ff.probe(path)
+            except FFmpegError:
+                log(f"Bỏ qua (không đọc được): {rel}")
+                stats.skipped += 1
+                continue
+            # A changed file gets a fresh record: stale score data is reset.
+            batch.append(ClipRecord(
+                clip_id=cid, rel_path=rel, topic=topic, size=st.st_size,
+                mtime=st.st_mtime, duration=info.duration, fps=info.fps, width=info.width,
+                height=info.height, transfer=info.transfer, primaries=info.primaries,
+                keywords=keywords_of(path),
+            ))
+            if old is None:
+                stats.added += 1
+            else:
+                stats.updated += 1
+            if len(batch) == 32:
+                ready, batch = batch, []
+                catalog.upsert_many(ready)
+    finally:
+        # Keep completed probes on cancellation. No SQLite lock is held over NAS I/O.
+        catalog.upsert_many(batch)
+    catalog._relabel(relabeled)
+    # Do not prune during a partial or cancelled walk. In particular, a full scan
+    # after removing a source from settings cannot delete that source's scores.
+    if complete:
+        stats.removed = catalog.remove_missing(seen, only, owners=complete)
+        if legacy and seen and only is not None:
+            # Old single-source scans may relink after a change of parent folder.
+            # Never probe paths that belong to another library.
+            lib = libraries[0]
+            stats.orphaned = catalog.remove_duplicates_of(
+                seen, lambda rel: not lib.owns(rel) or _is_file(lib.root / rel))
+    elif not legacy and only is None and len(failed) == len(selected):
+        raise ValueError("Không đọc được nguồn footage. Kiểm tra ổ đĩa hoặc NAS: "
+                         + ", ".join(str(p) for p in failed))
+    return stats
 
 
 def _is_file(p: Path) -> bool:
@@ -311,18 +411,6 @@ def _is_file(p: Path) -> bool:
         return p.is_file()
     except OSError:
         return True     # cannot tell: keep the row
-
-
-def _is_clip_file(p: Path) -> bool:
-    if p.name.startswith(".") or not p.is_file():
-        return False
-    suffix = p.suffix.lower()
-    if suffix in JUNK_SUFFIXES or suffix not in VIDEO_EXT:
-        return False
-    try:
-        return p.stat().st_size > 0
-    except OSError:
-        return False
 
 
 def loose_topic(root: Path) -> str:
@@ -333,10 +421,19 @@ def loose_topic(root: Path) -> str:
 def list_folders(root: Path) -> tuple[list[str], bool]:
     """(first-level folders, whether clips lie directly in root). Raises OSError when the
     folder cannot be read."""
-    entries = sorted(Path(root).iterdir(), key=lambda p: p.name.lower())
-    dirs = [p.name for p in entries
-            if p.is_dir() and not p.name.startswith(".") and p.name not in JUNK_DIR_NAMES]
-    loose = any(_is_clip_file(p) for p in entries)   # the same rule as the scan
+    dirs = []
+    loose = False
+    for entry in _entries(Path(root)):
+        if entry.name.startswith(".") or entry.name in JUNK_DIR_NAMES:
+            continue
+        try:
+            is_dir, st = _kind(entry)
+        except OSError:
+            continue
+        if is_dir:
+            dirs.append(entry.name)
+        elif st is not None:
+            loose = True
     return dirs, loose
 
 
@@ -351,21 +448,9 @@ def iter_library(root: Path, only: set[str] | None = None,
     only: topics to walk (None = all); the loose clips count as topic ``loose_topic(root)``.
     errors: gets every folder below root that could not be listed.
     """
-    root = Path(root)
-    for path in iter_source_files(root, only, errors):
-        yield path, topic_of(path, root)
-    topic = loose_topic(root)
-    if only is not None and topic not in only:
-        return
-    try:
-        entries = sorted(root.iterdir(), key=lambda p: p.name.lower())
-    except OSError:
-        if errors is not None:
-            errors.append(root)
-        return
-    for p in entries:
-        if _is_clip_file(p):
-            yield p, topic
+    _, rows = _discover(Path(root), only, errors)
+    for path, topic, _ in rows:
+        yield path, topic
 
 
 @dataclass(frozen=True)

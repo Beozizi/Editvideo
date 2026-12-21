@@ -29,6 +29,7 @@ STATIC_DIR = Path(__file__).resolve().parent / "static"
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 PROGRESS_RE = re.compile(r"^\s*\[\s*(\d{1,3})%\]\s*(.*)$")
 MAX_BODY = 1_000_000
+MAX_DRAIN = 256 * 1024 * 1024   # most of an oversized body is read off the socket before 413
 LOG_KEEP = 400
 LOG_SEND = 200
 _CONTENT_TYPES = {".html": "text/html", ".css": "text/css", ".js": "text/javascript",
@@ -60,7 +61,10 @@ def read_raw_config(path: Path) -> dict:
 
 def norm_path(text: str) -> str:
     """What a person typed or pasted -> a path string safe to store in TOML."""
-    return str(text or "").strip().strip('"').replace("\\", "/").rstrip("/") if text else ""
+    path = str(text or "").strip().strip('"').replace("\\", "/")
+    if re.fullmatch(r"[a-zA-Z]:/+", path):
+        return path[:3]
+    return path.rstrip("/")
 
 
 def _toml_str(value: str) -> str:
@@ -68,6 +72,7 @@ def _toml_str(value: str) -> str:
 
 
 def write_config(path: Path, paths: dict[str, str], *,
+                 additional_library_roots: tuple[str, ...] = (),
                  machine_name: str | None = None) -> None:
     """Write config.toml from the app's settings, keeping an existing [weights] block."""
     old = ""
@@ -78,6 +83,9 @@ def write_config(path: Path, paths: dict[str, str], *,
     m = re.search(r"(?ms)^\[weights\].*", old)
     lines = ["# Cấu hình Render Video HM. File này do phần Cài đặt của ứng dụng ghi ra."]
     lines += [f"{k} = {_toml_str(v)}" for k, v in paths.items()]
+    if additional_library_roots:
+        lines.append("additional_library_roots = [" +
+                     ", ".join(_toml_str(v) for v in additional_library_roots) + "]")
     if machine_name:
         lines.append(f"machine_name = {_toml_str(machine_name)}")
     text = "\n".join(lines) + "\n"
@@ -214,15 +222,16 @@ def python_exe() -> str:
     return str(exe)
 
 
-def launch_app(module: str) -> None:
+def launch_app(module: str, folder: Path | None = None) -> None:
     """Start another app of this package (its own process and window), as its launcher does."""
     exe = Path(python_exe())
     windowless = exe.with_name("pythonw.exe")
-    env = dict(os.environ, PIANOFLOW_HOME=str(home()), PYTHONUTF8="1")
+    folder = folder or home()
+    env = dict(os.environ, PIANOFLOW_HOME=str(folder), PYTHONUTF8="1")
     env.pop("PYTHONHOME", None)
     try:
-        subprocess.Popen([str(windowless if windowless.is_file() else exe), "-s", "-m", module],
-                         cwd=str(home()), env=env, creationflags=_NO_WINDOW)
+        subprocess.Popen([str(windowless if windowless.is_file() else exe), "-I", "-B", "-X", "utf8", "-m", module],
+                         cwd=str(folder), env=env, creationflags=_NO_WINDOW)
     except OSError as e:
         raise UserError(f"Không mở được ứng dụng: {e}") from e
 
@@ -232,12 +241,13 @@ def run_cli(job: Job, args: list[str], config: Path) -> tuple[int, list[str]]:
 
     Returns (exit code, output lines). Exit code -1 means it was stopped by the user.
     """
-    cmd = [python_exe(), "-s", "-m", "pianoflow", *args, "--config", str(config)]
-    env = dict(os.environ, PYTHONUTF8="1", PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8")
+    cmd = [python_exe(), "-I", "-B", "-X", "utf8", "-m", "pianoflow", *args, "--config", str(config)]
+    env = dict(os.environ, PYTHONUTF8="1", PYTHONUNBUFFERED="1", PYTHONIOENCODING="utf-8",
+               PIANOFLOW_HOME=str(config.resolve().parent))
     env.pop("PYTHONHOME", None)
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                             stdin=subprocess.DEVNULL, text=True, encoding="utf-8",
-                            errors="replace", cwd=str(home()), env=env,
+                            errors="replace", cwd=str(config.resolve().parent), env=env,
                             creationflags=_NO_WINDOW)
     job.attach(proc)
     lines: list[str] = []
@@ -265,9 +275,24 @@ def error_text(lines: list[str], fallback: str) -> str:
 _PICK_SCRIPT = r'''
 import sys, tkinter
 from tkinter import filedialog
-root = tkinter.Tk(); root.withdraw(); root.attributes("-topmost", True)
 kind, initial = sys.argv[1], sys.argv[2]
-if kind == "file":
+try:
+    root = tkinter.Tk()
+except tkinter.TclError:
+    from pianoflow.app.win_dialog import choose
+    sys.stdout.buffer.write(choose(kind, initial).encode("utf-8"))
+    sys.exit(0)
+root.withdraw()
+root.attributes("-topmost", True)
+if kind in ("font", "video", "png"):
+    title, pattern = {
+        "font": ("Chọn font chữ", "*.ttf *.otf"),
+        "png": ("Chọn ảnh PNG", "*.png"),
+        "video": ("Chọn video intro", "*.mp4 *.mov *.m4v *.mkv"),
+    }[kind]
+    p = filedialog.askopenfilename(parent=root, initialdir=initial or None,
+        title=title, filetypes=[(title, pattern)])
+elif kind == "file":
     p = filedialog.askopenfilename(parent=root, initialdir=initial or None,
         title="Chọn file LUT", filetypes=[("LUT (.cube)", "*.cube"), ("Tất cả", "*.*")])
 elif kind == "xml":
@@ -291,7 +316,7 @@ def _pick(kind: str, initial: str) -> str:
     if start and Path(start).is_file():
         start = str(Path(start).parent)
     try:
-        r = subprocess.run([python_exe(), "-s", "-c", _PICK_SCRIPT, kind, start],
+        r = subprocess.run([python_exe(), "-I", "-B", "-X", "utf8", "-c", _PICK_SCRIPT, kind, start],
                            capture_output=True, timeout=600, creationflags=_NO_WINDOW)
     except subprocess.TimeoutExpired:
         return ""
@@ -306,7 +331,7 @@ def _pick(kind: str, initial: str) -> str:
 def pick_path(kind: str, initial: str = "") -> str:
     """Native Windows chooser (folder, .cube file, .xml file, or "save": the name of a new
     .mp4). '' when cancelled or unavailable."""
-    return norm_path(_pick(kind if kind in ("file", "xml", "save") else "folder", initial))
+    return norm_path(_pick(kind if kind in ("file", "xml", "save", "font", "png", "video") else "folder", initial))
 
 
 def pick_videos(initial: str = "") -> list[str]:
@@ -403,7 +428,21 @@ class _Handler(BaseHTTPRequestHandler):
         # always take the body off the socket first: answering before the client finished
         # sending makes Windows reset the connection instead of delivering the answer
         try:
-            size = min(int(self.headers.get("Content-Length") or 0), MAX_BODY)
+            size = int(self.headers.get("Content-Length") or 0)
+            # A full 4K RGBA PNG plus its base64 envelope. Keep other routes small.
+            limit = (48 * 1024 * 1024 if self.path in ("/api/start", "/api/plan_edit")
+                     and self._host_ok() and self.headers.get("X-PianoFlow") == "1" else MAX_BODY)
+            if size < 0 or size > limit:
+                # Drain (and drop) the body first, as above, else Windows resets the
+                # connection and the page sees a network error instead of this answer.
+                left = min(size, MAX_DRAIN)
+                while left > 0:
+                    chunk = self.rfile.read(min(left, 1 << 20))
+                    if not chunk:
+                        break
+                    left -= len(chunk)
+                self._json({"ok": False, "error": "Dữ liệu quá lớn. Hãy thu nhỏ PNG intro."}, 413)
+                return
         except ValueError:
             size = 0
         raw = self.rfile.read(size) if size else b""

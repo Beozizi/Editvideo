@@ -24,11 +24,10 @@ from urllib.parse import unquote
 
 from . import music
 from .catalog import ClipRecord
-from .planner import Plan, PlanItem, PlanRequest, item_for, timeline_length, video_means
+from .planner import Plan, PlanItem, PlanRequest, item_for, timeline_length
 from .review import refresh
-from .spec import AUDIO_EXT, DISSOLVE_S, VIDEO_EXT
+from .spec import AUDIO_EXT, VIDEO_EXT
 
-MIN_ITEM_S = 2 * DISSOLVE_S + 0.5   # the render needs a body between two dissolves
 TAIL_SAFETY_S = 0.1                 # never ask for the very last frames of a clip
 PROBLEMS_MAX = 25
 
@@ -240,16 +239,19 @@ def _norm(p: str) -> str:
 
 
 def _find_record(use: Use, library_root: Path, by_rel: dict[str, ClipRecord],
-                 by_name: dict[str, list[ClipRecord]]) -> ClipRecord | None:
+                 by_name: dict[str, list[ClipRecord]], *, exact_paths: bool = False
+                 ) -> ClipRecord | None:
     root = _norm(str(library_root))
     path = _norm(use.path)
+    # Absolute paths win even when the first source used to be the second one.
+    # A removed source must never be replaced by a file of the same name.
+    rec = by_rel.get(path)
+    if rec is not None or exact_paths:
+        return rec
     if path.startswith(root + "/"):
         rec = by_rel.get(path[len(root) + 1:])
         if rec is not None:
             return rec
-    rec = by_rel.get(path)  # clip of a second store: its path is kept in full
-    if rec is not None:
-        return rec
     # relinked media or a proxy: the file name still names the clip
     name = PureWindowsPath(use.path or use.name).name.lower()
     for cand in (name, name[:-4] if name.endswith(".mp4") else None):
@@ -260,23 +262,28 @@ def _find_record(use: Use, library_root: Path, by_rel: dict[str, ClipRecord],
 
 
 def build_plan(tl: Timeline, clips: list[ClipRecord], library_root: Path,
-               request: PlanRequest, path_of=None) -> tuple[Plan, list[str]]:
+               request: PlanRequest, path_of=None, *, exact_paths: bool = False
+               ) -> tuple[Plan, list[str]]:
     """Plan for the video part. clips: every catalog record that may be referenced.
     path_of (optional): rel_path -> the original as this machine reads it, so a path the
     XML carries in that form is recognised. Returns (plan, notes). Raises ImportProblems."""
-    by_rel = {_norm(r.rel_path): r for r in clips}
-    if path_of is not None:
+    by_rel = {} if exact_paths else {_norm(r.rel_path): r for r in clips}
+    if path_of is not None or exact_paths:
         for r in clips:
-            by_rel.setdefault(_norm(str(path_of(r.rel_path))), r)
+            src = path_of(r.rel_path) if path_of else library_root / r.rel_path
+            by_rel.setdefault(_norm(str(src)), r)
     by_name: dict[str, list[ClipRecord]] = {}
-    for r in clips:
-        by_name.setdefault(PureWindowsPath(r.rel_path.replace("/", "\\")).name.lower(), []).append(r)
+    if not exact_paths:
+        for r in clips:
+            by_name.setdefault(PureWindowsPath(r.rel_path.replace("/", "\\")).name.lower(), []).append(r)
     fps = tl.fps
     # Handles around a cut: a whole number of frames before it and the rest of the dissolve
     # after it (25 fps: 12 + 13, as Premiere centres a 25-frame transition). Every clip then
     # starts on a whole frame; half-frame starts would make the dissolve offsets ambiguous.
-    lead = int(DISSOLVE_S * float(fps) / 2) / float(fps)
-    tail = DISSOLVE_S - lead
+    dissolve_s = request.dissolve_s
+    lead = (round(dissolve_s * fps) // 2) / float(fps)
+    tail = dissolve_s - lead
+    min_item_s = 2 * dissolve_s + 0.5  # keep a plain body between two dissolves
     problems: list[str] = []
     notes: list[str] = []
     picked: list[tuple[ClipRecord, float, float]] = []
@@ -284,10 +291,15 @@ def build_plan(tl: Timeline, clips: list[ClipRecord], library_root: Path,
     clamped = 0
     for k, u in enumerate(tl.video):
         where = f"Hình tại {_tc(u.cut_in, fps)}, “{u.name}”"
-        rec = _find_record(u, library_root, by_rel, by_name)
+        rec = _find_record(u, library_root, by_rel, by_name, exact_paths=exact_paths)
         if rec is None:
-            problems.append(f"{where}: không có trong danh sách clip của tool (file lạ, hoặc "
-                            "thư mục của clip này chưa được quét).")
+            if exact_paths:
+                problems.append(f"{where}: không có trong danh sách clip theo đường dẫn "
+                                f"“{u.path or u.name}”. Kiểm tra nguồn footage trong Cài đặt "
+                                "hoặc liên kết lại đúng clip gốc trong Premiere.")
+            else:
+                problems.append(f"{where}: không có trong danh sách clip của tool (file lạ, hoặc "
+                                "thư mục của clip này chưa được quét).")
             continue
         body_in = (u.src_in + (u.cut_in - u.start)) / float(fps)
         body_out = (u.src_in + (u.cut_out - u.start)) / float(fps)
@@ -297,9 +309,9 @@ def build_plan(tl: Timeline, clips: list[ClipRecord], library_root: Path,
         if src_in < lo - 1e-6 or src_out > hi + 1e-6:
             clamped += 1
         src_in, src_out = max(lo, src_in), min(hi, src_out)
-        if src_out - src_in < MIN_ITEM_S:
+        if src_out - src_in < min_item_s:
             problems.append(f"{where}: clip chỉ còn {max(0.0, src_out - src_in):.1f} giây, "
-                            f"ngắn hơn mức tối thiểu {MIN_ITEM_S:g} giây (cần chỗ cho hai "
+                            f"ngắn hơn mức tối thiểu {min_item_s:g} giây (cần chỗ cho hai "
                             "chuyển cảnh). Hãy kéo dài clip hoặc xóa đi.")
             continue
         picked.append((rec, src_in, src_out))
@@ -322,13 +334,12 @@ def build_plan(tl: Timeline, clips: list[ClipRecord], library_root: Path,
                      "không trùng hình nhau).")
     if clamped:
         notes.append(f"{clamped} điểm cắt nằm sát đầu hoặc cuối file gốc nên chuyển cảnh ở đó "
-                     "dùng ít hình hơn; video ngắn đi chưa tới nửa giây mỗi chỗ.")
-    means = video_means([rec for rec, _, _ in picked])
+                     "dùng ít hình hơn, làm video ngắn đi.")
     items: list[PlanItem] = []
     for rec, a, b in picked:
-        it = item_for(rec, b - a, (rec.tech_score or 0.0) / 100.0, means)
+        it = item_for(rec, b - a, (rec.tech_score or 0.0) / 100.0)
         items.append(replace(it, src_in=a, src_out=b))
-    total = timeline_length(items)
+    total = timeline_length(items, dissolve_s)
     plan = Plan(request=replace(request, duration_s=total), fps=fps, items=items, total_s=total,
                 shortfall_s=0.0)
     return refresh(plan), notes

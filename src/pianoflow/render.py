@@ -2,7 +2,7 @@
 
 Each segment is one ffmpeg run: one ``-ss/-t`` input per piece, every frame passes a
 per-piece colour filter (libplacebo on the Vulkan path), consecutive pieces are joined
-with a 1 s ``xfade`` dissolve. Segments end in the middle of a clip body (never inside a
+with an editor-selected dissolve. Segments end in the middle of a clip body (never inside a
 dissolve), so the joins between segments are invisible and ``-c copy`` concat is exact.
 Finished segments survive a crash/cancel and are reused on the next run (resume).
 """
@@ -15,18 +15,21 @@ import math
 import os
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from fractions import Fraction
 from pathlib import Path
-from typing import Callable, Literal
+from typing import Callable, Iterator, Literal
 
-from .ffmpeg import FFmpeg, FFmpegError
+from . import lighting
+from .ffmpeg import Cancelled, FFmpeg, FFmpegError
 from .planner import Plan, PlanItem, timeline_length
 from .sources import local_name
 from .spec import (
-    DISSOLVE_S,
     OUT_BITRATE,
     OUT_HEIGHT,
     OUT_MAXRATE,
@@ -51,7 +54,7 @@ INPUT_MARGIN_FRAMES = 3
 CONCAT_PROGRESS_SHARE = 0.03
 OUTPUT_OVERHEAD = 1.05
 DISK_FACTOR = 2.2  # segments + final file side by side
-RENDER_VERSION = 4  # v4: picture read from the original files, not from clones; bump when segment encoding changes so stale segments are not reused
+RENDER_VERSION = 7  # Chroma-keyed intro, selectable dissolves and editor-controlled lighting.
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _EPS = 1e-6
@@ -75,6 +78,7 @@ class Segment:
     index: int
     pieces: list[SegPiece]
     duration_s: float
+    start_frame: int = 0  # absolute timeline offset, including for VMAF excerpts
 
 
 # ------------------------------------------------------------------------ helpers
@@ -184,13 +188,13 @@ def split_segments(plan: Plan, src_root: Path, target_s: float = SEGMENT_TARGET_
     if not items:
         return []
     fps = Fraction(plan.fps)
-    D = DISSOLVE_S
+    D = plan.request.dissolve_s
     starts: list[float] = []
     t = 0.0
     for it in items:
         starts.append(t)
         t += (it.src_out - it.src_in) - D
-    total = timeline_length(items)
+    total = timeline_length(items, D)
     total_f = round(total * fps)
     target_f = math.ceil(Fraction(target_s) * fps - Fraction(1, 10**6))
 
@@ -202,6 +206,10 @@ def split_segments(plan: Plan, src_root: Path, target_s: float = SEGMENT_TARGET_
         hi = min(math.floor((e_ - D) * fps + _EPS), total_f - 1)
         return (lo, hi) if lo <= hi else None
 
+    # The intro is composited in software (hwdownload/overlay/hwupload on every frame of
+    # its segment), so the segment carrying it ends as soon as the intro does.
+    intro_end_f = round(_intro_end_s(plan) * fps)
+
     segs: list[Segment] = []
     pieces: list[SegPiece] = []
     seg_start_f = 0
@@ -210,6 +218,8 @@ def split_segments(plan: Plan, src_root: Path, target_s: float = SEGMENT_TARGET_
     dissolve = False
     while i < len(items):
         want_f = seg_start_f + target_f
+        if seg_start_f < intro_end_f < want_f:
+            want_f = intro_end_f
         forced = len(pieces) + 1 >= max_pieces
         bd = body(i, seg_start_f)
         cand = None
@@ -242,7 +252,8 @@ def split_segments(plan: Plan, src_root: Path, target_s: float = SEGMENT_TARGET_
                                  phase_step(it.src_fps, fps))
             src_cut = continuation_in(it, starts[i], cand, fps)
             pieces.append(SegPiece(i, path, piece_in, src_cut, dissolve))
-            segs.append(Segment(len(segs), pieces, float(Fraction(cand - seg_start_f) / fps)))
+            segs.append(Segment(len(segs), pieces, float(Fraction(cand - seg_start_f) / fps),
+                                seg_start_f))
             pieces = []
             seg_start_f = cand
             piece_in = src_cut
@@ -257,7 +268,7 @@ def split_segments(plan: Plan, src_root: Path, target_s: float = SEGMENT_TARGET_
         if i < len(items):
             piece_in = items[i].src_in
             dissolve = True
-    segs.append(Segment(len(segs), pieces, total - float(seg_start_f / fps)))
+    segs.append(Segment(len(segs), pieces, total - float(seg_start_f / fps), seg_start_f))
     return segs
 
 
@@ -352,7 +363,7 @@ CROP_H_EXPR = r"min(ih\,iw*9/16)"
 
 def piece_filter(piece: SegPiece, item: PlanItem, fps: Fraction, lut: Path | None,
                  backend: Backend, src_tags: ColorTags | None = None, *, gpu: bool = True,
-                 full_range: bool = False) -> str:
+                 full_range: bool = False, gamma: float = 1.0) -> str:
     """Per-piece colour/scale/fps chain. Input side trim is done with -ss/-t.
 
     src_tags, full_range (cuda_cpu only): the source's colour tags and levels; libplacebo
@@ -361,12 +372,12 @@ def piece_filter(piece: SegPiece, item: PlanItem, fps: Fraction, lut: Path | Non
     """
     fps = Fraction(fps)
     if backend == "vulkan":
-        temp = 6500.0 + float(item.norm_temperature_k)
-        bright = float(item.norm_brightness)
+        # Ignore legacy per-clip corrections even when resuming a saved timeline.
         opts = [f"w={OUT_WIDTH}", f"h={OUT_HEIGHT}", f"crop_w={CROP_W_EXPR}",
                 f"crop_h={CROP_H_EXPR}", f"fps={_frac_str(fps)}", "format=p010le",
-                "colorspace=bt709", "color_primaries=bt709", "color_trc=bt709", "range=tv",
-                f"brightness={_num(bright)}", f"temperature={_num(temp)}"]
+                "colorspace=bt709", "color_primaries=bt709", "color_trc=bt709", "range=tv"]
+        if gamma != 1.0:
+            opts.append(f"gamma={gamma:.7f}")
         if _needs_mixer(item.src_fps, fps):
             opts.append("frame_mixer=mitchell_clamp")
         if lut is not None:
@@ -391,14 +402,100 @@ def piece_filter(piece: SegPiece, item: PlanItem, fps: Fraction, lut: Path | Non
                     f"zscale=w={OUT_WIDTH}:h={OUT_HEIGHT}:filter=bicubic:{colour}"]
         chain = [*head, "format=yuv420p10le", rate,
                  f"settb={fps.denominator}/{fps.numerator}"]  # xfade needs equal timebases
-        # Ruling R19: no per-clip normalisation on this fallback. ffmpeg's eq/colortemperature
-        # do not match libplacebo (brightness +0.08 -> +68 vs +38 luma; colortemperature also
-        # shifts luma), so norm_brightness / norm_temperature_k are ignored here.
+        if gamma != 1.0:
+            # Work in high-precision planar RGB. No 8-bit eq filter or hard luma offset.
+            power = f"gammaval({1.0 / gamma:.7f})"
+            chain.extend(["format=gbrp16le", f"lutrgb=r={power}:g={power}:b={power}"])
         if lut is not None:
             chain.append(f"lut3d=file={filter_path(lut)}:interp=tetrahedral")
         chain.append("format=p010le")
         return ",".join(chain)
     raise ValueError(f"unknown backend {backend!r}")
+
+
+@dataclass(frozen=True)
+class _IntroLayer:
+    path: Path
+    frames: int
+    still: bool
+    key: str = ""
+
+
+def _intro_end_s(plan: Plan) -> float:
+    """Output time where the intro layers end (0.0: no intro). Review ends the beauty
+    section when the first round starts fading in, and the intro never outlives it."""
+    intro = getattr(plan.request, "intro", None)
+    if not intro or not plan.request.beauty or plan.beauty_count <= 0:
+        return 0.0
+    if not (intro.get("video") or intro.get("png_path")):
+        return 0.0
+    end = timeline_length(plan.items[:plan.beauty_count], plan.request.dissolve_s)
+    if plan.beauty_count < len(plan.items):
+        end -= plan.request.dissolve_s
+    return max(0.0, min(end, float(intro["duration"])))
+
+
+def _intro_layers(plan: Plan, seg: Segment) -> list[_IntroLayer]:
+    """Intersect the global opening with this segment. Video is below the canvas."""
+    from .intro import video_key
+    intro = getattr(plan.request, "intro", None)
+    limit = _intro_end_s(plan)
+    if limit <= 0.0:
+        return []
+    fps = Fraction(plan.fps)
+    if seg.start_frame >= round(limit * fps):
+        return []
+    layers = []
+    for key in ("video", "png_path"):
+        if not intro.get(key):
+            continue
+        still = key == "png_path"
+        seconds = limit if still else min(limit, float(intro.get("video_duration") or limit))
+        frames = min(round(seg.duration_s * fps), round(seconds * fps) - seg.start_frame)
+        if frames > 0:
+            layers.append(_IntroLayer(Path(intro[key]), frames, still, "" if still else video_key(intro)))
+    return layers
+
+
+def _composite_intro(args: list[str], parts: list[str], cur: str, seg: Segment, fps: Fraction,
+                     backend: Backend, layers: list[_IntroLayer]) -> str:
+    """The existing footage stays the timing master. No extra clip or audio stream."""
+    from .intro import key_filter
+    rate = _frac_str(fps)
+    tb = f"{fps.denominator}/{fps.numerator}"
+    download = "hwdownload,format=p010le," if backend == "vulkan" else ""
+    parts.append(f"[{cur}]{download}format=yuv420p10le,settb={tb},setpts=N[footage]")
+    cur = "footage"
+    for idx, layer in enumerate(layers, len(seg.pieces)):
+        if layer.still:
+            args += ["-framerate", rate, "-i", str(layer.path)]
+            # One RGBA frame in final canvas coordinates. Framesync holds it until
+            # the exact cut; do not loop a 4K PNG through the decoder every frame.
+            filters = "setpts=PTS-STARTPTS,scale=iw:ih:out_color_matrix=bt709:out_range=tv"
+            sync = "repeatlast=1"
+        else:
+            stop = seg.start_frame + layer.frames
+            args += ["-threads", "2", "-t", f"{float(stop / fps) + .5:.6f}", "-i", str(layer.path)]
+            # Resample before trimming on the global frame grid. Seeking directly
+            # to a mid-intro timestamp changes the phase of mixed-rate video.
+            sar = "if(gt(sar,0),sar,1)"
+            # Key only the plate, at its native resolution, before scaling
+            # the overlay. Keep the footage and the separate RGBA title intact.
+            key = key_filter(layer.key)
+            filters = (f"setpts=PTS-STARTPTS,fps={rate},"
+                       f"trim=start_frame={seg.start_frame}:end_frame={stop},setpts=PTS-STARTPTS,"
+                       f"crop=w='min(iw,ih*16/9/{sar})':h='min(ih,iw*9/16*{sar})',"
+                       f"{key}scale={OUT_WIDTH}:{OUT_HEIGHT}:out_color_matrix=bt709:out_range=tv")
+            sync = "eof_action=pass:repeatlast=0"
+        parts.append(f"[{idx}:v:0]{filters},format=yuva420p10le,setsar=1[layer{idx}]")
+        # The half-frame threshold avoids rounding ambiguity at fractional rates.
+        cutoff = float((layer.frames - 0.5) / fps)
+        parts.append(f"[{cur}][layer{idx}]overlay=format=yuv420p10:alpha=straight:"
+                     f"{sync}:enable='lt(t,{cutoff:.9f})'[mix{idx}]")
+        cur = f"mix{idx}"
+    upload = "hwupload" if backend == "vulkan" else "hwupload_cuda"
+    parts.append(f"[{cur}]format=p010le,{upload}[introout]")
+    return "introout"
 
 
 def segment_args(seg: Segment, plan: Plan, lut: Path | None, backend: Backend,
@@ -430,14 +527,18 @@ def segment_args(seg: Segment, plan: Plan, lut: Path | None, backend: Backend,
                  "-i", str(p.path)]
 
     xfade = "xfade_vulkan" if backend == "vulkan" else "xfade"
+    dissolve = plan.request.dissolve_s
+    light = lighting.controls(plan.request.lighting)
     parts: list[str] = []
     n = len(seg.pieces)
     for k, p in enumerate(seg.pieces):
         si = info.get(p.path)
-        f = piece_filter(p, plan.items[p.item_index], fps, lut, backend,
+        item = plan.items[p.item_index]
+        f = piece_filter(p, item, fps, lut, backend,
                          si.tags if si else (tags or {}).get(p.path),
                          gpu=si.gpu if si else True,
-                         full_range=si.full_range if si else False)
+                         full_range=si.full_range if si else False,
+                         gamma=lighting.gamma(light, item.source_luma, item.ai_gamma, item.clip_id))
         if k + 1 < n and not seg.pieces[k + 1].dissolve_in:
             f += f",trim=duration={_piece_len(p):.6f}"  # hard cut: drop the input margin
         # zero-based pts: after -ss the first frame sits at ~+2 ms and libplacebo/fps would
@@ -449,15 +550,18 @@ def segment_args(seg: Segment, plan: Plan, lut: Path | None, backend: Backend,
         p = seg.pieces[k]
         nxt = f"x{k}"
         if p.dissolve_in:
-            offset = max(0.0, t_end - DISSOLVE_S)
-            parts.append(f"[{cur}][p{k}]{xfade}=transition=fade:duration={_num(DISSOLVE_S)}"
+            offset = max(0.0, t_end - dissolve)
+            parts.append(f"[{cur}][p{k}]{xfade}=transition=fade:duration={_num(dissolve)}"
                          f":offset={offset:.6f}[{nxt}]")
             t_end = offset + _piece_len(p)
         else:
             parts.append(f"[{cur}][p{k}]concat=n=2:v=1:a=0[{nxt}]")
             t_end += _piece_len(p)
         cur = nxt
-    if backend == "vulkan":
+    layers = _intro_layers(plan, seg)
+    if layers:
+        out_label = _composite_intro(args, parts, cur, seg, fps, backend, layers)
+    elif backend == "vulkan":
         out_label = cur
     else:
         parts.append(f"[{cur}]format=p010le,hwupload_cuda[vout]")
@@ -576,18 +680,29 @@ def _unlink(p: Path) -> None:
         pass
 
 
+@contextmanager
+def _render_temp(directory: Path, suffix: str) -> Iterator[Path]:
+    # Reserve a fresh name beside the destination for atomic replacement. Close
+    # the handle before FFmpeg opens it on Windows. Only remove our own file.
+    with tempfile.NamedTemporaryFile(dir=directory, prefix="hm-", suffix=suffix,
+                                     delete=False) as f:
+        path = Path(f.name)
+    try:
+        yield path
+    finally:
+        _unlink(path)
+
+
 def _render_segment(ff: FFmpeg, seg: Segment, plan: Plan, lut: Path | None, backend: Backend,
                     out: Path, *, on_progress: Callable[[float], None] | None = None,
                     cancel: threading.Event | None = None,
                     info_cache: dict[Path, SourceInfo] | None = None) -> None:
-    part = out.with_name(out.stem + ".part.mp4")
-    _unlink(part)
     expected = round(seg.duration_s * Fraction(plan.fps))
     info = info_cache if info_cache is not None else {}
     for p in seg.pieces:
         if p.path not in info:
             info[p.path] = probe_source(ff, p.path)
-    try:
+    with _render_temp(out.parent, ".part.mp4") as part:
         try:
             try:
                 ff.run(segment_args(seg, plan, lut, backend, part, info=info),
@@ -603,7 +718,6 @@ def _render_segment(ff: FFmpeg, seg: Segment, plan: Plan, lut: Path | None, back
                             ((e.stderr_tail or str(e)).strip().splitlines() or [str(e)])[-1])
                 for p in seg.pieces:
                     info[p.path] = replace(info[p.path], gpu=False)
-                _unlink(part)
                 ff.run(segment_args(seg, plan, lut, backend, part, info=info),
                        duration_s=seg.duration_s, on_progress=on_progress, cancel=cancel)
         except FFmpegError as e:
@@ -614,8 +728,6 @@ def _render_segment(ff: FFmpeg, seg: Segment, plan: Plan, lut: Path | None, back
             _check_sources(seg)  # a local disk that drops mid-run looks like an early EOF
             raise RenderError(f"Đoạn {seg.index + 1} có {got} khung hình, cần {expected}.")
         os.replace(part, out)
-    finally:
-        _unlink(part)
 
 
 def moov_reserve_bytes(frames: int, duration_s: float) -> int:
@@ -630,37 +742,42 @@ def _concat_and_mux(ff: FFmpeg, segs: list[Path], audio: Path, out: Path, workdi
                     duration_s: float | None = None, frames: int = 0,
                     on_progress: Callable[[float], None] | None = None,
                     cancel: threading.Event | None = None) -> None:
-    lst = workdir / "concat.txt"
-    write_concat_list(segs, lst)
-    part = out.with_name(out.stem + ".part.mp4")
-    _unlink(part)
-    base = ["-f", "concat", "-safe", "0", "-i", str(lst), "-i", str(audio),
-            "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "copy", "-shortest"]
     # "+faststart" writes the whole file a second time (35 min for 55 GB on a hard disk);
     # reserving the index room does the same in one pass. Fall back if the room is too small.
     reserve = ["-moov_size", str(moov_reserve_bytes(frames, duration_s or 0.0))]
-    try:
+    with _render_temp(workdir, ".txt") as lst, _render_temp(out.parent, ".part.mp4") as part:
+        write_concat_list(segs, lst)
+        base = ["-f", "concat", "-safe", "0", "-i", str(lst), "-i", str(audio),
+                "-map", "0:v:0", "-map", "1:a:0", "-c:v", "copy", "-c:a", "copy", "-shortest"]
         try:
-            ff.run([*base, *reserve, str(part)], duration_s=duration_s,
-                   on_progress=on_progress, cancel=cancel)
+            try:
+                ff.run([*base, *reserve, str(part)], duration_s=duration_s,
+                       on_progress=on_progress, cancel=cancel)
+            except FFmpegError as e:
+                if "moov" not in (e.stderr_tail or "").lower():
+                    raise
+                log.warning("Chỗ dành cho chỉ mục MP4 không đủ, ghép lại theo cách cũ (chậm hơn).")
+                ff.run([*base, "-movflags", "+faststart", str(part)], duration_s=duration_s,
+                       on_progress=on_progress, cancel=cancel)
+            os.replace(part, out)
         except FFmpegError as e:
-            if "moov" not in (e.stderr_tail or "").lower():
-                raise
-            log.warning("Chỗ dành cho chỉ mục MP4 không đủ, ghép lại theo cách cũ (chậm hơn).")
-            _unlink(part)
-            ff.run([*base, "-movflags", "+faststart", str(part)], duration_s=duration_s,
-                   on_progress=on_progress, cancel=cancel)
-        os.replace(part, out)
-    except FFmpegError as e:
-        raise RenderError(f"Lỗi khi ghép các đoạn và âm thanh: {e}\n{e.stderr_tail}") from e
-    finally:
-        _unlink(part)
+            raise RenderError(f"Lỗi khi ghép các đoạn và âm thanh: {e}\n{e.stderr_tail}") from e
 
 
 def _signature(plan: Plan, lut: Path | None, backend: Backend, target_s: float,
                max_pieces: int) -> str:
+    """The plan-wide part of a segment's resume signature.
+
+    The intro layer and the per-clip lighting values are left out here and added by
+    _segment_signature only for the segments they reach, so that an intro edit (or one
+    clip's new AI estimate) re-renders those segments and not the whole video."""
+    doc = json.loads(plan.to_json())
+    doc["request"].pop("intro", None)
+    for it in doc["items"]:
+        it.pop("ai_gamma", None)
+        it.pop("source_luma", None)
     h = hashlib.sha256()
-    h.update(plan.to_json().encode("utf-8"))
+    h.update(json.dumps(doc, ensure_ascii=False, sort_keys=True).encode("utf-8"))
     if lut is not None:
         h.update(str(Path(lut).resolve()).encode("utf-8"))
         try:
@@ -671,8 +788,123 @@ def _signature(plan: Plan, lut: Path | None, backend: Backend, target_s: float,
     return h.hexdigest()
 
 
+def _segment_signature(base: str, plan: Plan, seg: Segment, light: dict | None) -> str:
+    """base plus what only this segment's output depends on: the gamma each of its clips
+    gets (as piece_filter writes it) and the intro layers that fall into it."""
+    h = hashlib.sha256(base.encode("utf-8"))
+    for p in seg.pieces:
+        it = plan.items[p.item_index]
+        g = lighting.gamma(light, it.source_luma, it.ai_gamma, it.clip_id)
+        h.update(f"|{p.item_index}:{g:.7f}".encode("utf-8"))
+    layers = _intro_layers(plan, seg)
+    if layers:
+        h.update(json.dumps(plan.request.intro, ensure_ascii=False, sort_keys=True,
+                            default=str).encode("utf-8"))
+        h.update(json.dumps([[str(ly.path), ly.frames, ly.still, ly.key] for ly in layers],
+                            ensure_ascii=False).encode("utf-8"))
+    return h.hexdigest()
+
+
 def _seg_path(workdir: Path, index: int) -> Path:
     return workdir / f"seg_{index:04d}.mp4"
+
+
+def _segment_files(workdir: Path) -> Iterator[Path]:
+    for p in workdir.glob("seg_*.mp4"):
+        index = p.stem[4:]
+        if index.isdecimal() and p == _seg_path(workdir, int(index)) and p.is_file():
+            yield p
+
+
+def _volume(directory: Path) -> int:
+    """Compare volumes even when the per-project folders do not exist yet."""
+    p = directory.resolve()
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    return p.stat().st_dev
+
+
+def disk_reserve(out_dir: Path, workdir: Path, total_s: float) -> dict[Path, int]:
+    """Budget the final file and the working segments on their actual volumes."""
+    full = estimate_output_bytes(total_s)
+    both = int(DISK_FACTOR * full)
+    # Completed files already consume space. Never subtract them from the budget
+    # for the final video, and never count arbitrary files in the work directory.
+    completed = 0
+    if workdir.is_dir():
+        for f in _segment_files(workdir):
+            data = _read_receipt(f)
+            if data is not None:
+                completed += data["file"][2]
+    credit = min(completed, full)
+    if _volume(out_dir) == _volume(workdir):
+        return {out_dir: both - credit}
+    return {out_dir: both // 2, workdir: both - both // 2 - credit}
+
+
+def _stamp(path: Path) -> list[int]:
+    st = path.stat()
+    return [st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns]
+
+
+def _source_identity(path: Path, known: dict[Path, list]) -> list | None:
+    """One small sample per distinct local copy per run, even on a looping timeline."""
+    try:
+        stamp = _stamp(path)
+    except FileNotFoundError:
+        # A completed segment may be reused after its (local) source is removed.
+        return None
+    if path not in known:
+        size = stamp[2]
+        h = hashlib.sha256()
+        block = 32768
+        with path.open("rb") as f:
+            for offset in sorted({0, max(0, (size - block) // 2), max(0, size - block)}):
+                f.seek(offset)
+                h.update(f.read(block))
+        known[path] = [stamp, h.hexdigest()]
+    if known[path][0] != stamp:
+        raise RenderError(f"Nguồn thay đổi trong khi dựng: {path}. Hãy kiểm tra và dựng lại.")
+    return known[path]
+
+
+def _read_receipt(out: Path) -> dict | None:
+    receipt = out.with_suffix(".hm.json")
+    try:
+        if (not out.is_file() or out.is_symlink() or receipt.is_symlink()
+                or receipt.stat().st_size > 65536):
+            return None
+        data = json.loads(receipt.read_text(encoding="utf-8"))
+        if (isinstance(data, dict) and data.get("index") == out.name
+                and data.get("file") == _stamp(out) and isinstance(data.get("sources"), dict)):
+            return data
+    except (ValueError, OSError):
+        pass
+    return None
+
+
+def _can_resume(out: Path, sig: str, expected: int, sources: dict[str, list | None]) -> bool:
+    """Only reuse an output checked for frame count by _render_segment and still intact."""
+    data = _read_receipt(out)
+    return (data is not None and data.get("signature") == sig and data.get("frames") == expected
+            and sources.keys() == data["sources"].keys()
+            and all(value is None or data["sources"][key] == value
+                    for key, value in sources.items()))
+
+
+def _probe_next(ff: FFmpeg, paths: list[Path], cancel: threading.Event | None,
+                stopped: threading.Event) -> dict[Path, tuple[list[int], SourceInfo]]:
+    """Read metadata for one upcoming segment while the encoder is busy."""
+    results = {}
+    for path in paths:
+        if stopped.is_set() or cancel is not None and cancel.is_set():
+            break
+        try:
+            stamp = _stamp(path)
+            results[path] = stamp, probe_source(ff, path)
+        except OSError:
+            continue  # the normal source checks still run just before the render
+    return results
 
 
 # ------------------------------------------------------------------------ main entry
@@ -683,59 +915,92 @@ def render_plan(ff: FFmpeg, plan: Plan, src_root: Path, lut: Path | None, audio:
                 cancel: threading.Event | None = None,
                 segment_target_s: float = SEGMENT_TARGET_S,
                 max_pieces: int = MAX_PIECES_PER_SEGMENT,
-                timings: dict[str, float] | None = None) -> None:
+                timings: dict[str, float] | None = None,
+                before_mux: Callable[[], None] | None = None) -> None:
     """timings (optional): filled with seconds for the segment and concat/mux stages."""
     report = on_progress or (lambda f, m: None)
     timings = timings if timings is not None else {}
     out_mp4 = Path(out_mp4)
     workdir = Path(workdir)
-    total = plan.total_s or timeline_length(plan.items)
+    total = plan.total_s or timeline_length(plan.items, plan.request.dissolve_s)
 
     # 1. disk space (segments + final side by side); finished segments already count
     out_mp4.parent.mkdir(parents=True, exist_ok=True)
-    need = DISK_FACTOR * estimate_output_bytes(total)
-    have = shutil.disk_usage(out_mp4.parent).free
-    if workdir.is_dir():
-        have += sum(p.stat().st_size for p in workdir.glob("seg_*.mp4"))
-    if have < need:
-        raise RenderError(f"Không đủ dung lượng: cần {need / 1e9:.1f} GB, "
-                          f"còn {have / 1e9:.1f} GB")
+    workdir.mkdir(parents=True, exist_ok=True)
+    for folder, need in disk_reserve(out_mp4.parent, workdir, total).items():
+        have = shutil.disk_usage(folder).free
+        if have < need:
+            raise RenderError(f"Không đủ dung lượng tại {folder}: cần {need / 1e9:.1f} GB, "
+                              f"còn {have / 1e9:.1f} GB")
 
     segs = split_segments(plan, src_root, segment_target_s, max_pieces)
     if not segs:
         raise RenderError("Kế hoạch không có clip nào để dựng.")
 
     # stale segments from a different plan/LUT/backend must not be reused
-    workdir.mkdir(parents=True, exist_ok=True)
     sig = _signature(plan, lut, backend, segment_target_s, max_pieces)
+    light = lighting.controls(plan.request.lighting)
     sig_file = workdir / "render.sig"
     try:
         old = sig_file.read_text(encoding="utf-8").strip()
     except OSError:
         old = None
     if old != sig:
-        for p in workdir.glob("seg_*.mp4"):
-            _unlink(p)
+        # Each completed segment carries its own signature. Keep the old copy
+        # until a replacement is fully encoded, checked and atomically renamed.
         sig_file.write_text(sig, encoding="utf-8")
 
     # 3. segments
     t_seg = time.perf_counter()
     video_share = 1.0 - CONCAT_PROGRESS_SHARE
     info_cache: dict[Path, SourceInfo] = {}
+    known: dict[Path, list] = {}
     done_s = 0.0
     n = len(segs)
     paths: list[Path] = []
-    for seg in segs:
-        out = _seg_path(workdir, seg.index)
-        paths.append(out)
-        base = done_s / total * video_share if total > 0 else 0.0
-        label = f"Đang dựng đoạn {seg.index + 1}/{n}"
-        report(base, label)
-        expected = round(seg.duration_s * Fraction(plan.fps))
-        if out.is_file() and ff is not None and count_frames(ff, out) == expected:
-            report(base, f"Bỏ qua đoạn {seg.index + 1}/{n} (đã dựng xong)")
-        else:
+    lookahead = os.environ.get("HM_RENDER_LOOKAHEAD", "1") != "0" and hasattr(ff, "ffprobe")
+    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hm-probe") if lookahead else None
+    stopped = threading.Event()
+    pending = None
+    try:
+        for seg in segs:
+            if cancel is not None and cancel.is_set():
+                raise Cancelled()
+            out = _seg_path(workdir, seg.index)
+            paths.append(out)
+            base = done_s / total * video_share if total > 0 else 0.0
+            label = f"Đang dựng đoạn {seg.index + 1}/{n}"
+            report(base, label)
+            done_s += seg.duration_s
+            expected = round(seg.duration_s * Fraction(plan.fps))
+            files = list(dict.fromkeys(p.path for p in seg.pieces))
+            for layer in _intro_layers(plan, seg):
+                if not layer.path.is_file():
+                    raise RenderError(f"Không tìm thấy tệp mở đầu: {layer.path}. Hãy chọn lại.")
+                if layer.path not in files:
+                    files.append(layer.path)
+            try:
+                sources = {str(p): _source_identity(p, known) for p in files}
+            except OSError as e:
+                raise RenderError(f"Không đọc được file nguồn: {e}. Hãy kiểm tra và dựng lại.") from e
+            seg_sig = _segment_signature(sig, plan, seg, light)
+            if _can_resume(out, seg_sig, expected, sources):
+                report(base, f"Bỏ qua đoạn {seg.index + 1}/{n} (đã dựng xong)")
+                continue
             _check_sources(seg)  # only segments that still need rendering
+            if pending is not None:
+                # The render thread owns the cache: never undo a CPU fallback.
+                for p, (stamp, info) in pending.result().items():
+                    if p in known and stamp == known[p][0]:
+                        info_cache.setdefault(p, info)
+                pending = None
+            if pool is not None and seg.index + 1 < n:
+                nxt = segs[seg.index + 1]
+                if not _seg_path(workdir, nxt.index).is_file():
+                    unseen = list(dict.fromkeys(p.path for p in nxt.pieces
+                                                 if p.path not in info_cache and p.path not in files))
+                    if unseen:
+                        pending = pool.submit(_probe_next, ff, unseen, cancel, stopped)
             seg_d = seg.duration_s
 
             def prog(f: float, base=base, seg_d=seg_d, label=label) -> None:
@@ -743,10 +1008,26 @@ def render_plan(ff: FFmpeg, plan: Plan, src_root: Path, lut: Path | None, audio:
 
             _render_segment(ff, seg, plan, lut, backend, out, on_progress=prog, cancel=cancel,
                             info_cache=info_cache)
-        done_s += seg.duration_s
+            if any(_source_identity(p, known) != sources[str(p)] for p in files):
+                raise RenderError("Nguồn đã thay đổi trong khi dựng. Hãy kiểm tra và dựng lại.")
+            receipt = {"signature": seg_sig, "index": out.name, "frames": expected,
+                       "file": _stamp(out), "sources": sources}
+            with _render_temp(workdir, ".json") as tmp:
+                tmp.write_text(json.dumps(receipt), encoding="utf-8")
+                os.replace(tmp, out.with_suffix(".hm.json"))
+    finally:
+        stopped.set()
+        if pool is not None:
+            pool.shutdown(wait=True, cancel_futures=True)
 
     timings["Dựng các đoạn"] = time.perf_counter() - t_seg
     # 4. concat + audio
+    if cancel is not None and cancel.is_set():
+        raise Cancelled()
+    if before_mux is not None:
+        before_mux()
+    if cancel is not None and cancel.is_set():
+        raise Cancelled()
     label = "Đang ghép các đoạn và âm thanh"
     report(video_share, label)
     t_mux = time.perf_counter()

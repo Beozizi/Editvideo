@@ -7,12 +7,15 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import random
 import re
 import subprocess
+import tempfile
 import threading
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
@@ -139,9 +142,7 @@ def end_silences(log: str, duration: float) -> tuple[float, float]:
     return head, tail
 
 
-def measure_track(ff: FFmpeg, path: Path) -> Track:
-    """Integrated loudness (EBU R128) and the silence at both ends, which is cut by
-    default. Raises FFmpegError if unreadable or silent."""
+def _measure_track(ff: FFmpeg, path: Path) -> Track:
     duration = _audio_duration(ff, path)
     if duration <= 0:
         raise FFmpegError(f"empty audio: {path}")
@@ -158,6 +159,103 @@ def measure_track(ff: FFmpeg, path: Path) -> Track:
     return Track(Path(path), duration, lufs,
                  cut_head=round(max(0.0, head - spec.MUSIC_KEEP_HEAD_S), 3),
                  cut_tail=round(max(0.0, tail - spec.MUSIC_KEEP_TAIL_S), 3))
+
+
+def _music_cache(path: Path) -> Path | None:
+    """One record per track per Windows user. Never write alongside source files."""
+    directory = os.environ.get("HM_ANALYSIS_DIR", "").strip()
+    if directory.lower() == "off":
+        return None
+    if not directory:
+        local = os.environ.get("LOCALAPPDATA")
+        if not local:
+            return None
+        directory = Path(local) / "RenderVideoHM" / "analysis-v1"
+    key = hashlib.sha256(os.fsencode(os.path.normcase(str(path.resolve())))).hexdigest()
+    return Path(directory) / "music" / (key + ".json")
+
+
+def _stamp(path: Path) -> tuple[int, int, int, int]:
+    stat = path.stat()
+    return stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns
+
+
+def _sample_content(path: Path, size: int) -> str:
+    # Cheap extra check for files replaced with the same size and timestamp.
+    block = 32 * 1024
+    digest = hashlib.sha256()
+    with path.open("rb") as f:
+        for offset in sorted({0, max(0, (size - block) // 2), max(0, size - block)}):
+            f.seek(offset)
+            digest.update(f.read(block))
+    return digest.hexdigest()
+
+
+@lru_cache(maxsize=8)
+def _binary_key(path: Path, stamp: tuple) -> tuple:
+    # Both portable installs carry the same binaries at different locations.
+    return stamp[2:], _sample_content(path, stamp[2])
+
+
+def _analysis_key(ff: FFmpeg, path: Path) -> str:
+    stamp = _stamp(path)
+    tools = [_binary_key(p, _stamp(p)) for p in (Path(ff.ffmpeg), Path(ff.ffprobe))]
+    # Increment the first number if measurement or trimming semantics change.
+    settings = (1, spec.MUSIC_SILENCE_DB, spec.MUSIC_SILENCE_MIN_S,
+                spec.MUSIC_KEEP_HEAD_S, spec.MUSIC_KEEP_TAIL_S, _SILENT_LUFS)
+    key = (settings, tools, stamp, _sample_content(path, stamp[2]))
+    return hashlib.sha256(json.dumps(key).encode()).hexdigest()
+
+
+def _read_track(cache: Path, key: str, path: Path) -> Track | None:
+    try:
+        with cache.open("rb") as f:
+            saved, duration, lufs, head, tail = json.loads(f.read(1024))
+        if (saved == key and all(type(x) in (int, float) and math.isfinite(x)
+                                 for x in (duration, lufs, head, tail))
+                and head >= 0 and tail >= 0 and head + tail < duration
+                and _SILENT_LUFS <= lufs <= 100):
+            return Track(path, duration, lufs, head, tail)
+    except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+        pass
+    return None
+
+
+def _save_track(cache: Path, key: str, track: Track) -> None:
+    cache.parent.mkdir(parents=True, exist_ok=True)
+    data = [key, track.duration, track.lufs, track.cut_head, track.cut_tail]
+    # Another process may be reading/writing this track. Publish complete files only.
+    tmp = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=cache.parent, delete=False) as f:
+            tmp = Path(f.name)
+            f.write(json.dumps(data, allow_nan=False).encode())
+        os.replace(tmp, cache)
+    finally:
+        if tmp is not None:
+            tmp.unlink(missing_ok=True)
+
+
+def measure_track(ff: FFmpeg, path: Path) -> Track:
+    """Return EBU R128 loudness and default cuts. Cache failures never reject a track."""
+    path = Path(path)
+    try:
+        cache = _music_cache(path)
+        if cache is not None:
+            key = _analysis_key(ff, path)
+            track = _read_track(cache, key, path)
+            if track is not None:
+                return track
+    except (OSError, ValueError, RuntimeError, AttributeError, TypeError):
+        cache = None
+    track = _measure_track(ff, path)
+    if cache is not None:
+        try:
+            if _analysis_key(ff, path) == key:
+                _save_track(cache, key, track)
+        except (OSError, ValueError):
+            pass
+    return track
 
 
 def plan_music(tracks: list[Track], duration_s: float, seed: int) -> MusicPlan:
