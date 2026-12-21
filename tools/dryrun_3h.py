@@ -28,7 +28,7 @@ from pianoflow.config import load_settings
 from pianoflow.ffmpeg import FFmpeg, FFmpegError
 from pianoflow.names import validate_video_name
 from pianoflow.planner import (Plan, PlanItem, PlanRequest, _count_starting_before, _trim,
-                               _usable, choose_fps, normalisation, timeline_length)
+                               _usable, choose_fps, timeline_length)
 from pianoflow.spec import AUDIO_CHANNELS, AUDIO_RATE, DISSOLVE_S, MIN_CLIP_S, TRIM_HEAD_S
 from pianoflow.verify import _run_ff
 
@@ -62,22 +62,15 @@ def build_cycled_plan(recs, name: str, target_s: float, lut: str | None,
         chosen.pop()
         lengths.pop()
         fitted = _trim(lengths, target_s)
-    metric = [r for r, _ in chosen if r.mean_luma is not None and r.mean_u is not None
-              and r.mean_v is not None]
-    if metric:
-        vl = sum(r.mean_luma for r in metric) / len(metric)
-        vu = sum(r.mean_u for r in metric) / len(metric)
-        vv = sum(r.mean_v for r in metric) / len(metric)
-    else:
-        vl = vu = vv = None
     fps = choose_fps(recs)
     items = []
     for (r, k), ln in zip(chosen, fitted):
-        b, t = normalisation(r, vl, vu, vv)
+        # since 0.12 grading is the editor's (LUT, lighting): no per-clip normalisation
         items.append(PlanItem(
             clip_id=r.clip_id if k == 0 else f"{r.clip_id}#r{k}", rel_path=r.rel_path,
             clone_rel=r.clone_rel or "", src_in=TRIM_HEAD_S, src_out=TRIM_HEAD_S + ln, src_fps=r.fps,
-            score=1.0, topic=r.topic, norm_brightness=b, norm_temperature_k=t))
+            score=1.0, topic=r.topic, norm_brightness=0.0, norm_temperature_k=0.0,
+            source_luma=r.mean_luma))
     total = timeline_length(items)
     req = PlanRequest(name=name, topics=sorted({r.topic for r in recs}),
                       theme_text="CHẠY THỬ ENGINE — lặp footage", duration_s=target_s, lut=lut,
@@ -140,6 +133,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--music", required=True)
     ap.add_argument("--name", required=True)
     ap.add_argument("--backend", choices=["auto", "vulkan", "cuda_cpu"], default="auto")
+    ap.add_argument("--workers", type=int, default=None, help="số cụm dựng song song")
+    ap.add_argument("--segment-s", type=float, default=None, help="độ dài một cụm (giây)")
     ap.add_argument("--overwrite", action="store_true")
     a = ap.parse_args(argv)
     print(BANNER, flush=True)
@@ -182,7 +177,8 @@ def main(argv: list[str] | None = None) -> int:
     print(f"Đã lưu kế hoạch thử: {plan_path}", flush=True)
 
     args = argparse.Namespace(config=a.config, plan=str(plan_path), backend=a.backend,
-                              allow_short=False, overwrite=a.overwrite, no_usage=True)
+                              allow_short=False, overwrite=a.overwrite, no_usage=True,
+                              workers=a.workers, segment_s=a.segment_s)
     render_timings: dict[str, float] = {}
     t0 = time.perf_counter()
     try:

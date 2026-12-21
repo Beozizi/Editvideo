@@ -291,6 +291,35 @@ def _read_plan(path: Path) -> tuple[Plan, dict | None]:
         raise CliError(f"File kế hoạch hỏng ({path}): {e}") from e
 
 
+def _env_number(name: str, kind, low, high):
+    raw = os.environ.get(name, "").strip()
+    if not raw:
+        return None
+    try:
+        value = kind(raw)
+    except ValueError as e:
+        raise CliError(f"{name} phải là số ({raw!r}).") from e
+    if not low <= value <= high:
+        raise CliError(f"{name} phải từ {low:g} đến {high:g}.")
+    return value
+
+
+def _render_workers(args, backend: str) -> int:
+    """--workers, else HM_RENDER_WORKERS, else the backend's default (render.default_workers)."""
+    chosen = getattr(args, "workers", None) or _env_number("HM_RENDER_WORKERS", int, 1, 8)
+    if chosen is not None and not 1 <= chosen <= 8:
+        raise CliError("--workers phải từ 1 đến 8.")
+    return int(chosen or render.default_workers(backend))
+
+
+def _segment_seconds(args) -> float:
+    """--segment-s, else HM_SEGMENT_S, else SEGMENT_TARGET_S (engine tests and tuning only)."""
+    chosen = getattr(args, "segment_s", None) or _env_number("HM_SEGMENT_S", float, 30, 3600)
+    if chosen is not None and not 30 <= chosen <= 3600:
+        raise CliError("--segment-s phải từ 30 đến 3600 giây.")
+    return float(chosen or render.SEGMENT_TARGET_S)
+
+
 def _clean_work(work: Path) -> None:
     """After successful verification, remove only the tool's working files."""
     if work.is_symlink() or work.is_junction():
@@ -405,6 +434,10 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
             backend = args.backend
         say(f"Chế độ dựng: {'Vulkan (GPU)' if backend == 'vulkan' else 'CUDA + CPU'}")
         say(f"LUT do người dựng chọn: {lut.name}" if lut else "Không áp dụng LUT.")
+        workers = _render_workers(args, backend)
+        segment_s = _segment_seconds(args)
+        if workers > 1:
+            say(f"Dựng {workers} cụm song song, mỗi cụm khoảng {segment_s / 60:g} phút.")
         # colour self-test: the GPU path against a CPU reference, before the long render
         # (VMAF cannot catch a colour error, its reference is rendered by the same graph)
         say("Đang tự kiểm tra màu ...")
@@ -469,7 +502,8 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
                 say(f"Đang dựng video {_fmt_hms(plan.total_s)} ({len(plan.items)} clip) ...")
                 render.render_plan(ff, plan, cache, lut, audio, out_mp4, work, backend,
                                    on_progress=check_audio, cancel=cancel, timings=timings,
-                                   before_mux=wait_audio)
+                                   before_mux=wait_audio, workers=workers,
+                                   segment_target_s=segment_s)
             except BaseException:
                 cancel.set()
                 raise
@@ -621,6 +655,10 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("plan", help="file kế hoạch .json")
     s.add_argument("--backend", choices=["auto", "vulkan", "cuda_cpu"], default="auto",
                    help="chế độ GPU (mặc định: tự chọn)")
+    s.add_argument("--workers", type=int, default=None,
+                   help="số cụm dựng song song trên GPU (mặc định theo máy; thử bằng "
+                        "tools/dryrun_3h.py trước khi tăng)")
+    s.add_argument("--segment-s", type=float, default=None, help=argparse.SUPPRESS)
     s.add_argument("--allow-short", action="store_true",
                    help="vẫn dựng khi footage không đủ thời lượng yêu cầu")
     s.add_argument("--overwrite", action="store_true",

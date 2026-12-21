@@ -1,13 +1,20 @@
-"""Regressions fixed in 0.12.7 (review of the 0.12.6 Team package)."""
+"""Regressions fixed in 0.12.7 (review of the 0.12.6 Team package) and parallel segments."""
+import threading
+import time
+from collections import namedtuple
 from datetime import datetime, timezone
 from fractions import Fraction
 from pathlib import Path
 
+import pytest
+
 from pianoflow import sources
 from pianoflow.app.render_app import RenderApp
 from pianoflow.config import load_settings
+from pianoflow.ffmpeg import Cancelled
 from pianoflow.planner import Plan, PlanItem, PlanRequest, timeline_length
 from pianoflow.render import _segment_signature, _signature, split_segments
+from pianoflow.sources import local_name
 
 NTSC = Fraction(30000, 1001)
 
@@ -94,3 +101,106 @@ def test_resume_signature_changes_only_where_the_intro_is(tmp_path):
     lit = [_segment_signature(base_a, a, s, light) for s in segs_a]
     unlit = [_segment_signature(base_b, b, s, light) for s in segs_b]
     assert lit[-1] != unlit[-1] and lit[1:-1] == unlit[1:-1]
+
+
+# ---------------------------------------------------------------- render: segments in parallel
+
+DU = namedtuple("DU", "total used free")
+
+
+def _clones(plan: Plan, root: Path) -> None:
+    for it in plan.items:
+        p = root / local_name(it)
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_bytes(b"x")
+
+
+def _render(r, plan, tmp_path, workers, on_progress=None, cancel=None):
+    r.render_plan(None, plan, tmp_path / "clones", None, tmp_path / "a.m4a",
+                  tmp_path / "out" / "v.mp4", tmp_path / "work", "vulkan",
+                  on_progress=on_progress, cancel=cancel, segment_target_s=40.0, workers=workers)
+
+
+def test_parallel_segments_render_together_then_resume(monkeypatch, tmp_path):
+    import pianoflow.render as r
+
+    plan = _plan(None, n=8, length=30.0)
+    monkeypatch.setattr(r.shutil, "disk_usage", lambda p: DU(10**13, 0, 10**13))
+    _clones(plan, tmp_path / "clones")
+    lock, active, peak, rendered = threading.Lock(), [0], [0], []
+
+    def fake_seg(ff, seg, plan_, lut, backend, out, **kw):
+        with lock:
+            active[0] += 1
+            peak[0] = max(peak[0], active[0])
+        time.sleep(0.05)
+        kw["on_progress"](0.5)
+        kw["on_progress"](1.0)
+        out.write_bytes(b"seg")
+        with lock:
+            active[0] -= 1
+            rendered.append(seg.index)
+
+    monkeypatch.setattr(r, "_render_segment", fake_seg)
+    monkeypatch.setattr(r, "_concat_and_mux", lambda *a, **k: None)
+    msgs = []
+    _render(r, plan, tmp_path, 3, on_progress=lambda f, m: msgs.append((f, m)))
+    segs = r.split_segments(plan, tmp_path / "clones", 40.0)
+    assert len(segs) >= 4 and sorted(rendered) == list(range(len(segs)))
+    assert peak[0] >= 2, "segments were not encoded at the same time"
+    fr = [f for f, _ in msgs]
+    assert fr == sorted(fr) and fr[-1] == pytest.approx(1.0)
+    assert any("3 cụm song song" in m for _, m in msgs)
+    assert all((tmp_path / "work" / f"seg_{i:04d}.hm.json").is_file() for i in range(len(segs)))
+    # the receipts are complete: a second run renders nothing again
+    rendered.clear()
+    _render(r, plan, tmp_path, 3)
+    assert rendered == []
+
+
+def test_parallel_failure_stops_the_siblings_and_raises_it(monkeypatch, tmp_path):
+    import pianoflow.render as r
+
+    plan = _plan(None, n=8, length=30.0)
+    monkeypatch.setattr(r.shutil, "disk_usage", lambda p: DU(10**13, 0, 10**13))
+    _clones(plan, tmp_path / "clones")
+    stopped = []
+
+    def fake_seg(ff, seg, plan_, lut, backend, out, **kw):
+        if seg.index == 1:
+            time.sleep(0.02)
+            raise r.RenderError("hỏng đoạn 2")
+        # a sibling: ends as soon as the shared stop event is set, as ffmpeg would
+        if kw["cancel"].wait(5.0):
+            stopped.append(seg.index)
+            raise Cancelled()
+        out.write_bytes(b"seg")
+
+    monkeypatch.setattr(r, "_render_segment", fake_seg)
+    monkeypatch.setattr(r, "_concat_and_mux", lambda *a, **k: None)
+    t0 = time.perf_counter()
+    with pytest.raises(r.RenderError, match="hỏng đoạn 2"):
+        _render(r, plan, tmp_path, 3)
+    assert stopped and time.perf_counter() - t0 < 4.0
+
+
+def test_cancel_reaches_parallel_segments(monkeypatch, tmp_path):
+    import pianoflow.render as r
+
+    plan = _plan(None, n=8, length=30.0)
+    monkeypatch.setattr(r.shutil, "disk_usage", lambda p: DU(10**13, 0, 10**13))
+    _clones(plan, tmp_path / "clones")
+    cancel = threading.Event()
+
+    def fake_seg(ff, seg, plan_, lut, backend, out, **kw):
+        cancel.set()                      # the editor presses Dừng while this one runs
+        if kw["cancel"].wait(5.0):
+            raise Cancelled()
+        out.write_bytes(b"seg")
+
+    monkeypatch.setattr(r, "_render_segment", fake_seg)
+    monkeypatch.setattr(r, "_concat_and_mux", lambda *a, **k: None)
+    t0 = time.perf_counter()
+    with pytest.raises(Cancelled):
+        _render(r, plan, tmp_path, 2, cancel=cancel)
+    assert time.perf_counter() - t0 < 4.0

@@ -47,6 +47,8 @@ Backend = Literal["vulkan", "cuda_cpu"]
 # fail with VK_ERROR_OUT_OF_DEVICE_MEMORY. Cap the pieces per segment so a segment needs
 # ~3.5 GB on top of the desktop.
 MAX_PIECES_PER_SEGMENT = 4
+# segments encoded at the same time per backend (see default_workers); 1 = as before
+PARALLEL_SEGMENTS: dict[str, int] = {"vulkan": 1, "cuda_cpu": 1}
 # Extra source time read past each piece's end: xfade discards input-0 frames after the
 # dissolve, and the output is capped with -frames:v, so a small surplus is harmless while
 # a deficit of one frame would shorten the segment. The plan keeps TRIM_TAIL_S behind src_out.
@@ -909,6 +911,17 @@ def _probe_next(ff: FFmpeg, paths: list[Path], cancel: threading.Event | None,
 
 # ------------------------------------------------------------------------ main entry
 
+def default_workers(backend: Backend) -> int:
+    """Segments encoded at the same time when nothing else is asked for.
+
+    One GPU runs the decode, the libplacebo filters and the encoder of every segment, so
+    more workers only help while a single ffmpeg leaves part of it idle. Measured with
+    tools/dryrun_3h.py on an RTX 5060 8 GB (30-minute plan, half ProRes, half H.264):
+    1 worker 78 fps (GPU 33 %, NVENC 50 %, 6.9 GB VRAM in use), 2 workers 82 fps, 4 workers
+    out of device memory in libplacebo. Hence 1; --workers / HM_RENDER_WORKERS override it."""
+    return PARALLEL_SEGMENTS.get(backend, 1)
+
+
 def render_plan(ff: FFmpeg, plan: Plan, src_root: Path, lut: Path | None, audio: Path,
                 out_mp4: Path, workdir: Path, backend: Backend, *,
                 on_progress: Callable[[float, str], None] | None = None,
@@ -916,9 +929,13 @@ def render_plan(ff: FFmpeg, plan: Plan, src_root: Path, lut: Path | None, audio:
                 segment_target_s: float = SEGMENT_TARGET_S,
                 max_pieces: int = MAX_PIECES_PER_SEGMENT,
                 timings: dict[str, float] | None = None,
-                before_mux: Callable[[], None] | None = None) -> None:
-    """timings (optional): filled with seconds for the segment and concat/mux stages."""
+                before_mux: Callable[[], None] | None = None,
+                workers: int | None = None) -> None:
+    """timings (optional): filled with seconds for the segment and concat/mux stages.
+    workers: segments encoded at the same time (each its own ffmpeg); None or 1 = one
+    after the other, as before."""
     report = on_progress or (lambda f, m: None)
+    workers = max(1, int(workers or 1))
     timings = timings if timings is not None else {}
     out_mp4 = Path(out_mp4)
     workdir = Path(workdir)
@@ -955,70 +972,142 @@ def render_plan(ff: FFmpeg, plan: Plan, src_root: Path, lut: Path | None, audio:
     video_share = 1.0 - CONCAT_PROGRESS_SHARE
     info_cache: dict[Path, SourceInfo] = {}
     known: dict[Path, list] = {}
-    done_s = 0.0
     n = len(segs)
-    paths: list[Path] = []
-    lookahead = os.environ.get("HM_RENDER_LOOKAHEAD", "1") != "0" and hasattr(ff, "ffprobe")
-    pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hm-probe") if lookahead else None
-    stopped = threading.Event()
-    pending = None
-    try:
-        for seg in segs:
-            if cancel is not None and cancel.is_set():
-                raise Cancelled()
-            out = _seg_path(workdir, seg.index)
-            paths.append(out)
-            base = done_s / total * video_share if total > 0 else 0.0
-            label = f"Đang dựng đoạn {seg.index + 1}/{n}"
-            report(base, label)
-            done_s += seg.duration_s
-            expected = round(seg.duration_s * Fraction(plan.fps))
-            files = list(dict.fromkeys(p.path for p in seg.pieces))
-            for layer in _intro_layers(plan, seg):
-                if not layer.path.is_file():
-                    raise RenderError(f"Không tìm thấy tệp mở đầu: {layer.path}. Hãy chọn lại.")
-                if layer.path not in files:
-                    files.append(layer.path)
-            try:
-                sources = {str(p): _source_identity(p, known) for p in files}
-            except OSError as e:
-                raise RenderError(f"Không đọc được file nguồn: {e}. Hãy kiểm tra và dựng lại.") from e
-            seg_sig = _segment_signature(sig, plan, seg, light)
-            if _can_resume(out, seg_sig, expected, sources):
-                report(base, f"Bỏ qua đoạn {seg.index + 1}/{n} (đã dựng xong)")
-                continue
-            _check_sources(seg)  # only segments that still need rendering
-            if pending is not None:
-                # The render thread owns the cache: never undo a CPU fallback.
-                for p, (stamp, info) in pending.result().items():
-                    if p in known and stamp == known[p][0]:
-                        info_cache.setdefault(p, info)
-                pending = None
-            if pool is not None and seg.index + 1 < n:
-                nxt = segs[seg.index + 1]
-                if not _seg_path(workdir, nxt.index).is_file():
+    paths = [_seg_path(workdir, seg.index) for seg in segs]
+
+    # 3a. which segments are already done (their receipts), and what each one reads
+    todo: list[tuple[Segment, str, int, dict[str, list | None], list[Path]]] = []
+    finished_s = 0.0
+    for seg in segs:
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        expected = round(seg.duration_s * Fraction(plan.fps))
+        files = list(dict.fromkeys(p.path for p in seg.pieces))
+        for layer in _intro_layers(plan, seg):
+            if not layer.path.is_file():
+                raise RenderError(f"Không tìm thấy tệp mở đầu: {layer.path}. Hãy chọn lại.")
+            if layer.path not in files:
+                files.append(layer.path)
+        try:
+            sources = {str(p): _source_identity(p, known) for p in files}
+        except OSError as e:
+            raise RenderError(f"Không đọc được file nguồn: {e}. Hãy kiểm tra và dựng lại.") from e
+        seg_sig = _segment_signature(sig, plan, seg, light)
+        if _can_resume(paths[seg.index], seg_sig, expected, sources):
+            finished_s += seg.duration_s
+            report(finished_s / total * video_share if total > 0 else 0.0,
+                   f"Bỏ qua đoạn {seg.index + 1}/{n} (đã dựng xong)")
+            continue
+        todo.append((seg, seg_sig, expected, sources, files))
+
+    # 3b. the rest, one after the other or `workers` at a time (each its own ffmpeg)
+    progress_lock = threading.Lock()
+    partial: dict[int, float] = {}       # seconds done inside the segments being rendered
+    done = {"s": finished_s}
+    suffix = f" ({workers} cụm song song)" if workers > 1 else ""
+
+    def tell() -> None:
+        # one label for all the segments being rendered, computed and reported under the
+        # lock: the bar never goes backwards and the stage line does not flicker
+        with progress_lock:
+            now = done["s"] + sum(partial.values())
+            active = sorted(partial)
+            if len(active) > 1:
+                label = f"Đang dựng đoạn {active[0] + 1}–{active[-1] + 1}/{n}{suffix}"
+            else:
+                label = f"Đang dựng đoạn {active[0] + 1 if active else 0}/{n}{suffix}"
+            report(min(video_share, now / total * video_share) if total > 0 else 0.0, label)
+
+    def run_one(seg: Segment, seg_sig: str, expected: int, sources: dict, files: list[Path],
+                stop: threading.Event | None) -> None:
+        out = paths[seg.index]
+        _check_sources(seg)  # only segments that still need rendering
+
+        def prog(f: float) -> None:
+            with progress_lock:
+                partial[seg.index] = f * seg.duration_s
+            tell()
+
+        with progress_lock:
+            partial[seg.index] = 0.0
+        tell()
+        _render_segment(ff, seg, plan, lut, backend, out, on_progress=prog, cancel=stop,
+                        info_cache=info_cache)
+        if any(_source_identity(p, known) != sources[str(p)] for p in files):
+            raise RenderError("Nguồn đã thay đổi trong khi dựng. Hãy kiểm tra và dựng lại.")
+        receipt = {"signature": seg_sig, "index": out.name, "frames": expected,
+                   "file": _stamp(out), "sources": sources}
+        with _render_temp(workdir, ".json") as tmp:
+            tmp.write_text(json.dumps(receipt), encoding="utf-8")
+            os.replace(tmp, out.with_suffix(".hm.json"))
+        with progress_lock:
+            partial.pop(seg.index, None)
+            done["s"] += seg.duration_s
+
+    if workers == 1 or len(todo) < 2:
+        # one segment at a time; the next segment's sources are probed meanwhile
+        lookahead = os.environ.get("HM_RENDER_LOOKAHEAD", "1") != "0" and hasattr(ff, "ffprobe")
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="hm-probe") if lookahead else None
+        stopped = threading.Event()
+        pending = None
+        try:
+            for k, item in enumerate(todo):
+                if cancel is not None and cancel.is_set():
+                    raise Cancelled()
+                seg, files = item[0], item[4]
+                if pending is not None:
+                    # The render thread owns the cache: never undo a CPU fallback.
+                    for p, (stamp, info) in pending.result().items():
+                        if p in known and stamp == known[p][0]:
+                            info_cache.setdefault(p, info)
+                    pending = None
+                if pool is not None and k + 1 < len(todo):
+                    nxt = todo[k + 1][0]
                     unseen = list(dict.fromkeys(p.path for p in nxt.pieces
                                                  if p.path not in info_cache and p.path not in files))
                     if unseen:
                         pending = pool.submit(_probe_next, ff, unseen, cancel, stopped)
-            seg_d = seg.duration_s
+                run_one(*item, cancel)
+        finally:
+            stopped.set()
+            if pool is not None:
+                pool.shutdown(wait=True, cancel_futures=True)
+    else:
+        # `stop` ends every sibling when one segment fails or the editor cancels
+        stop = threading.Event()
+        errors: list[BaseException] = []
 
-            def prog(f: float, base=base, seg_d=seg_d, label=label) -> None:
-                report(base + f * seg_d / total * video_share if total > 0 else 0.0, label)
+        def relay() -> None:
+            while not stop.is_set():
+                if cancel.wait(0.1):
+                    stop.set()
 
-            _render_segment(ff, seg, plan, lut, backend, out, on_progress=prog, cancel=cancel,
-                            info_cache=info_cache)
-            if any(_source_identity(p, known) != sources[str(p)] for p in files):
-                raise RenderError("Nguồn đã thay đổi trong khi dựng. Hãy kiểm tra và dựng lại.")
-            receipt = {"signature": seg_sig, "index": out.name, "frames": expected,
-                       "file": _stamp(out), "sources": sources}
-            with _render_temp(workdir, ".json") as tmp:
-                tmp.write_text(json.dumps(receipt), encoding="utf-8")
-                os.replace(tmp, out.with_suffix(".hm.json"))
-    finally:
-        stopped.set()
-        if pool is not None:
-            pool.shutdown(wait=True, cancel_futures=True)
+        watcher = threading.Thread(target=relay, daemon=True) if cancel is not None else None
+        if watcher is not None:
+            watcher.start()
+
+        def work(item) -> None:
+            if stop.is_set():
+                return
+            try:
+                run_one(*item, stop)
+            except BaseException as e:  # noqa: BLE001 - kept and raised on the main thread
+                errors.append(e)
+                stop.set()
+
+        try:
+            with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="hm-seg") as pool:
+                list(pool.map(work, todo))
+        finally:
+            stop.set()
+            if watcher is not None:
+                watcher.join(timeout=1)
+        if cancel is not None and cancel.is_set():
+            raise Cancelled()
+        if errors:
+            # the segment that failed first; the siblings it stopped only report Cancelled
+            real = [e for e in errors if not isinstance(e, Cancelled)]
+            raise (real or errors)[0]
 
     timings["Dựng các đoạn"] = time.perf_counter() - t_seg
     # 4. concat + audio
