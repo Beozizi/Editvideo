@@ -25,7 +25,7 @@ from ..names import validate_video_name
 from ..planner import (BEAUTY_NONE, BEAUTY_PREMIERE, Plan, _usable, eligible_clips, pick_beauty,
                        rebuild_rounds)
 from ..shared import SharedStore
-from .core import Job, UserError, error_text, norm_path, run_cli
+from .core import Job, UserError, error_text, norm_path, read_raw_config, run_cli
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 UNDO_KEEP = 30
@@ -47,6 +47,16 @@ def _music_seed(name: str) -> int:
 
 def _same_dir(a: str, b: str) -> bool:
     return os.path.normcase(os.path.normpath(a)) == os.path.normcase(os.path.normpath(b))
+
+
+def render_workers_of(raw: dict) -> int:
+    """Segments rendered at the same time, from config.toml's render_workers (1 to 8; 1 when
+    absent or odd). The app writes it as a string, like every value of write_config."""
+    try:
+        value = int(str(raw.get("render_workers", 1)).strip() or 1)
+    except ValueError:
+        return 1
+    return value if 1 <= value <= 8 else 1
 
 
 def _multiple_sources(settings: Settings) -> bool:
@@ -684,6 +694,9 @@ class ReviewMixin:
             args.append("--allow-short")
         if done:
             args.append("--overwrite")
+        workers = render_workers_of(read_raw_config(self._config))
+        if workers > 1:
+            args += ["--workers", str(workers)]
         return args
 
     def _render_start(self, data: dict) -> dict:

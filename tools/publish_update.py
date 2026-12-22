@@ -67,6 +67,8 @@ def write_manifest(out: Path, package: Path, a) -> Path:
     }
     if a.full:
         doc["full_package"] = Path(a.full).name
+    elif a.full_url:
+        doc["full_url"] = a.full_url      # the full package of an earlier release
     path = out / MANIFEST_NAME
     path.write_text(json.dumps(doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     return path
@@ -107,6 +109,8 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--notes", default="", help="ghi chú ngắn hiện trong app (một dòng)")
     ap.add_argument("--full", default=None, help="gói đầy đủ (zip) đính kèm cùng release")
+    ap.add_argument("--full-url", default="",
+                    help="đường dẫn gói đầy đủ của một release trước (khi không đính kèm lại)")
     ap.add_argument("--min-version", default="", help="bản cũ hơn mức này phải lấy gói đầy đủ")
     ap.add_argument("--needs-full", action="store_true",
                     help="Python/ffmpeg đổi: app chỉ chỉ tới gói đầy đủ, không tự cập nhật")

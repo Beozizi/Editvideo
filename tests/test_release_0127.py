@@ -64,6 +64,29 @@ def test_moving_the_only_footage_root_keeps_the_catalog_bound(tmp_path, monkeypa
     assert [lib.key for lib in sources.libraries(s)] == [sources.library_key(other)]
 
 
+def test_render_workers_setting_round_trips_and_reaches_the_command(tmp_path, monkeypatch):
+    from pianoflow.app.review_api import render_workers_of
+
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("PIANOFLOW_HOME", str(home))
+    (tmp_path / "lib" / "Alps").mkdir(parents=True)
+    app = RenderApp()
+    base = {"library_roots": [str(tmp_path / "lib")], "output_root": str(tmp_path / "out")}
+    app.post("settings", base)
+    assert app.state()["settings"]["render_workers"] == 1
+    assert "render_workers =" not in (home / "config.toml").read_text(encoding="utf-8")
+    app.post("settings", {**base, "render_workers": 2})
+    assert app.state()["settings"]["render_workers"] == 2
+    assert render_workers_of(app._raw()) == 2
+    # the value survives a save that does not mention it (an older page)
+    app.post("settings", base)
+    assert app.state()["settings"]["render_workers"] == 2
+    with pytest.raises(Exception, match="1 đến 8"):
+        app.post("settings", {**base, "render_workers": 9})
+    assert render_workers_of({"render_workers": "x"}) == 1 and render_workers_of({}) == 1
+
+
 # ---------------------------------------------------------------- render: intro and resume
 
 def _intro(text: str) -> dict:

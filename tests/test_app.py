@@ -193,7 +193,7 @@ def test_render_app_first_run_then_settings_gives_topics(render_app, tmp_path):
         {"topic": "Canada", "scanned": False, "known": 0, "clips": 0, "seconds": 0.0}]
     assert state["settings"] == {"library_root": norm_path(str(lib)),
                                  "output_root": norm_path(str(tmp_path / "out")),
-                                 "source_cache": ""}
+                                 "source_cache": "", "render_workers": 1}
 
 
 def test_settings_need_only_footage_and_output(render_app, tmp_path):

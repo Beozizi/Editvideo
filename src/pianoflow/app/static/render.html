@@ -325,6 +325,14 @@
               <div class="with-btn"><input class="input" id="s-work" placeholder="Để trống để dùng ổ xuất video" autocomplete="off">
                 <button class="btn" id="pick-work">Chọn…</button></div>
               <span class="hint">Nếu có hai ổ vật lý, hãy chọn một thư mục riêng trên SSD khác ổ xuất video. Giữ nguyên đường dẫn khi tiếp tục dự án đang dở. Chỉ các đoạn tạm được chuyển sang đây.</span></div>
+            <div class="field"><label for="s-workers">Dựng song song</label>
+              <select class="input" id="s-workers" style="max-width:320px">
+                <option value="1" selected>1 cụm · lần lượt (mặc định)</option>
+                <option value="2">2 cụm cùng lúc</option>
+                <option value="3">3 cụm cùng lúc</option>
+                <option value="4">4 cụm cùng lúc</option>
+              </select>
+              <span class="hint">Thử nghiệm. Mỗi cụm là một ffmpeg riêng trên cùng card. Đo trên RTX 5060 8 GB: 2 cụm nhanh hơn 5%, 4 cụm hết bộ nhớ card và dựng lỗi. Chỉ tăng khi card có từ 12 GB và đã thử một video ngắn thành công. Áp dụng cho lần Dựng video kế tiếp.</span></div>
             <button class="btn primary" id="save-settings">Lưu cài đặt</button>
             <div class="field" style="margin-top:22px">
               <label>Cập nhật chương trình</label>
@@ -507,7 +515,8 @@ function libraryStatus(s, roots) {
 function settingsData() {
   const roots = libraryValues().map(path => path.trim()).filter(Boolean);
   return { output_root: $("#s-output").value, library_roots: roots, library_root: roots[0] || "",
-           source_cache: $("#s-cache").value, work_root: $("#s-work").value };
+           source_cache: $("#s-cache").value, work_root: $("#s-work").value,
+           render_workers: Number($("#s-workers").value) || 1 };
 }
 
 function updateBeauty() {
@@ -640,6 +649,7 @@ function render(s) {
     showLibraryRoots(roots);
     $("#s-cache").value = (s.settings.source_cache || "").replaceAll("/", "\\");
     $("#s-work").value = (s.settings.work_root || "").replaceAll("/", "\\");
+    $("#s-workers").value = String(s.settings.render_workers || 1);
   }
   if (!formLoaded) {
     formLoaded = true;

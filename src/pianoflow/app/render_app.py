@@ -29,7 +29,7 @@ from .core import (Job, StateFile, UserError, error_text, fmt_time, home, launch
                    norm_path, open_in_explorer, pick_path, read_raw_config, run_app, run_cli,
                    running_instance, write_config)
 from .join_app import PORT as JOIN_PORT
-from .review_api import ReviewMixin, plan_file
+from .review_api import ReviewMixin, plan_file, render_workers_of
 
 PORT = 47831
 PORT_V2 = 47832              # legacy standalone edition
@@ -114,6 +114,7 @@ class RenderApp(ReviewMixin):
                    if ok and raw.get("additional_library_roots") else {}),
                 "output_root": norm_path(raw.get("output_root", "")) if ok else "",
                 "source_cache": norm_path(raw.get("source_cache", "")),
+                "render_workers": render_workers_of(raw),
                 **({"work_root": norm_path(raw["work_root"])} if raw.get("work_root") else {})}
 
     def _save_settings(self, data: dict) -> dict:
@@ -128,6 +129,9 @@ class RenderApp(ReviewMixin):
         output_root = norm_path(data.get("output_root", ""))
         source_cache = norm_path(data.get("source_cache", ""))
         work_root = norm_path(data.get("work_root", raw.get("work_root", "")))
+        workers = data.get("render_workers", render_workers_of(raw))
+        if type(workers) is not int or not 1 <= workers <= 8:
+            raise UserError("Số cụm dựng song song phải từ 1 đến 8.")
         if not roots:
             raise UserError("Chưa chọn thư mục footage.")
         if not output_root:
@@ -185,7 +189,8 @@ class RenderApp(ReviewMixin):
         for key, value in (("source_cache", source_cache),
                            ("work_root", work_root),
                            ("history_dir", norm_path(raw.get("history_dir", ""))),
-                           ("update_url", str(raw.get("update_url") or "").strip())):
+                           ("update_url", str(raw.get("update_url") or "").strip()),
+                           ("render_workers", str(workers) if workers > 1 else "")):
             if value:
                 paths[key] = value
         try:
