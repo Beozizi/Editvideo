@@ -17,6 +17,8 @@ from .planner import Plan, timeline_length
 from .render import (
     CROP_H_EXPR,
     CROP_W_EXPR,
+    HW_PIX_FMT,
+    TO_8BIT,
     Backend,
     ColorTags,
     Segment,
@@ -106,7 +108,7 @@ def detect_black(ff: FFmpeg, path: Path, duration_s: float = 0.0) -> list[tuple[
     bd = "blackdetect=d=0.5:pix_th=0.05"
     try:  # GPU decode + scale: ~3.4x faster than CPU decode on 4K (measured)
         err = _run_ff(ff, ["-hwaccel", "cuda", "-hwaccel_output_format", "cuda", "-i", path,
-                           "-an", "-vf", f"scale_cuda=480:-2,hwdownload,format=p010le,{bd}",
+                           "-an", "-vf", f"scale_cuda=480:-2,hwdownload,format=nv12,{bd}",
                            "-f", "null", "-"], timeout=limit)
     except _FFTimeout as e:
         raise VerifyError("Quá thời gian chờ khi dò đoạn đen (giải mã GPU); "
@@ -273,7 +275,7 @@ def _gpu_frame_uv(ff: FFmpeg, plan: Plan, idx: int, src: Path, t: float, lut: Pa
         pre = ["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk"]
         if si.gpu:
             pre += ["-threads", "1", "-hwaccel", "vulkan", "-hwaccel_output_format", "vulkan"]
-        tail = "hwdownload,format=p010le"
+        tail = f"hwdownload,format={HW_PIX_FMT}"
     else:
         pre = ["-init_hw_device", "cuda=cu", "-filter_hw_device", "cu"]
         if si.gpu:
@@ -298,6 +300,7 @@ def _cpu_frame_uv(ff: FFmpeg, src: Path, t: float, lut: Path | None) -> tuple[fl
              ":primaries=709:transfer=709:matrix=709:range=limited:filter=bilinear"]
     if lut is not None:
         chain.append(f"lut3d=file={filter_path(lut)}:interp=tetrahedral")
+    chain.append(TO_8BIT)   # the output is 8-bit: compare the two paths at the same depth
     err = _run_ff(ff, ["-ss", f"{t:.6f}", "-i", src, "-vf",
                        ",".join(chain) + "," + _STATS, "-frames:v", "1", "-an", "-f", "null", "-"],
                   timeout=180)
@@ -429,11 +432,13 @@ def render_vmaf_reference(ff: FFmpeg, plan: Plan, src_root: Path, lut: Path | No
     Path(workdir).mkdir(parents=True, exist_ok=True)
     out = Path(workdir) / f"vmaf_ref_{start:.3f}.mp4"
     info = {p.path: probe_source(ff, p.path) for p in seg.pieces}
+    # near-lossless, same 8-bit frames as the real output; the codec of the reference does
+    # not matter to VMAF, HEVC keeps the excerpt small
     if backend == "vulkan":
-        enc = ["-c:v", "hevc_vulkan", "-rc_mode", "cqp", "-qp", "4", "-profile:v", "main10"]
+        enc = ["-c:v", "hevc_vulkan", "-rc_mode", "cqp", "-qp", "4", "-profile:v", "main"]
     else:
         enc = ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "constqp", "-qp", "4",
-               "-profile:v", "main10"]
+               "-profile:v", "main"]
     args = segment_args(seg, plan, lut, backend, out, encoder_args=enc, info=info)
     ff.run(args, duration_s=seg.duration_s)
     return out, start

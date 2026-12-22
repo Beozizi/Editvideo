@@ -24,10 +24,12 @@ from pathlib import Path
 from typing import Callable, Literal
 
 from .ffmpeg import Cancelled, FFmpeg, FFmpegError
-from .render import (OUTPUT_COLOUR_ARGS, count_frames, detect_backend, moov_reserve_bytes, output_encoder_args,
-                     write_concat_list)
+from .render import (HW_PIX_FMT, OUTPUT_COLOUR_ARGS, TO_8BIT, count_frames, detect_backend,
+                     moov_reserve_bytes, output_encoder_args, write_concat_list)
 from .spec import (AUDIO_BITRATE, AUDIO_CHANNELS, AUDIO_CODEC, AUDIO_RATE, OUT_BITRATE,
-                   OUT_MAXRATE)
+                   OUT_CODEC, OUT_HEIGHT, OUT_MAXRATE, OUT_PIX_FMT, OUT_PROFILE, OUT_WIDTH)
+
+_OURS = (OUT_CODEC, OUT_PROFILE, OUT_PIX_FMT)   # what ffprobe says of a video the tool wrote
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 JoinBackend = Literal["vulkan", "cuda_cpu", "cpu"]
@@ -184,18 +186,19 @@ def probe(ff: FFmpeg, path: Path) -> VideoInfo:
 
 
 def reference(infos: list[VideoInfo]) -> VideoInfo:
-    """Keep the longest clip's size. Ties in total duration favour the longest clip's rate."""
+    """The joined video is always 3840x2160: a video of another size is brought to it
+    (fitted inside, black bars where the shape differs). The frame rate with the most
+    running time wins; ties favour the longest clip's rate."""
     longest = max(infos, key=lambda i: i.duration)
     durations: dict[Fraction, float] = {}
     for i in infos:
         durations[i.fps] = durations.get(i.fps, 0.0) + i.duration
     fps = max(durations, key=lambda f: (durations[f], f == longest.fps, f))
-    matching = [i for i in infos if (i.width, i.height, i.fps) ==
-                (longest.width, longest.height, fps)]
+    matching = [i for i in infos if (i.width, i.height, i.fps) == (OUT_WIDTH, OUT_HEIGHT, fps)]
     if matching:
         return max(matching, key=lambda i: i.duration)
-    # The encoder sample must not try to match setup data from a different rate.
-    return replace(longest, fps=fps, vhash="", vcodec="")
+    # The encoder sample must not try to match setup data from another size or rate.
+    return replace(longest, width=OUT_WIDTH, height=OUT_HEIGHT, fps=fps, vhash="", vcodec="")
 
 
 def _video_why(i: VideoInfo, t: Target) -> list[str]:
@@ -204,10 +207,11 @@ def _video_why(i: VideoInfo, t: Target) -> list[str]:
         why.append(f"khung hình {i.width}×{i.height}, cần {t.width}×{t.height}")
     if i.fps != t.fps:
         why.append(f"{float(i.fps):.3f} fps, cần {float(t.fps):.3f} fps")
-    if (i.vcodec, i.profile, i.pix_fmt) != ("hevc", "Main 10", "yuv420p10le"):
-        why.append(f"hình mã hóa kiểu {i.vcodec or '?'} {i.profile}".strip() + ", cần HEVC 10-bit")
+    if (i.vcodec, i.profile, i.pix_fmt) != _OURS:
+        why.append(f"hình mã hóa kiểu {i.vcodec or '?'} {i.profile} {i.pix_fmt}".strip()
+                   + ", cần H.264 High 8-bit")
     elif not why and i.vhash != t.vhash:
-        why.append("hình do phần mềm hoặc máy khác mã hóa (cùng HEVC 10-bit nhưng khác thiết lập)")
+        why.append("hình do phần mềm hoặc máy khác mã hóa (cùng H.264 nhưng khác thiết lập)")
     return why
 
 
@@ -303,21 +307,21 @@ def _video_filter(size: tuple[int, int], t: Target, backend: JoinBackend) -> str
         chain += [f"scale={t.width}:{t.height}:force_original_aspect_ratio=decrease",
                   f"pad={t.width}:{t.height}:(ow-iw)/2:(oh-ih)/2", "setsar=1"]
     if backend == "vulkan":
-        chain.append(f"libplacebo=w={t.width}:h={t.height}:fps={_frac(t.fps)}:format=p010le"
+        chain.append(f"libplacebo=w={t.width}:h={t.height}:fps={_frac(t.fps)}:format={HW_PIX_FMT}"
                      ":colorspace=bt709:color_primaries=bt709:color_trc=bt709:range=tv")
         chain.append(f"setparams=chroma_location={t.chroma}")
     elif backend == "cuda_cpu":
-        chain += [f"fps={_frac(t.fps)}", "format=p010le", _pin_tags(t.chroma), "hwupload_cuda"]
+        chain += [f"fps={_frac(t.fps)}", TO_8BIT, _pin_tags(t.chroma), "hwupload_cuda"]
     else:
-        chain += [f"fps={_frac(t.fps)}", "format=yuv420p10le", _pin_tags(t.chroma)]
+        chain += [f"fps={_frac(t.fps)}", TO_8BIT, _pin_tags(t.chroma)]
     return ",".join(chain)
 
 
 def _video_encoder(backend: JoinBackend, fps: Fraction) -> list[str]:
     if backend == "cpu":   # no usable GPU encoder: slow, but the join still works
-        return ["-c:v", "libx265", "-preset", "medium", "-b:v", OUT_BITRATE,
-                "-maxrate", OUT_MAXRATE, "-bufsize", "90M", "-profile:v", "main10",
-                "-g", str(round(2 * fps)), "-x265-params", "log-level=error:info=0", "-tag:v", "hev1"]
+        return ["-c:v", "libx264", "-preset", "medium", "-b:v", OUT_BITRATE,
+                "-maxrate", OUT_MAXRATE, "-bufsize", "90M", "-profile:v", "high",
+                "-g", str(round(2 * fps)), "-x264-params", "log-level=error"]
     return output_encoder_args(backend, fps)
 
 
@@ -368,8 +372,8 @@ def _mix_args(st: Step, t: Target, backend: JoinBackend, dst: Path) -> list[str]
         filters.append(f"[a1][a0]acrossfade=ns={fade_samples}:c1=tri:c2=tri[ax]")
         video, sound = "vx", "ax"
     tail = {"vulkan": f"setparams=chroma_location={t.chroma}",
-            "cuda_cpu": f"format=p010le,{_pin_tags(t.chroma)},hwupload_cuda",
-            "cpu": f"format=yuv420p10le,{_pin_tags(t.chroma)}"}[backend]
+            "cuda_cpu": f"{TO_8BIT},{_pin_tags(t.chroma)},hwupload_cuda",
+            "cpu": f"{TO_8BIT},{_pin_tags(t.chroma)}"}[backend]
     filters.append(f"[{video}]trim=end_frame={m.frames},setpts=N,{tail}[picture]")
     # ALAC in each part has no AAC priming/padding. The final mux transcodes
     # the continuous audio stream once, retaining video by stream copy.
@@ -421,7 +425,7 @@ def standard(ff: FFmpeg, backend: JoinBackend, ref: VideoInfo, workdir: Path) ->
     reference is such a video, the chroma tag it was made with is found by trying."""
     workdir = Path(workdir)
     workdir.mkdir(parents=True, exist_ok=True)
-    ours = (ref.vcodec, ref.profile, ref.pix_fmt) == ("hevc", "Main 10", "yuv420p10le")
+    ours = (ref.vcodec, ref.profile, ref.pix_fmt) == _OURS
     first: Target | None = None
     for chroma in CHROMA_TRY:
         got = _sample(ff, backend, Target(ref.width, ref.height, ref.fps, "", "", chroma), workdir)

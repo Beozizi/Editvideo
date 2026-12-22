@@ -16,7 +16,7 @@ HERE = Path(__file__).resolve().parent
 FFMPEG = HERE / "ffmpeg" / "ffmpeg.exe"
 OUT = HERE / "kiem-tra-may.txt"
 NEEDED_FILTERS = ("libplacebo", "xfade_vulkan", "zscale", "lut3d", "libvmaf", "blackdetect")
-NEEDED_ENCODERS = ("hevc_vulkan", "hevc_nvenc")
+NEEDED_ENCODERS = ("h264_vulkan", "h264_nvenc")
 
 lines: list[str] = []
 
@@ -84,10 +84,10 @@ def main() -> int:
         tmp = Path(td)
         vulkan = encode_test("Vulkan (đường nhanh)", [
             "-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk", *src,
-            "-vf", "format=yuv420p10le,hwupload,libplacebo=format=p010le",
-            "-c:v", "hevc_vulkan", "-b:v", "40M"], tmp)
+            "-vf", "format=yuv420p10le,hwupload,libplacebo=format=nv12",
+            "-c:v", "h264_vulkan", "-profile:v", "high", "-b:v", "40M"], tmp)
         nvenc = encode_test("NVENC (đường dự phòng)", [
-            *src, "-pix_fmt", "p010le", "-c:v", "hevc_nvenc", "-profile:v", "main10",
+            *src, "-pix_fmt", "yuv420p", "-c:v", "h264_nvenc", "-profile:v", "high",
             "-b:v", "40M"], tmp)
     say()
 

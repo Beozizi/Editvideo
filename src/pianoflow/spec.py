@@ -1,11 +1,16 @@
 """Pinned numbers for PianoFlow. Import from here; never re-type them."""
 
 
-# Output (3840x2160 HEVC Main10, p010le, VBR)
+# Output (3840x2160 H.264 High, 8-bit 4:2:0, VBR). The picture is processed in 10 bit
+# (LUT, dissolves) and dithered down to 8 bit right before the encoder: NVENC and Vulkan
+# encode H.264 in 8 bit only.
 OUT_BITRATE = "40M"
 OUT_MAXRATE = "45M"
 OUT_WIDTH = 3840
 OUT_HEIGHT = 2160
+OUT_CODEC = "h264"            # ffprobe codec_name of what the tool writes
+OUT_PROFILE = "High"          # ffprobe profile of what the tool writes
+OUT_PIX_FMT = "yuv420p"       # ffprobe pix_fmt of what the tool writes
 
 # Clip trimming / transitions
 TRIM_HEAD_S = 0.5

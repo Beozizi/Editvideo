@@ -33,6 +33,7 @@ from .spec import (
     OUT_BITRATE,
     OUT_HEIGHT,
     OUT_MAXRATE,
+    OUT_PIX_FMT,
     OUT_WIDTH,
     SEGMENT_TARGET_S,
 )
@@ -56,7 +57,11 @@ INPUT_MARGIN_FRAMES = 3
 CONCAT_PROGRESS_SHARE = 0.03
 OUTPUT_OVERHEAD = 1.05
 DISK_FACTOR = 2.2  # segments + final file side by side
-RENDER_VERSION = 7  # Chroma-keyed intro, selectable dissolves and editor-controlled lighting.
+RENDER_VERSION = 8  # v8: H.264 8-bit output (was HEVC Main10); older segments cannot be joined to new ones.
+HW_PIX_FMT = "nv12"         # the 8-bit hardware frame format the H.264 encoders take
+# 10-bit software frames -> 8 bit with error diffusion (zscale converts to what the next
+# filter asks for; its own `format` option does not exist in this ffmpeg build)
+TO_8BIT = f"zscale=dither=error_diffusion,format={OUT_PIX_FMT}"
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _EPS = 1e-6
@@ -375,8 +380,10 @@ def piece_filter(piece: SegPiece, item: PlanItem, fps: Fraction, lut: Path | Non
     fps = Fraction(fps)
     if backend == "vulkan":
         # Ignore legacy per-clip corrections even when resuming a saved timeline.
+        # libplacebo scales, applies the LUT and dithers (blue noise) down to the 8-bit
+        # frames the H.264 encoder takes; xfade_vulkan works on those frames as well
         opts = [f"w={OUT_WIDTH}", f"h={OUT_HEIGHT}", f"crop_w={CROP_W_EXPR}",
-                f"crop_h={CROP_H_EXPR}", f"fps={_frac_str(fps)}", "format=p010le",
+                f"crop_h={CROP_H_EXPR}", f"fps={_frac_str(fps)}", f"format={HW_PIX_FMT}",
                 "colorspace=bt709", "color_primaries=bt709", "color_trc=bt709", "range=tv"]
         if gamma != 1.0:
             opts.append(f"gamma={gamma:.7f}")
@@ -465,8 +472,10 @@ def _composite_intro(args: list[str], parts: list[str], cur: str, seg: Segment, 
     from .intro import key_filter
     rate = _frac_str(fps)
     tb = f"{fps.denominator}/{fps.numerator}"
-    download = "hwdownload,format=p010le," if backend == "vulkan" else ""
-    parts.append(f"[{cur}]{download}format=yuv420p10le,settb={tb},setpts=N[footage]")
+    # Vulkan frames are already 8-bit here; the CUDA/CPU path is still 10-bit and is
+    # dithered down once, so the overlay runs in the encoder's 8-bit format either way.
+    download = f"hwdownload,format={HW_PIX_FMT},format={OUT_PIX_FMT}" if backend == "vulkan" else TO_8BIT
+    parts.append(f"[{cur}]{download},settb={tb},setpts=N[footage]")
     cur = "footage"
     for idx, layer in enumerate(layers, len(seg.pieces)):
         if layer.still:
@@ -489,14 +498,14 @@ def _composite_intro(args: list[str], parts: list[str], cur: str, seg: Segment, 
                        f"crop=w='min(iw,ih*16/9/{sar})':h='min(ih,iw*9/16*{sar})',"
                        f"{key}scale={OUT_WIDTH}:{OUT_HEIGHT}:out_color_matrix=bt709:out_range=tv")
             sync = "eof_action=pass:repeatlast=0"
-        parts.append(f"[{idx}:v:0]{filters},format=yuva420p10le,setsar=1[layer{idx}]")
+        parts.append(f"[{idx}:v:0]{filters},format=yuva420p,setsar=1[layer{idx}]")
         # The half-frame threshold avoids rounding ambiguity at fractional rates.
         cutoff = float((layer.frames - 0.5) / fps)
-        parts.append(f"[{cur}][layer{idx}]overlay=format=yuv420p10:alpha=straight:"
+        parts.append(f"[{cur}][layer{idx}]overlay=format=yuv420:alpha=straight:"
                      f"{sync}:enable='lt(t,{cutoff:.9f})'[mix{idx}]")
         cur = f"mix{idx}"
     upload = "hwupload" if backend == "vulkan" else "hwupload_cuda"
-    parts.append(f"[{cur}]format=p010le,{upload}[introout]")
+    parts.append(f"[{cur}]format={HW_PIX_FMT},{upload}[introout]")
     return "introout"
 
 
@@ -566,7 +575,8 @@ def segment_args(seg: Segment, plan: Plan, lut: Path | None, backend: Backend,
     elif backend == "vulkan":
         out_label = cur
     else:
-        parts.append(f"[{cur}]format=p010le,hwupload_cuda[vout]")
+        # the pieces and dissolves stay 10-bit; one dithered step down to 8 bit for NVENC
+        parts.append(f"[{cur}]{TO_8BIT},hwupload_cuda[vout]")
         out_label = "vout"
     args += ["-filter_complex", ";".join(parts), "-map", f"[{out_label}]", "-an",
              "-r", _frac_str(fps), "-frames:v", str(n_frames)]
@@ -584,23 +594,23 @@ def output_encoder_args(backend: Backend, fps: Fraction) -> list[str]:
     the same arguments: two files made with them can be joined without re-encoding."""
     gop = str(round(2 * fps))
     if backend == "vulkan":
-        # hevc_vulkan has no -forced-idr; every segment starts with an IDR anyway.
-        return ["-c:v", "hevc_vulkan", "-rc_mode", "vbr", "-b:v", OUT_BITRATE,
-                "-maxrate", OUT_MAXRATE, "-profile:v", "main10", "-g", gop]
-    return ["-c:v", "hevc_nvenc", "-preset", "p5", "-rc", "vbr", "-b:v", OUT_BITRATE,
-            "-maxrate", OUT_MAXRATE, "-profile:v", "main10", "-g", gop, "-forced-idr", "1"]
+        # h264_vulkan has no -forced-idr; every segment starts with an IDR anyway.
+        return ["-c:v", "h264_vulkan", "-rc_mode", "vbr", "-b:v", OUT_BITRATE,
+                "-maxrate", OUT_MAXRATE, "-profile:v", "high", "-g", gop]
+    return ["-c:v", "h264_nvenc", "-preset", "p5", "-rc", "vbr", "-b:v", OUT_BITRATE,
+            "-maxrate", OUT_MAXRATE, "-profile:v", "high", "-g", gop, "-forced-idr", "1"]
 
 
 # ------------------------------------------------------------------------ backend / IO
 
 def detect_backend(ff: FFmpeg, sample: Path | None) -> Backend:
-    """1-second Vulkan test render (decode -> libplacebo -> xfade_vulkan -> hevc_vulkan).
+    """1-second Vulkan test render (decode -> libplacebo -> xfade_vulkan -> h264_vulkan).
 
     sample: a source the GPU can decode; None (the video has none) tests the filters and
     the encoder on a generated picture."""
     missing = [n for n, ok in (("libplacebo", ff.has_filter("libplacebo")),
                                ("xfade_vulkan", ff.has_filter("xfade_vulkan")),
-                               ("hevc_vulkan", ff.has_encoder("hevc_vulkan"))) if not ok]
+                               ("h264_vulkan", ff.has_encoder("h264_vulkan"))) if not ok]
     if missing:
         log.warning("Bản ffmpeg thiếu %s — chuyển sang chế độ CUDA + CPU (chậm hơn).",
                     ", ".join(missing))
@@ -609,12 +619,12 @@ def detect_backend(ff: FFmpeg, sample: Path | None) -> Backend:
         hw = ["-f", "lavfi", "-t", "1", "-i", f"color=c=gray:s={OUT_WIDTH}x{OUT_HEIGHT}:r=30"]
     else:
         hw = ["-hwaccel", "vulkan", "-hwaccel_output_format", "vulkan", "-t", "1", "-i", str(sample)]
-    pl = f"libplacebo=w={OUT_WIDTH}:h={OUT_HEIGHT}:fps=30:format=p010le"
+    pl = f"libplacebo=w={OUT_WIDTH}:h={OUT_HEIGHT}:fps=30:format={HW_PIX_FMT}"
     graph = f"[0:v]{pl}[a];[1:v]{pl}[b];[a][b]xfade_vulkan=transition=fade:duration=0.5:offset=0.2[v]"
     try:
         ff.run(["-init_hw_device", "vulkan=vk", "-filter_hw_device", "vk", *hw, *hw,
                 "-filter_complex", graph, "-map", "[v]", "-an", "-frames:v", "20",
-                "-c:v", "hevc_vulkan", "-f", "null", "-"])
+                "-c:v", "h264_vulkan", "-profile:v", "high", "-f", "null", "-"])
     except FFmpegError as e:
         log.warning("GPU không chạy được Vulkan (%s) — chuyển sang chế độ CUDA + CPU (chậm hơn).",
                     ((e.stderr_tail or str(e)).strip().splitlines() or [str(e)])[-1])

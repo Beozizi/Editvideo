@@ -87,7 +87,7 @@ def test_piece_filter_vulkan_has_libplacebo_lut_normalized(tmp_path):
     p = SegPiece(0, tmp_path / it.clone_rel, it.src_in, it.src_out, False)
     f = piece_filter(p, it, NTSC, lut, "vulkan")
     assert f.startswith("libplacebo=")
-    assert "w=3840:h=2160" in f and "fps=30000/1001" in f and "format=p010le" in f
+    assert "w=3840:h=2160" in f and "fps=30000/1001" in f and "format=nv12" in f
     assert "colorspace=bt709" in f and "color_primaries=bt709" in f and "color_trc=bt709" in f
     assert "range=tv" in f and "brightness=0.03" in f and "temperature=6300" in f
     assert "lut_type=normalized" in f
@@ -164,8 +164,8 @@ def test_segment_args_uses_xfade_vulkan_and_bitrate(tmp_path):
     # offsets: 7, 14, 21, 28 (8 s clips, 1 s dissolve)
     for o in (7, 14, 21, 28):
         assert f"offset={o:.6f}" in graph
-    for kv in ("-c:v hevc_vulkan", "-rc_mode vbr", "-b:v 40M", "-maxrate 45M",
-               "-profile:v main10", "-g 60", "-an", "-r 30000/1001",
+    for kv in ("-c:v h264_vulkan", "-rc_mode vbr", "-b:v 40M", "-maxrate 45M",
+               "-profile:v high", "-g 60", "-an", "-r 30000/1001",
                "-color_primaries bt709", "-color_trc bt709", "-colorspace bt709"):
         assert kv in s
     n = round(seg.duration_s * float(plan.fps))
@@ -183,9 +183,11 @@ def test_segment_args_cuda_cpu(tmp_path):
     assert graph.count("xfade=transition=fade:duration=1:offset=") == 4
     assert "xfade_vulkan" not in graph and "libplacebo" not in graph
     assert "hwupload_cuda" in graph
-    for kv in ("-c:v hevc_nvenc", "-preset p5", "-rc vbr", "-b:v 40M", "-maxrate 45M",
-               "-profile:v main10", "-an"):
+    for kv in ("-c:v h264_nvenc", "-preset p5", "-rc vbr", "-b:v 40M", "-maxrate 45M",
+               "-profile:v high", "-an"):
         assert kv in s
+    # the 10-bit pieces are dithered down once, right before the 8-bit encoder
+    assert "zscale=dither=error_diffusion,format=yuv420p,hwupload_cuda" in graph
 
 
 def test_estimate_output_bytes():
@@ -342,7 +344,7 @@ def test_render_small_plan_end_to_end(ff, make_clip, make_tone, tmp_path, ffprob
     v = next(s for s in info["streams"] if s["codec_type"] == "video")
     assert any(s["codec_type"] == "audio" for s in info["streams"])
     assert v["width"] == 3840 and v["height"] == 2160
-    assert v["pix_fmt"] == "yuv420p10le"
+    assert v["codec_name"] == "h264" and v["pix_fmt"] == "yuv420p"
     assert v.get("color_primaries") == "bt709" and v.get("color_transfer") == "bt709"
     assert abs(float(v["duration"]) - 40.0) <= 1 / 29.97 + 1e-6
     assert len(list(work.glob("seg_*.mp4"))) == 3
@@ -398,7 +400,7 @@ def test_render_cuda_cpu_backend_small(ff, make_clip, make_tone, tmp_path):
     render_plan(ff, plan, clone_root, lut, audio, out, tmp_path / "w", "cuda_cpu",
                 segment_target_s=15)
     p = ff.probe(out)
-    assert p.width == 3840 and p.pix_fmt == "yuv420p10le" and p.has_audio
+    assert p.width == 3840 and p.pix_fmt == "yuv420p" and p.has_audio
     assert abs(p.duration - 40.0) <= 0.1
 
 
@@ -569,7 +571,7 @@ def test_untagged_and_p3_clones_render(ff, make_tone, tmp_path, ffprobe_json, ba
     out = tmp_path / "out" / f"{backend}.mp4"
     render_plan(ff, plan, root, None, make_tone("m", 10), out, tmp_path / "w", backend)
     p = ff.probe(out)
-    assert p.width == 3840 and p.pix_fmt == "yuv420p10le" and p.primaries == "bt709"
+    assert p.width == 3840 and p.pix_fmt == "yuv420p" and p.primaries == "bt709"
     assert abs(p.duration - plan.total_s) <= 0.1
     assert _decode_errors(ff, out) == ""
 
@@ -868,4 +870,4 @@ def test_prores_and_h264_originals_render_in_one_video(ff, make_tone, tmp_path, 
                 segment_target_s=8)
     assert count_frames(ff, out) == round(plan.total_s * NTSC)
     p = ff.probe(out)
-    assert (p.width, p.height, p.codec) == (3840, 2160, "hevc")
+    assert (p.width, p.height, p.codec) == (3840, 2160, "h264")

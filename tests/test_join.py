@@ -14,8 +14,8 @@ T = Target(width=3840, height=2160, fps=NTSC, vhash="V", ahash="A")
 
 
 def info(name, dur, **kw):
-    base = dict(path=Path(f"X:/{name}.mp4"), size=int(dur * 5_000_000), duration=dur, vcodec="hevc",
-                profile="Main 10", pix_fmt="yuv420p10le", width=3840, height=2160, fps=NTSC,
+    base = dict(path=Path(f"X:/{name}.mp4"), size=int(dur * 5_000_000), duration=dur, vcodec="h264",
+                profile="High", pix_fmt="yuv420p", width=3840, height=2160, fps=NTSC,
                 vhash="V", acodec="aac", arate=48000, achannels=2, ahash="A", plain=True)
     return VideoInfo(**{**base, **kw})
 
