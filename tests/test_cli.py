@@ -236,19 +236,41 @@ def test_render_success_writes_outputs_and_usage(fake_render, tmp_path):
     assert set(used) == {"c0", "c1", "c2"}
 
 
-def test_render_fetches_the_originals_and_removes_them_after_pass(fake_render, tmp_path):
+def test_render_keeps_the_originals_for_the_next_video(fake_render, tmp_path, capsys):
     from pianoflow.cli import main
 
     cfg = _cfg(tmp_path)
     plan = _fake_plan_file(tmp_path)
-    cache = tmp_path / "output" / "_nguon-tam" / "Phim"
+    pool = tmp_path / "output" / "_nguon-tam" / "dung-chung"
     fake_render["ok"] = False
     assert main(["render", str(plan), "--config", cfg]) == 1
-    assert sorted(p.name for p in cache.iterdir()) == ["c0.mov", "c1.mov", "c2.mov"]  # kept
+    assert sorted(p.name for p in pool.iterdir()) == ["c0.mov", "c1.mov", "c2.mov"]  # kept
     fake_render["ok"] = True
     assert main(["render", str(plan), "--config", cfg]) == 0
-    assert not cache.exists()
+    out = capsys.readouterr().out
+    assert "dùng lại 3 file đã có trên máy" in out and "giữ trong" in out
+    assert sorted(p.name for p in pool.iterdir()) == ["c0.mov", "c1.mov", "c2.mov"]  # still
+    assert not (tmp_path / "output" / "_nguon-tam" / "Phim").exists()
     assert (tmp_path / "lib" / "Zermatt" / "z0.mov").is_file()   # the NAS is only read
+
+
+def test_render_moves_the_copies_of_an_older_version_into_the_pool(fake_render, tmp_path, capsys):
+    from pianoflow import fetch, sources
+    from pianoflow.cli import _read_plan, main
+    from pianoflow.config import load_settings
+
+    cfg = _cfg(tmp_path)
+    plan = _fake_plan_file(tmp_path)
+    settings = load_settings(Path(cfg))
+    legacy = sources.legacy_dir(settings, "Phim")
+    nas = sources.resolver(settings)
+    plan_doc, _ = _read_plan(plan)
+    fetch.fetch(fetch.jobs(plan_doc, legacy, lambda it: nas(it.rel_path), {}))   # 0.13.3 layout
+    assert sorted(p.name for p in legacy.iterdir()) == ["c0.mov", "c1.mov", "c2.mov"]
+    assert main(["render", str(plan), "--config", cfg]) == 0
+    assert "chép 0 file" in capsys.readouterr().out
+    assert not legacy.exists()
+    assert sorted(p.name for p in sources.pool_dir(settings).iterdir()) == ["c0.mov", "c1.mov", "c2.mov"]
 
 
 def test_render_stops_when_an_original_is_missing(fake_render, tmp_path, capsys):
@@ -260,7 +282,7 @@ def test_render_stops_when_an_original_is_missing(fake_render, tmp_path, capsys)
     assert main(["render", str(plan), "--config", cfg]) == 1
     assert "Không thấy 1 file gốc trên NAS" in capsys.readouterr().out
     assert fake_render["calls"] == []
-    assert not (tmp_path / "output" / "_nguon-tam" / "Phim" / "c0.mov").exists()
+    assert not (tmp_path / "output" / "_nguon-tam" / "dung-chung" / "c0.mov").exists()
 
 
 def test_render_refuses_video_shortfall_unless_allowed(fake_render, tmp_path, capsys):

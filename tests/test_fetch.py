@@ -1,3 +1,4 @@
+import os
 import threading
 from collections import namedtuple
 from fractions import Fraction
@@ -83,6 +84,70 @@ def test_source_changed_since_the_scan(nas, tmp_path):
     with pytest.raises(FetchError, match="Hãy lập lại timeline"):
         fetch.fetch(_jobs(nas, tmp_path / "cache", sizes={"a.mov": 3000, "b.mp4": 4999}))
     assert not (tmp_path / "cache" / "id0.mov").exists()
+
+
+def _receipts(cache):
+    return fetch.receipt_path(cache / "x").parent
+
+
+def test_short_drive_evicts_the_copies_used_longest_ago_but_never_this_video(nas, tmp_path, monkeypatch):
+    cache = tmp_path / "pool"
+    old = _jobs(nas, cache, names=("a.mov",))            # video 1: id0.mov (3000 bytes)
+    assert fetch.fetch(old).copied == 1
+    first = _receipts(cache) / "id0.mov.json"
+    os.utime(first, (1, 1))                               # used long ago
+    mid = [FetchJob(nas / "T" / "c.mp4", cache / "mid.mp4", None)]   # video 2: 70 bytes
+    assert fetch.fetch(mid).copied == 1
+    stale = cache / ".hm-killed.part"
+    stale.write_bytes(b"j" * 500)
+    os.utime(stale, (2, 2))
+    fresh = cache / ".hm-busy.part"
+    fresh.write_bytes(b"j" * 500)                        # a copy in flight: too young to touch
+    (cache / "editor.mp4").write_bytes(b"not ours")      # no receipt: never touched
+    # video 3 needs b.mp4 (5000) + c.mp4 (reused): the drive has room for 400 bytes less
+    jobs = _jobs(nas, cache, names=("b.mp4", "c.mp4"))
+    jobs[1] = FetchJob(nas / "T" / "c.mp4", cache / "mid.mp4", None)
+    free = fetch.MARGIN_BYTES + 5000 - 400
+    monkeypatch.setattr(fetch.shutil, "disk_usage", lambda p: Usage(0, 0, free))
+    seen = []
+    st = fetch.fetch(jobs, on_progress=lambda f, m: seen.append(m))
+    assert (st.copied, st.reused, st.evicted, st.bytes_evicted) == (1, 1, 1, 3000)
+    assert not (cache / "id0.mov").exists() and not first.exists()     # the oldest went
+    assert (cache / "mid.mp4").is_file() and (cache / "editor.mp4").is_file()
+    assert stale.is_file() and fresh.is_file()           # 3000 bytes were enough
+    assert seen[0] == "Đã xóa 1 nguồn tạm cũ (0.0 GB) để lấy chỗ cho video này"
+    # still short after everything evictable is gone: the stale part goes, the busy one stays
+    free = fetch.MARGIN_BYTES + 3000 - 10000
+    monkeypatch.setattr(fetch.shutil, "disk_usage", lambda p: Usage(0, 0, free))
+    with pytest.raises(FetchError, match="Không đủ dung lượng"):
+        fetch.fetch(_jobs(nas, cache, names=("a.mov",)))
+    assert not stale.exists() and not (cache / "mid.mp4").exists() and not (cache / "id0.mp4").exists()
+    assert fresh.is_file() and (cache / "editor.mp4").is_file()
+    assert not list(_receipts(cache).glob("*.json"))
+
+
+def test_reuse_makes_a_copy_the_most_recently_used(nas, tmp_path):
+    cache = tmp_path / "pool"
+    jobs = _jobs(nas, cache)
+    fetch.fetch(jobs)
+    marker = _receipts(cache) / "id0.mov.json"
+    os.utime(marker, (1, 1))
+    fetch.fetch(jobs[:1])
+    assert marker.stat().st_mtime > 1
+
+
+def test_legacy_per_video_folder_is_moved_into_the_pool(nas, tmp_path):
+    legacy = tmp_path / "cache" / "Video 1"
+    fetch.fetch(_jobs(nas, legacy))                      # what 0.13.3 left behind
+    (legacy / "stray.txt").write_text("x")
+    pool = tmp_path / "cache" / "dung-chung"
+    st = fetch.fetch(_jobs(nas, pool), legacy=legacy)
+    assert (st.copied, st.reused) == (0, 3)
+    assert sorted(p.name for p in pool.iterdir()) == ["id0.mov", "id1.mp4", "id2.mp4"]
+    assert sorted(p.name for p in legacy.iterdir()) == ["stray.txt"]   # not ours: kept
+    assert not _receipts(legacy).exists()
+    assert fetch.adopt_legacy(_jobs(nas, pool), None) == 0
+    assert fetch.adopt_legacy(_jobs(nas, pool), tmp_path / "nowhere") == 0
 
 
 def test_not_enough_space_is_refused_before_copying(nas, tmp_path, monkeypatch):

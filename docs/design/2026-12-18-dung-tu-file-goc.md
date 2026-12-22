@@ -164,9 +164,16 @@ Chạy khi bấm "Dựng video", trước khi dựng, sau khi timeline đã ch�
 
 ### Sau khi dựng
 
-- Báo cáo kiểm tra ĐẠT: app xóa thư mục nguồn tạm của video đó.
-- Không đạt, lỗi hoặc bị hủy: giữ nguyên để lần dựng lại không phải tải lại.
-- App chỉ xóa trong thư mục nguồn tạm của chính video đó, không bao giờ xóa gì khác.
+- (Đến 0.13.3) Báo cáo kiểm tra ĐẠT: app xóa thư mục nguồn tạm của video đó; không đạt,
+  lỗi hoặc bị hủy thì giữ nguyên.
+- **Từ 0.13.4 (anh yêu cầu 2026-12-22: video kế tiếp dùng lại nguồn thì không tải lại):**
+  nguồn tạm nằm trong một kho dùng chung `<thư mục nguồn tạm>/dung-chung/`, tên file là mã
+  clip, và được giữ lại sau khi video ĐẠT. Trước mỗi lần tải, nếu ổ thiếu chỗ (tính cả dự
+  phòng 10 GB và chỗ cho video xuất) app xóa các bản ít dùng nhất (theo thời điểm dùng gần
+  nhất ghi trên biên nhận) cho đến khi đủ; clip của chính video đang dựng không bao giờ bị
+  xóa; thiếu nữa mới báo lỗi như cũ. Thư mục riêng của video mà bản cũ để lại (dựng dở) được
+  dời vào kho ở lần dựng kế tiếp của video đó. App vẫn chỉ xóa file có biên nhận của mình
+  (và file `.hm-*.part` bỏ dở quá 1 giờ), không bao giờ xóa gì khác trong thư mục.
 
 ### Màn hình duyệt
 
@@ -189,8 +196,8 @@ Chạy khi bấm "Dựng video", trước khi dựng, sau khi timeline đã ch�
 
 ## Phần em tự quyết (anh sửa nếu khác ý)
 
-- Xóa nguồn tạm ngay khi video ĐẠT. Hai video liên tiếp cùng footage sẽ phải tải lại
-  (15–30 phút cho mỗi giờ footage). Nếu anh muốn giữ lại vài ngày thì em thêm tùy chọn.
+- ~~Xóa nguồn tạm ngay khi video ĐẠT.~~ Bỏ từ 0.13.4: giữ lại trong kho dùng chung, xóa
+  bản ít dùng nhất khi ổ cần chỗ (xem "Sau khi dựng").
 - Dự phòng ổ đĩa 10 GB.
 - Tải nguồn khi bấm "Dựng video" chứ không phải lúc lập timeline, vì duyệt xong danh sách
   clip mới chốt.

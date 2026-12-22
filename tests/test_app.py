@@ -606,7 +606,7 @@ def test_thumb_and_clip_preview_read_the_original(render_app, tmp_path, monkeypa
     src.parent.mkdir(parents=True)
     src.write_bytes(b"nas")
     app.post("plan_open_clip", {"name": "V1", "index": 0})
-    local = tmp_path / "out" / "_nguon-tam" / "V1" / (first["clip_id"] + ".mov")
+    local = tmp_path / "out" / "_nguon-tam" / "dung-chung" / (first["clip_id"] + ".mov")
     local.parent.mkdir(parents=True)
     local.write_bytes(b"local")
     app.post("plan_open_clip", {"name": "V1", "index": 0})

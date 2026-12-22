@@ -1,8 +1,10 @@
 """Where the picture of a clip is: on the NAS, and in the local copy on this machine.
 
 A video is rendered from the original files. The catalog of this machine holds clip paths
-relative to its footage folder. Before a render the originals are copied into a folder of
-this machine, one short file name per clip.
+relative to its footage folder. Before a render the originals are copied into one shared
+folder of this machine (the pool), one short file name per clip, and kept there: the next
+video that uses the same clips does not transfer them again. The pool only shrinks when the
+drive needs the room (fetch evicts the copies used longest ago).
 """
 from __future__ import annotations
 
@@ -13,6 +15,7 @@ from pathlib import Path, PurePath
 from typing import Callable
 
 CACHE_SUBDIR = "_nguon-tam"
+POOL_SUBDIR = "dung-chung"   # the shared pool below the cache root
 PART_SUFFIX = ".part"
 
 # "|" cannot occur in a Windows filename. Untagged records remain bound to
@@ -104,33 +107,18 @@ def local_name(item) -> str:
     return f"{item.clip_id}{PurePath(item.rel_path.replace('\\', '/')).suffix.lower()}"
 
 
-def cache_dir(settings, name: str) -> Path:
-    """Folder holding the local copies of one video's originals."""
-    root = settings.source_cache or Path(settings.output_root) / CACHE_SUBDIR
-    return Path(root) / name
+def cache_root(settings) -> Path:
+    """The folder of the setting (or ``_nguon-tam`` below the output folder)."""
+    return Path(settings.source_cache or Path(settings.output_root) / CACHE_SUBDIR)
 
 
-def remove_cache(settings, name: str, items) -> None:
-    """Delete the local copies of one video (after it passed).
+def pool_dir(settings) -> Path:
+    """Folder holding the local copies of the originals, shared by every video."""
+    return cache_root(settings) / POOL_SUBDIR
 
-    Only the files this tool put there are removed: the copy of each clip of the timeline
-    and its unfinished ``.part`` file, plus the corresponding fetch receipt. The folder itself
-    goes only when that leaves it empty, so a folder the editor pointed the setting at by
-    mistake (the output folder, a project folder) keeps everything else it holds."""
-    d = cache_dir(settings, name)
-    if not name or d.name != name or not d.is_dir():
-        return
-    own = {local_name(it) for it in items}
-    receipts = {receipt_path(d / n) for n in own}
-    own |= {n + PART_SUFFIX for n in own}
-    for f in receipts | {d / n for n in own}:
-        try:
-            if f.is_file():
-                f.unlink()
-        except OSError:
-            pass
-    for folder in {d} | {f.parent for f in receipts}:
-        try:
-            folder.rmdir()   # refuses a folder that still holds anything
-        except OSError:
-            pass
+
+def legacy_dir(settings, name: str) -> Path | None:
+    """Where versions before 0.13.4 kept the copies of one video (None for an unsafe name)."""
+    if not name or Path(name).name != name or name == POOL_SUBDIR:
+        return None
+    return cache_root(settings) / name

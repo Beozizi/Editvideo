@@ -396,7 +396,7 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
     if timings is None:
         timings = {}
     t_all = time.perf_counter()
-    cache = sources.cache_dir(settings, req.name)
+    cache = sources.pool_dir(settings)
     try:
         # 0. originals: copy what this video uses from the NAS to this machine
         say("Đang chép các clip đã chọn từ thư mục footage ...")
@@ -406,12 +406,17 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
             got = fetch.fetch(
                 fetch.jobs(plan, cache, lambda it: nas_of(it.rel_path), _catalog_sizes(settings)),
                 reserve=render.disk_reserve(out_dir, work, plan.total_s),
-                on_progress=_Progress(), cancel=cancel)
+                on_progress=_Progress(), cancel=cancel,
+                legacy=sources.legacy_dir(settings, req.name))
         except fetch.FetchError as e:
             say(f"Lỗi: {e}")
             return EXIT_ERR
         say(f"  Nguồn: chép {got.copied} file ({got.bytes_copied / 1e9:.1f} GB), dùng lại "
             f"{got.reused} file đã có trên máy.")
+        if got.evicted:
+            say(f"  Đã xóa {got.evicted} nguồn tạm cũ ({got.bytes_evicted / 1e9:.1f} GB) để lấy chỗ.")
+        say(f"  Nguồn tạm được giữ trong {cache} cho các video sau; khi ổ thiếu chỗ, app tự xóa "
+            "bản ít dùng nhất.")
         timings["Tải nguồn"] = time.perf_counter() - t0
         if got.bytes_copied:
             say(f"Tốc độ tải trung bình {got.bytes_copied / 1e6 / max(0.001, timings['Tải nguồn']):.1f} MB/s.")
@@ -562,7 +567,6 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
     if getattr(args, "no_usage", False):  # tools/dryrun_3h.py: engine test, never published
         say("Không ghi lịch sử dùng clip (chạy thử engine).")
         _clean_work(work)
-        sources.remove_cache(settings, req.name, plan.items)
         say(f"KẾT QUẢ: ĐẠT. Thành phẩm trong {out_dir}")
         return EXIT_OK
     try:
@@ -572,7 +576,6 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
         say(f"Cảnh báo: không ghi được lịch sử dùng clip vào {settings.history_dir} ({e}). "
             "Video vẫn ĐẠT, nhưng các video sau có thể chọn lại các clip này.")
     _clean_work(work)
-    sources.remove_cache(settings, req.name, plan.items)
     say(f"KẾT QUẢ: ĐẠT. Thành phẩm trong {out_dir}")
     return EXIT_OK
 

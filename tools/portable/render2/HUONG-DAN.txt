@@ -75,8 +75,9 @@ driver mới, và trình duyệt Edge hoặc Chrome (Windows có sẵn Edge).
    tải một lần. App kiểm tra trước khi chép: NAS mở được không, có file nào bị thiếu
    hay đã đổi không, ổ đĩa có đủ chỗ không; thiếu gì thì dừng ngay và nói rõ.
    Bị ngắt giữa chừng (mất mạng, bấm Dừng): bấm "Dựng video" lại, app chỉ chép phần
-   còn thiếu. Dựng xong và ĐẠT thì app tự xóa nguồn tạm của video đó; chưa đạt thì
-   giữ lại để lần sau không phải tải lại. App không bao giờ ghi hay xóa gì trên NAS.
+   còn thiếu. Nguồn tạm được giữ lại cho các video sau: video kế tiếp dùng lại clip
+   nào thì không tải lại clip đó. Khi ổ thiếu chỗ, app tự xóa bản ít dùng nhất (không
+   bao giờ xóa clip của video đang dựng). App không bao giờ ghi hay xóa gì trên NAS.
    Footage ProRes dựng chậm hơn footage H.264 (khoảng 2 lần thời lượng video mỗi giờ
    trên máy RTX 5060), vì ProRes phải giải mã bằng CPU.
 

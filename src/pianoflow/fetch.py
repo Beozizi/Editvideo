@@ -1,7 +1,9 @@
 """Fetch step: copy the original files of one video from the NAS to this machine.
 
 The render then reads only the local copies, so a slow or dropped share cannot spoil it and
-footage that repeats over several rounds is transferred once. The NAS is only read.
+footage that repeats over several rounds is transferred once. The copies stay in one shared
+pool for the videos that follow; when the drive runs short, the copies used longest ago go
+first. The NAS is only read.
 """
 from __future__ import annotations
 
@@ -23,6 +25,7 @@ from .sources import PART_SUFFIX, local_name, receipt_path
 
 MARGIN_BYTES = 10 * 10**9   # kept free on the drive of the local copies
 _MISSING_SHOWN = 5
+_STALE_PART_S = 3600        # an unfinished copy older than this has no writer any more
 
 
 class FetchError(RuntimeError):
@@ -41,6 +44,8 @@ class FetchStats:
     copied: int = 0
     reused: int = 0
     bytes_copied: int = 0
+    evicted: int = 0          # older copies removed from the pool to make room
+    bytes_evicted: int = 0
 
 
 def jobs(plan, cache: Path, nas_of: Callable[[object], Path],
@@ -135,6 +140,92 @@ def _have(job: FetchJob, source: os.stat_result) -> bool:
         return False
 
 
+def _touch(p: Path) -> None:
+    """A reused copy becomes the most recently used one (eviction order)."""
+    try:
+        os.utime(p)
+    except OSError:
+        pass
+
+
+def _pool_entries(cache: Path, keep: set[Path]) -> list[tuple[float, int, Path, Path | None]]:
+    """(last use, size, file, receipt) of every evictable copy in the pool, oldest first.
+
+    Only files this tool wrote count: a copy with its receipt, or an unfinished ``.hm-*.part``
+    nobody has written to for an hour. Anything else in the folder is left alone."""
+    out: list[tuple[float, int, Path, Path | None]] = []
+    receipts = receipt_path(cache / "x").parent
+    try:
+        for marker in receipts.glob("*.json"):
+            f = cache / marker.name[:-5]
+            if f in keep:
+                continue
+            try:
+                out.append((marker.stat().st_mtime, f.stat().st_size, f, marker))
+            except OSError:
+                _unlink(marker)   # a receipt without its file
+        now = time.time()
+        for part in cache.glob(f".hm-*{PART_SUFFIX}"):
+            try:
+                st = part.stat()
+            except OSError:
+                continue
+            if now - st.st_mtime > _STALE_PART_S:
+                out.append((st.st_mtime, st.st_size, part, None))
+    except OSError:
+        pass
+    out.sort(key=lambda e: e[0])
+    return out
+
+
+def _evict(cache: Path, keep: set[Path], shortfall: int, stats: FetchStats) -> int:
+    """Remove the copies used longest ago until ``shortfall`` bytes are freed (returns freed)."""
+    freed = 0
+    for _, size, f, marker in _pool_entries(cache, keep):
+        if freed >= shortfall:
+            break
+        try:
+            f.unlink()
+        except OSError:
+            continue
+        if marker is not None:
+            _unlink(marker)
+        freed += size
+        stats.evicted += 1
+        stats.bytes_evicted += size
+    return freed
+
+
+def adopt_legacy(job_list: list[FetchJob], legacy: Path | None) -> int:
+    """Move the copies a version before 0.13.4 kept in a per-video folder into the pool.
+
+    Same drive, so a move is a rename. A copy whose receipt no longer matches is left to be
+    copied again. The old folder and its receipts go when that leaves them empty."""
+    if legacy is None or not legacy.is_dir() or not job_list:
+        return 0
+    moved = 0
+    pool = job_list[0].dst.parent
+    for job in job_list:
+        old = legacy / job.dst.name
+        marker = receipt_path(old)
+        if job.dst.exists() or not old.is_file() or not marker.is_file():
+            continue
+        try:
+            pool.mkdir(parents=True, exist_ok=True)
+            receipt_path(job.dst).parent.mkdir(exist_ok=True)
+            os.replace(old, job.dst)
+            os.replace(marker, receipt_path(job.dst))
+            moved += 1
+        except OSError:
+            continue
+    for folder in (receipt_path(legacy / "x").parent, legacy):
+        try:
+            folder.rmdir()   # refuses a folder that still holds anything
+        except OSError:
+            pass
+    return moved
+
+
 def _check_cancel(cancel: threading.Event | None) -> None:
     if cancel is not None and cancel.is_set():
         raise Cancelled()
@@ -210,13 +301,16 @@ def _copy(job: FetchJob, source: os.stat_result, chunk: int, advance: Callable[[
 def fetch(job_list: list[FetchJob], *, reserve: dict[Path, int] | None = None,
           on_progress: Callable[[float, str], None] | None = None,
           cancel: threading.Event | None = None, copy_chunk: int = 8 * 2**20,
-          progress_every_s: float = 1.0) -> FetchStats:
+          progress_every_s: float = 1.0, legacy: Path | None = None) -> FetchStats:
     """Copy the sources that are not on this machine yet.
 
     reserve: bytes other steps still need in a folder (the output video); counted when
-    that folder is on the drive of the local copies. Everything is checked before the
-    first byte is copied. A copy is written to a ``.part`` name and renamed when complete,
-    and reuse requires matching source and destination metadata.
+    that folder is on the drive of the local copies. legacy: the per-video folder an older
+    version used for this video; its copies are moved into the pool first. Everything is
+    checked before the first byte is copied. A copy is written to a ``.part`` name and
+    renamed when complete, and reuse requires matching source and destination metadata.
+    When the drive is short, copies of other videos leave the pool, the ones used longest
+    ago first; the copies this video needs are never touched.
     """
     stats = FetchStats()
     if not job_list:
@@ -225,8 +319,13 @@ def fetch(job_list: list[FetchJob], *, reserve: dict[Path, int] | None = None,
     if copy_chunk <= 0:
         raise ValueError("copy_chunk must be positive")
     records = _source_stats(job_list, cancel)
+    adopt_legacy(job_list, legacy)
     todo = [(j, s) for j, s in zip(job_list, records) if not _have(j, s)]
     stats.reused = len(job_list) - len(todo)
+    pending = {id(j) for j, _ in todo}
+    for j in job_list:
+        if id(j) not in pending:
+            _touch(receipt_path(j.dst))
     total = sum(s.st_size for _, s in todo)
     if not todo:
         return stats
@@ -238,6 +337,11 @@ def fetch(job_list: list[FetchJob], *, reserve: dict[Path, int] | None = None,
         free = shutil.disk_usage(_existing(cache)).free
     except OSError as e:
         raise FetchError(f"Không kiểm tra được dung lượng ổ chứa nguồn tạm ({cache}): {e}") from e
+    if free < need:
+        free += _evict(cache, {j.dst for j in job_list}, need - free, stats)
+        if stats.evicted:
+            report(0.0, f"Đã xóa {stats.evicted} nguồn tạm cũ ({_gb(stats.bytes_evicted)} GB) "
+                        "để lấy chỗ cho video này")
     if free < need:
         raise FetchError(
             f"Không đủ dung lượng trên ổ chứa nguồn tạm ({cache}): cần {_gb(need)} GB (nguồn "

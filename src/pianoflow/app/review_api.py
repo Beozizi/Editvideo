@@ -656,7 +656,7 @@ class ReviewMixin:
             original = sources.resolver(settings)(item.rel_path)
         except ValueError as e:
             raise UserError(str(e)) from e
-        src = sources.cache_dir(settings, name) / sources.local_name(item)
+        src = sources.pool_dir(settings) / sources.local_name(item)
         if not src.is_file():
             src = original
         if not src.is_file():
