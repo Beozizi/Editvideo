@@ -222,15 +222,17 @@ def python_exe() -> str:
     return str(exe)
 
 
-def launch_app(module: str, folder: Path | None = None) -> None:
-    """Start another app of this package (its own process and window), as its launcher does."""
+def launch_app(module: str, folder: Path | None = None, *args: str) -> None:
+    """Start another app of this package (its own process and window), as its launcher does.
+    args: extra arguments for the app, e.g. "--no-window" after a self-update."""
     exe = Path(python_exe())
     windowless = exe.with_name("pythonw.exe")
     folder = folder or home()
     env = dict(os.environ, PIANOFLOW_HOME=str(folder), PYTHONUTF8="1")
     env.pop("PYTHONHOME", None)
     try:
-        subprocess.Popen([str(windowless if windowless.is_file() else exe), "-I", "-B", "-X", "utf8", "-m", module],
+        subprocess.Popen([str(windowless if windowless.is_file() else exe), "-I", "-B", "-X", "utf8",
+                          "-m", module, *args],
                          cwd=str(folder), env=env, creationflags=_NO_WINDOW)
     except OSError as e:
         raise UserError(f"Không mở được ứng dụng: {e}") from e

@@ -40,6 +40,13 @@
       <button class="btn sm" id="refresh"><i data-ic="refresh"></i> Cập nhật danh sách thư mục</button>
     </div>
     <div class="content">
+      <div class="note ok update-note" id="update-note" role="status" hidden>
+        <div><b id="update-title">Bản mới</b> <span id="update-text"></span></div>
+        <div class="row-gap">
+          <button class="btn primary sm" id="update-apply">Cập nhật</button>
+          <button class="btn sm ghost" id="update-later">Để sau</button>
+        </div>
+      </div>
 
       <!-- ============ Dựng video ============ -->
       <section class="view active" id="view-make">
@@ -319,6 +326,14 @@
                 <button class="btn" id="pick-work">Chọn…</button></div>
               <span class="hint">Nếu có hai ổ vật lý, hãy chọn một thư mục riêng trên SSD khác ổ xuất video. Giữ nguyên đường dẫn khi tiếp tục dự án đang dở. Chỉ các đoạn tạm được chuyển sang đây.</span></div>
             <button class="btn primary" id="save-settings">Lưu cài đặt</button>
+            <div class="field" style="margin-top:22px">
+              <label>Cập nhật chương trình</label>
+              <span class="hint" id="update-settings-text">Chưa kiểm tra.</span>
+              <div class="row-gap" style="justify-content:flex-start;margin-top:8px">
+                <button class="btn sm" id="update-check"><i data-ic="refresh"></i> Kiểm tra bản mới</button>
+                <button class="btn sm ghost danger" id="update-rollback" hidden>Khôi phục bản trước</button>
+              </div>
+            </div>
           </div>
         </div>
       </section>
@@ -583,10 +598,37 @@ function renderQueue(s) {
   $("#queue-rows").innerHTML = waiting.join("") + done.join("");
 }
 
+function renderUpdate(u) {
+  u = u || {};
+  const note = $("#update-note");
+  const show = !!(u.stage || u.when_idle || (u.available && !u.dismissed) || (u.error && u.available));
+  note.hidden = !show;
+  if (show) {
+    let text;
+    if (u.stage) text = u.stage;
+    else if (u.error) text = "Cập nhật không thành công: " + u.error;
+    else if (u.when_idle) text = `Bản ${u.when_idle} sẽ được cài ngay khi xong việc đang chạy.`;
+    else if (u.needs_full) text = `Bản ${u.version} cần gói đầy đủ (Python hoặc ffmpeg mới). Tải tại ${u.full_url}.`;
+    else text = `Có bản ${u.version}` + (u.notes ? `: ${u.notes}` : ".") + " Ứng dụng tự mở lại sau khi cập nhật; cài đặt và timeline giữ nguyên.";
+    $("#update-title").textContent = u.stage ? "Đang cập nhật" : u.error ? "Cập nhật" : "Bản mới";
+    $("#update-text").textContent = text;
+    $("#update-apply").hidden = !!u.stage || !!u.needs_full;
+    $("#update-apply").textContent = u.error ? "Thử lại" : u.when_idle ? "Cập nhật ngay" : "Cập nhật";
+    $("#update-later").hidden = !!u.stage;
+    $("#update-later").textContent = u.when_idle ? "Thôi, để sau" : "Để sau";
+  }
+  $("#update-rollback").hidden = !u.previous;
+  $("#update-rollback").textContent = u.previous ? `Khôi phục bản ${u.previous}` : "";
+  $("#update-settings-text").textContent = (u.checked
+    ? (u.available ? `Có bản ${u.version}, đang dùng ${u.current}.` : `Đang dùng bản mới nhất (${u.current}).`)
+    : (u.error ? `Chưa kiểm tra được: ${u.error}` : `Đang dùng bản ${u.current || ""}. Chưa kiểm tra.`));
+}
+
 function render(s) {
   lastState = s;
   $("#machine").textContent = s.machine;
   $("#ver").textContent = s.version || "";
+  renderUpdate(s.update);
   $("#setup-note").style.display = s.configured ? "none" : "";
   if (!s.configured && !settingsLoaded) showView("settings");
 
@@ -704,6 +746,27 @@ async function submitPlan(form, replan = false, remusic = false) {
 
 function wire() {
   wireCommon();
+  $("#update-apply").onclick = async () => {
+    const version = lastState?.update?.version;
+    const r = await act(() => api("update_apply", { version }));
+    if (r?.deferred) toast("Sẽ cập nhật ngay khi xong việc đang chạy.");
+  };
+  $("#update-later").onclick = async () => {
+    const u = lastState?.update || {};
+    if (u.when_idle) await act(() => api("update_later", { version: u.when_idle, cancel: true }));
+    else await act(() => api("update_later", { version: u.version }));
+  };
+  $("#update-check").onclick = async () => {
+    const r = await act(() => api("update_check"));
+    if (!r) return;
+    const u = r.update;
+    toast(u.error ? u.error : u.available ? `Có bản ${u.version}.` : "Đang dùng bản mới nhất.", u.error ? "fail" : undefined);
+  };
+  $("#update-rollback").onclick = async () => {
+    const prev = lastState?.update?.previous;
+    if (!(await askConfirm("Khôi phục bản trước", `Quay lại bản ${prev}? Ứng dụng sẽ tự mở lại; cài đặt và timeline giữ nguyên.`, "Khôi phục"))) return;
+    await act(() => api("update_rollback"));
+  };
   $("#f-beauty").onchange = updateBeauty;
   $("#f-name").oninput = () => {
     if (restoredIntroName && restoredIntroName !== $("#f-name").value.trim()) {

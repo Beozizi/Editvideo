@@ -1,6 +1,9 @@
 import json
 import os
 import subprocess
+
+# the apps under test must never look for a newer version on the internet
+os.environ.setdefault("HM_UPDATE_URL", "off")
 from pathlib import Path
 
 import pytest

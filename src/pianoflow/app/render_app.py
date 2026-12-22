@@ -16,9 +16,9 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
-from .. import intro, lighting, sources
+from .. import intro, lighting, sources, update
 from ..planner import validate_dissolve
-from . import intro_ui
+from . import APP_VERSION, intro_ui
 from ..catalog import list_folders, loose_topic, topic_stats
 from ..cli import parse_duration
 from ..config import load_settings
@@ -27,12 +27,15 @@ from ..names import validate_video_name
 from ..spec import AUDIO_EXT
 from .core import (Job, StateFile, UserError, error_text, fmt_time, home, launch_app,
                    norm_path, open_in_explorer, pick_path, read_raw_config, run_app, run_cli,
-                   write_config)
+                   running_instance, write_config)
+from .join_app import PORT as JOIN_PORT
 from .review_api import ReviewMixin, plan_file
 
 PORT = 47831
 PORT_V2 = 47832              # legacy standalone edition
 IDLE_EXIT_S = 120.0          # no page open and nothing running -> the app closes itself
+UPDATE_FIRST_S = 8.0         # the first look for a newer version, after the window is up
+UPDATE_EVERY_S = 30 * 60.0   # and then every half hour
 VIDEO_LIST_MAX = 50
 FOLDERS_TTL_S = 60.0         # the folders of the footage folder are listed again after this
 _REQUIRED = ("library_root", "output_root")
@@ -82,6 +85,16 @@ class RenderApp(ReviewMixin):
         self._videos: tuple[float, list[dict]] = (0.0, [])
         self._review_init()
         self.intro_files = intro_ui.IntroFiles()
+        # self-update: the last check (what the page shows) and the apply in progress
+        self._update_lock = threading.Lock()
+        self._update: dict = {}
+        self._update_stage = ""              # text while downloading / applying, else ""
+        self._update_error = ""
+        self._update_when_idle = ""          # version to put in once nothing runs
+        self._update_thread: threading.Thread | None = None
+        self._update_wake = threading.Event()
+        if self._update_url().lower() != "off":
+            threading.Thread(target=self._update_loop, daemon=True).start()
 
     # ---------------------------------------------------------------- settings
 
@@ -171,7 +184,8 @@ class RenderApp(ReviewMixin):
             paths["legacy_library_key"] = original or sources.library_key(Path((previous or roots)[0]))
         for key, value in (("source_cache", source_cache),
                            ("work_root", work_root),
-                           ("history_dir", norm_path(raw.get("history_dir", "")))):
+                           ("history_dir", norm_path(raw.get("history_dir", ""))),
+                           ("update_url", str(raw.get("update_url") or "").strip())):
             if value:
                 paths[key] = value
         try:
@@ -348,12 +362,27 @@ class RenderApp(ReviewMixin):
             out["unavailable_roots"] = self._unavailable
             out["folders_read"] = self._from_folders
             out["videos"] = self._video_list(Path(s.output_root), s.work_root)
+        out["update"] = self._update_view()
+        if self._update_when_idle and not self._working():
+            self._start_update(self._update_when_idle)
         return out
 
     # ---------------------------------------------------------------- actions
 
     def post(self, action: str, data: dict) -> dict:
         self.last_seen = time.time()
+        if action == "update_check":
+            self._update_check()
+            return {"update": self._update_view()}
+        if action == "update_later":
+            if data.get("cancel"):
+                self._update_when_idle = ""       # the editor changed their mind about "when idle"
+            self.memory.set("update_later", str(data.get("version") or self._update.get("version") or ""))
+            return {}
+        if action == "update_apply":
+            return self._update_apply(data)
+        if action == "update_rollback":
+            return self._update_rollback()
         if action == "intro_fonts":
             return {"fonts": intro_ui.installed_fonts()}
         if action == "intro_file":
@@ -526,6 +555,117 @@ class RenderApp(ReviewMixin):
             job.finish("fail", f"Lỗi không mong muốn: {type(e).__name__}: {e}")
 
     # ---------------------------------------------------------------- lifetime
+
+    # ---------------------------------------------------------------- self-update
+
+    def _update_url(self) -> str:
+        """HM_UPDATE_URL, else update_url of config.toml, else the GitHub release.
+        "off" disables the check (tests, a machine without internet)."""
+        return (os.environ.get("HM_UPDATE_URL", "").strip()
+                or str(self._raw().get("update_url") or "").strip() or update.DEFAULT_URL)
+
+    def _update_loop(self) -> None:
+        self._update_wake.wait(UPDATE_FIRST_S)
+        while not self.quit:
+            self._update_check()
+            self._update_wake.wait(UPDATE_EVERY_S)
+
+    def _update_check(self) -> None:
+        url = self._update_url()
+        if url.lower() == "off":
+            return
+        try:
+            info = update.check(APP_VERSION, url)
+        except update.UpdateError as e:
+            info = {"error": str(e), "checked": time.time()}
+        with self._update_lock:
+            self._update = info
+
+    def _update_view(self) -> dict:
+        with self._update_lock:
+            info = dict(self._update)
+            info.update(stage=self._update_stage, error=self._update_error or info.get("error", ""),
+                        when_idle=self._update_when_idle)
+        info["dismissed"] = bool(info.get("version")) and self.memory.get("update_later") == info["version"]
+        info["previous"] = update.has_previous(update.package_dir().parent)
+        info["current"] = APP_VERSION
+        return info
+
+    def _working(self) -> bool:
+        """Something that an update must not interrupt: a job, a render, videos waiting."""
+        with self._queue_lock:
+            waiting = bool(self._queue) and not self._queue_paused
+        return self.is_busy() or waiting
+
+    def _update_apply(self, data: dict) -> dict:
+        if self._update_url().lower() == "off":
+            raise UserError("Cập nhật đang tắt trên máy này.")
+        with self._update_lock:
+            info = dict(self._update)
+        version = str(data.get("version") or info.get("version") or "")
+        if not version or not info.get("available") or version != info.get("version"):
+            raise UserError("Chưa có bản mới để cập nhật. Hãy bấm Kiểm tra bản mới.")
+        if info.get("needs_full"):
+            raise UserError(f"Bản {version} cần gói đầy đủ (Python hoặc ffmpeg mới). "
+                            f"Tải gói tại {info.get('full_url', update.RELEASES_PAGE)}.")
+        if self._update_thread is not None and self._update_thread.is_alive():
+            return {"started": True}
+        if self._working():
+            self._update_when_idle = version
+            return {"deferred": True}
+        other = running_instance(JOIN_PORT, "pianoflow-join")
+        if other and other.get("busy"):
+            raise UserError("Join Video HM đang ghép video. Chờ ghép xong rồi cập nhật.")
+        self._start_update(version)
+        return {"started": True}
+
+    def _start_update(self, version: str) -> None:
+        if self._update_thread is not None and self._update_thread.is_alive():
+            return
+        self._update_when_idle = ""
+        self._update_error = ""
+        self._update_stage = "Đang tải bản mới ..."
+        self._update_thread = threading.Thread(target=self._run_update, args=(version,), daemon=True)
+        self._update_thread.start()
+
+    def _run_update(self, version: str) -> None:
+        try:
+            rel = update.fetch_manifest(self._update_url())
+            if rel.version != version:
+                raise update.UpdateError("Bản phát hành vừa thay đổi. Hãy kiểm tra lại rồi bấm Cập nhật.")
+            zip_path = update.download(rel, self._home / "cache" / "capnhat")
+            self._update_stage = "Đang thay chương trình ..."
+            update.apply(zip_path, update.package_dir().parent, expect_version=rel.version)
+            self._update_stage = "Đang khởi động lại ..."
+            self.memory.set("update_last", {"from": APP_VERSION, "to": rel.version, "at": time.time()})
+            self._restart()
+        except (update.UpdateError, UserError, OSError) as e:
+            self._update_error, self._update_stage = str(e), ""
+        except Exception as e:  # noqa: BLE001 - the page must learn why
+            self._update_error, self._update_stage = f"Lỗi không mong muốn: {type(e).__name__}: {e}", ""
+
+    def _update_rollback(self) -> dict:
+        if self._working():
+            raise UserError("Đang có việc chạy. Chờ xong rồi khôi phục bản trước.")
+        try:
+            version = update.rollback(update.package_dir().parent)
+        except update.UpdateError as e:
+            raise UserError(str(e)) from e
+        except OSError as e:
+            raise UserError(f"Không khôi phục được bản trước: {e}") from e
+        self._restart()
+        return {"version": version}
+
+    def _restart(self) -> None:
+        """A new process of the (now different) package takes the port; the page reloads
+        itself when it sees the other version. This one leaves once its answer is out."""
+        launch_app("pianoflow.app.render_app", self._home, "--no-window")
+
+        def bye() -> None:
+            time.sleep(2.0)
+            self.quit = True
+
+        threading.Thread(target=bye, daemon=True).start()
 
     def on_started(self, _server) -> None:
         pass

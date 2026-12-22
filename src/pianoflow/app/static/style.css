@@ -340,3 +340,8 @@ tr.join td { padding-top: 4px; padding-bottom: 10px; background: oklch(0.985 0.0
   .inset { margin: 8px; }
   .content { padding: 16px; }
 }
+
+/* self-update banner (render.html) */
+.update-note { display: flex; justify-content: space-between; align-items: center; gap: 12px; margin-bottom: 14px; }
+.update-note[hidden] { display: none; }
+.update-note .row-gap { flex: none; }

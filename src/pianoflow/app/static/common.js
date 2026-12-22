@@ -148,12 +148,16 @@ function wireJobCard(prefix, which) {
 
 function startPolling(render) {
   let failures = 0;
+  let version = null;
   async function tick() {
     try {
       const r = await fetch("/api/state");
       const state = await r.json();
       failures = 0;
       $("#offline").classList.remove("show");
+      // a newer program took the port over (self-update): this page belongs to the old one
+      if (version && state.version && state.version !== version) { location.reload(); return; }
+      version = state.version || version;
       render(state);
     } catch (e) {
       if (++failures >= 3) $("#offline").classList.add("show");
