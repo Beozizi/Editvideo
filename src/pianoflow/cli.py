@@ -442,12 +442,29 @@ def cmd_render(args, timings: dict[str, float] | None = None) -> int:
         # (VMAF cannot catch a colour error, its reference is rendered by the same graph)
         say("Đang tự kiểm tra màu ...")
         t0 = time.perf_counter()
+
+        def colour_check(mode: str) -> list[float]:
+            got = verify.color_selftest(ff, plan, cache, lut, mode, work / "selftest", log=say)
+            verify.assert_color_ok(got)
+            return got
+
         try:
-            deltas = verify.color_selftest(ff, plan, cache, lut, backend, work / "selftest")
-            verify.assert_color_ok(deltas)
+            deltas = colour_check(backend)
         except verify.VerifyError as e:
-            say(f"Lỗi: {e}")
-            return EXIT_ERR
+            if backend != "vulkan":
+                say(f"Lỗi: {e}")
+                return EXIT_ERR
+            # A GPU/driver whose Vulkan colour path deviates (seen on one RTX 3060): the
+            # CUDA + CPU path computes colour on the CPU, so try it before giving up.
+            say(f"CẢNH BÁO: {e}")
+            say("Đang thử lại bằng chế độ CUDA + CPU (màu tính trên CPU, dựng chậm hơn) ...")
+            try:
+                backend = "cuda_cpu"
+                deltas = colour_check(backend)
+            except verify.VerifyError as e2:
+                say(f"Lỗi: {e2}")
+                return EXIT_ERR
+            say("Chế độ dựng: CUDA + CPU (Vulkan lệch màu trên máy này)")
         timings["Tự kiểm tra màu"] = time.perf_counter() - t0
         if deltas:
             say(f"  Sai lệch màu lớn nhất: {max(deltas, default=0.0):.2f} (đơn vị 10-bit)")

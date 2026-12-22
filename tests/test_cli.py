@@ -294,6 +294,29 @@ def test_render_color_selftest_failure_aborts(fake_render, tmp_path, capsys):
     assert "render" not in fake_render["calls"]
 
 
+def test_render_falls_back_to_cuda_cpu_when_vulkan_colour_is_off(fake_render, tmp_path, capsys,
+                                                                 monkeypatch):
+    from pianoflow import render, verify
+    from pianoflow.cli import main
+
+    tested, used = [], []
+    monkeypatch.setattr(verify, "color_selftest",
+                        lambda ff, plan, root, lut, backend, work, **k:
+                        tested.append(backend) or ([6.19] if backend == "vulkan" else [0.3]))
+    faked = render.render_plan   # the fixture's fake
+
+    def render_plan(ff, plan, root, lut, audio, out, work, backend, **k):
+        used.append(backend)
+        return faked(ff, plan, root, lut, audio, out, work, backend, **k)
+
+    monkeypatch.setattr(render, "render_plan", render_plan)
+    cfg = _cfg(tmp_path)
+    assert main(["render", str(_fake_plan_file(tmp_path)), "--config", cfg]) == 0
+    assert tested == ["vulkan", "cuda_cpu"] and used == ["cuda_cpu"]
+    out = capsys.readouterr().out
+    assert "CẢNH BÁO: Sai lệch màu" in out and "Chế độ dựng: CUDA + CPU" in out
+
+
 def test_render_verify_exception_reports_not_ok(fake_render, tmp_path):
     from pianoflow.cli import main
     from pianoflow.verify import VerifyError

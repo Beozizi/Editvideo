@@ -19,6 +19,7 @@ from .render import (
     CROP_W_EXPR,
     HW_PIX_FMT,
     TO_8BIT,
+    _probe_stream,
     Backend,
     ColorTags,
     Segment,
@@ -308,7 +309,8 @@ def _cpu_frame_uv(ff: FFmpeg, src: Path, t: float, lut: Path | None) -> tuple[fl
 
 
 def color_selftest(ff: FFmpeg, plan: Plan, src_root: Path, lut: Path | None,
-                   backend: Backend, workdir: Path, n: int = 5) -> list[float]:
+                   backend: Backend, workdir: Path, n: int = 5,
+                   log: Callable[[str], None] | None = None) -> list[float]:
     """max(|dU|,|dV|) (10-bit) between the GPU filter and a CPU zscale+lut3d reference,
     for up to n plan items spread across the timeline (frame at the middle of each item).
 
@@ -344,13 +346,27 @@ def color_selftest(ff: FFmpeg, plan: Plan, src_root: Path, lut: Path | None,
             break  # no eligible item left anywhere
     Path(workdir).mkdir(parents=True, exist_ok=True)
     out: list[float] = []
-    for i in sorted(chosen):
+    for k, i in enumerate(sorted(chosen), 1):
         it = items[i]
         src = Path(src_root) / local_name(it)
         t = it.src_in + (it.src_out - it.src_in) / 2
         gu, gv = _gpu_frame_uv(ff, plan, i, src, t, lut, backend)
         cu, cv = _cpu_frame_uv(ff, src, t, lut)
-        out.append(max(abs(gu - cu), abs(gv - cv)))
+        delta = max(abs(gu - cu), abs(gv - cv))
+        out.append(delta)
+        if log is not None:
+            # one line per sample, so a failing machine's log says which clip and how
+            try:
+                st = _probe_stream(ff, src)
+                si = probe_source(ff, src)
+                what = (f"{st.get('codec_name', '?')} {st.get('pix_fmt', '?')} "
+                        f"{st.get('color_primaries') or '-'}/{st.get('color_transfer') or '-'}/"
+                        f"{st.get('color_space') or '-'}{' full' if si.full_range else ''}"
+                        f"{' GPU-decode' if si.gpu else ' CPU-decode'}")
+            except Exception:  # noqa: BLE001 - the detail line must never fail the test
+                what = "?"
+            log(f"  Mẫu {k}: {Path(it.rel_path).name} ({what}): GPU U/V {gu:.1f}/{gv:.1f}, "
+                f"CPU {cu:.1f}/{cv:.1f}, lệch {delta:.2f}")
     return out
 
 
