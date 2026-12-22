@@ -187,7 +187,7 @@ def test_segment_args_cuda_cpu(tmp_path):
                "-profile:v high", "-an"):
         assert kv in s
     # the 10-bit pieces are dithered down once, right before the 8-bit encoder
-    assert "zscale=dither=error_diffusion,format=yuv420p,hwupload_cuda" in graph
+    assert "format=yuv420p,hwupload_cuda" in graph and "zscale=dither" not in graph
 
 
 def test_estimate_output_bytes():

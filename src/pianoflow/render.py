@@ -59,9 +59,11 @@ OUTPUT_OVERHEAD = 1.05
 DISK_FACTOR = 2.2  # segments + final file side by side
 RENDER_VERSION = 8  # v8: H.264 8-bit output (was HEVC Main10); older segments cannot be joined to new ones.
 HW_PIX_FMT = "nv12"         # the 8-bit hardware frame format the H.264 encoders take
-# 10-bit software frames -> 8 bit with error diffusion (zscale converts to what the next
-# filter asks for; its own `format` option does not exist in this ffmpeg build)
-TO_8BIT = f"zscale=dither=error_diffusion,format={OUT_PIX_FMT}"
+# 10-bit software frames -> 8 bit. swscale dithers the depth reduction itself. Never a
+# second zscale here: after a zscale that converted the range (full-range sources) the
+# frame still carries the old range tag and a later zscale converts again (measured: the
+# CPU reference and the CUDA path drifted 3 to 6 units of 10-bit on full-range clips).
+TO_8BIT = f"format={OUT_PIX_FMT}"
 
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 _EPS = 1e-6
@@ -402,10 +404,13 @@ def piece_filter(piece: SegPiece, item: PlanItem, fps: Fraction, lut: Path | Non
                   f":matrixin={tags.matrix}:rangein={'full' if full_range else 'limited'}"
                   ":primaries=709:transfer=709:matrix=709:range=limited")
         if gpu:
-            # crop works on CUDA frames (sets the frame crop; scale_cuda honours it, measured)
+            # crop works on CUDA frames (sets the frame crop; scale_cuda honours it, measured).
+            # scale_cuda keeps the decoder's format: its own conversion to p010le mishandles
+            # full-range sources (measured 1.4 units of 10-bit off); zscale does range and
+            # depth on the CPU in one step.
             head = [f"crop=w={CROP_W_EXPR}:h={CROP_H_EXPR}",
-                    f"scale_cuda=w={OUT_WIDTH}:h={OUT_HEIGHT}:format=p010le", "hwdownload",
-                    "format=p010le", f"zscale={colour}"]
+                    f"scale_cuda=w={OUT_WIDTH}:h={OUT_HEIGHT}", "hwdownload",
+                    "format=nv12|p010le", f"zscale={colour}"]
         else:  # software frames (ProRes, 4:2:2, 10-bit H.264): scale and convert in one step
             head = [f"crop=w={CROP_W_EXPR}:h={CROP_H_EXPR}",
                     f"zscale=w={OUT_WIDTH}:h={OUT_HEIGHT}:filter=bicubic:{colour}"]
